@@ -1,0 +1,577 @@
+"""Micro-voxel world: generation, editing and ray traversal, all on the GPU.
+
+Layout. The world is `nx × ny × nz` voxels (multiples of 8), cut into bricks of 8³. `index[b]` (brick
+`b = (bz · by_count + by) · bx_count + bx`) is -1 for air, `-2 - m` for a brick filled with material `m` alone, or
+the slot of a stored brick. A stored brick is 128 words of `mat`: word `(lz // 4) · 64 + ly · 8 + lx` holds the four
+voxels `lz = 4 (lz // 4) … +3` of that column, one byte each (0 = air). `prm` of the generation kernels: 0-2 brick
+counts (x, y, z), 3 seed, 4 base height (voxels), 5 relief amplitude, 6 horizontal scale (voxels), 7 dirt depth,
+8 snow height."""
+
+import gpusync as gs
+
+GRASS, DIRT, STONE, SAND, SNOW, WOOD, LEAVES, BRICK = 1, 2, 3, 4, 5, 6, 7, 8
+
+
+# ───────────────────────── Generation ─────────────────────────
+
+
+@gs.kernel(grid="bricks")
+def vox_classify(
+    bricks: gs.i32["nb"],
+    prm: gs.f32["c16"],
+    index: gs.Out[gs.i32["nb"]],
+    counter: gs.Out[gs.i32[1]],
+    owner: gs.Out[gs.i32["nb"]],
+):
+    """Air, uniform stone or stored brick, from the relief over the footprint; stored bricks get a slot."""
+    b = gs.index()
+    bxn = int(prm[0])
+    byn = int(prm[1])
+    bx = b % bxn
+    by = (b // bxn) % byn
+    bz = b // (bxn * byn)
+    lo = 1e9
+    hi = -1e9
+    corner = gs.local(gs.f32, 4)
+    for s in range(9):
+        x = float(bx * 8) + float(s % 3) * 4.0
+        y = float(by * 8) + float(s // 3) * 4.0
+        # Relief: fBm of value noise (five octaves)
+        hgt = 0.0
+        amp = 1.0
+        freq = 1.0 / prm[6]
+        norm = 0.0
+        for o in range(5):
+            u = x * freq
+            v = y * freq
+            iu = int(gs.floor(u))
+            iv = int(gs.floor(v))
+            fu = u - float(iu)
+            fv = v - float(iv)
+            fu = fu * fu * (3.0 - 2.0 * fu)
+            fv = fv * fv * (3.0 - 2.0 * fv)
+            for c in range(4):
+                hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + c // 2) * gs.u32(668265263) + gs.u32(int(prm[3]) + o * 7919)
+                hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
+                hh = hh ^ (hh >> gs.u32(16))
+                corner[c] = float(hh & gs.u32(65535)) / 65535.0
+            val = (corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv
+            hgt += amp * val
+            norm += amp
+            amp *= 0.5
+            freq *= 2.0
+        hgt = prm[4] + prm[5] * (hgt / norm - 0.5) * 2.0
+        lo = gs.min(lo, hgt)
+        hi = gs.max(hi, hgt)
+    z0 = float(bz * 8)
+    if z0 >= hi + 6.0:
+        gs.write(index, b, -1)
+    elif z0 + 8.0 <= lo - prm[7] - 6.0:
+        gs.write(index, b, -2 - 3)
+    else:
+        slot = gs.atomic_add(counter, 0, 1)
+        gs.write(index, b, slot)
+        gs.write(owner, slot, b)
+
+
+@gs.kernel(grid="owner")
+def vox_fill(owner: gs.i32["nb"], count: gs.i32, prm: gs.f32["c16"], mat: gs.Out[gs.u32["words"]]):
+    """The 512 voxels of each stored brick, from the relief: grass on top, dirt, stone; snow high up."""
+    s = gs.index()
+    if s < count:
+        b = owner[s]
+        bxn = int(prm[0])
+        byn = int(prm[1])
+        bx = b % bxn
+        by = (b // bxn) % byn
+        bz = b // (bxn * byn)
+        corner = gs.local(gs.f32, 4)
+        for col in range(64):
+            lx = col % 8
+            ly = col // 8
+            x = float(bx * 8 + lx) + 0.5
+            y = float(by * 8 + ly) + 0.5
+            hgt = 0.0
+            amp = 1.0
+            freq = 1.0 / prm[6]
+            norm = 0.0
+            for o in range(5):
+                u = x * freq
+                v = y * freq
+                iu = int(gs.floor(u))
+                iv = int(gs.floor(v))
+                fu = u - float(iu)
+                fv = v - float(iv)
+                fu = fu * fu * (3.0 - 2.0 * fu)
+                fv = fv * fv * (3.0 - 2.0 * fv)
+                for c in range(4):
+                    hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + c // 2) * gs.u32(668265263) + gs.u32(int(prm[3]) + o * 7919)
+                    hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
+                    hh = hh ^ (hh >> gs.u32(16))
+                    corner[c] = float(hh & gs.u32(65535)) / 65535.0
+                val = (corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv
+                hgt += amp * val
+                norm += amp
+                amp *= 0.5
+                freq *= 2.0
+            hgt = prm[4] + prm[5] * (hgt / norm - 0.5) * 2.0
+            top = int(gs.floor(hgt))
+            for half in range(2):
+                word = gs.u32(0)
+                for k in range(4):
+                    z = bz * 8 + half * 4 + k
+                    m = 0
+                    if z < top - int(prm[7]):
+                        m = 3
+                    elif z < top:
+                        m = 2
+                    elif z == top:
+                        m = 1
+                        if float(z) > prm[8]:
+                            m = 5
+                    word = word | (gs.u32(m) << gs.u32(k * 8))
+                gs.write(mat, s * 128 + half * 64 + col, word)
+
+
+# ───────────────────────── Editing ─────────────────────────
+
+
+@gs.kernel(grid="bricks")
+def vox_edit_alloc(
+    bricks: gs.i32["n"],
+    lo: gs.i32["c3"],
+    span: gs.i32["c3"],
+    dims: gs.i32["c3"],
+    adding: gs.i32,
+    index: gs.Out[gs.i32["nb"]],
+    counter: gs.Out[gs.i32[1]],
+    fresh: gs.Out[gs.i32["n2"]],
+):
+    """First pass of an edit, one thread per brick of the box: a brick that will change and is not stored yet
+    (air when adding, uniform when removing or adding) gets a slot. `fresh[2 i]`: its slot, `fresh[2 i + 1]`: the
+    material to fill it with first (0 for air), or -1 if nothing to do."""
+    i = gs.index()
+    bx = lo[0] + i % span[0]
+    by = lo[1] + (i // span[0]) % span[1]
+    bz = lo[2] + i // (span[0] * span[1])
+    gs.write(fresh, 2 * i, -1)
+    gs.write(fresh, 2 * i + 1, -1)
+    if bx >= 0 and by >= 0 and bz >= 0 and bx < dims[0] and by < dims[1] and bz < dims[2]:
+        b = (bz * dims[1] + by) * dims[0] + bx
+        old = gs.atomic_max(index, b, -2147483647)  # reads the cell without changing it
+        fill = -1
+        if old == -1 and adding != 0:
+            fill = 0
+        elif old <= -2:
+            fill = -2 - old
+        if fill >= 0:
+            slot = gs.atomic_add(counter, 0, 1)
+            gs.write(index, b, slot)
+            gs.write(fresh, 2 * i, slot)
+            gs.write(fresh, 2 * i + 1, fill)
+
+
+@gs.kernel(grid="fresh")
+def vox_edit_fill(fresh: gs.i32["n2"], capacity: gs.i32, mat: gs.Out[gs.u32["words"]]):
+    """Second pass: the newly stored bricks take their former content (air or their single material)."""
+    j = gs.index()
+    if j % 2 == 0:
+        slot = fresh[j]
+        m = fresh[j + 1]
+        if slot >= 0 and slot < capacity:
+            word = gs.u32(m) | (gs.u32(m) << gs.u32(8)) | (gs.u32(m) << gs.u32(16)) | (gs.u32(m) << gs.u32(24))
+            for w in range(128):
+                gs.write(mat, slot * 128 + w, word)
+
+
+@gs.kernel(grid="cells")
+def vox_edit_sphere(
+    cells: gs.i32["n"],
+    index: gs.i32["nb"],
+    lo: gs.i32["c3"],
+    span: gs.i32["c3"],
+    dims: gs.i32["c3"],
+    centre: gs.f32["c4"],
+    material: gs.i32,
+    mat: gs.Out[gs.u32["words"]],
+):
+    """Third pass, one thread per voxel word (4 voxels) of the box: voxels within the sphere `centre` (x, y, z,
+    radius, in voxels) take `material` (0 removes). Bricks still not stored are skipped (nothing to change)."""
+    i = gs.index()
+    words_x = span[0] * 8
+    words_y = span[1] * 8
+    wx = i % words_x
+    wy = (i // words_x) % words_y
+    wz = i // (words_x * words_y)
+    x = lo[0] * 8 + wx
+    y = lo[1] * 8 + wy
+    z0 = lo[2] * 8 + wz * 4
+    if x >= 0 and y >= 0 and z0 >= 0 and x < dims[0] * 8 and y < dims[1] * 8 and z0 < dims[2] * 8:
+        b = ((z0 >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)
+        slot = index[b]
+        if slot >= 0:
+            w = slot * 128 + ((z0 & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
+            r2 = centre[3] * centre[3]
+            ex = float(x) + 0.5 - centre[0]
+            ey = float(y) + 0.5 - centre[1]
+            for k in range(4):
+                ez = float(z0 + k) + 0.5 - centre[2]
+                if ex * ex + ey * ey + ez * ez <= r2:
+                    keep = ~(gs.u32(255) << gs.u32(k * 8))
+                    gs.atomic_and(mat, w, keep)
+                    gs.atomic_or(mat, w, gs.u32(material) << gs.u32(k * 8))
+
+
+@gs.kernel
+def vox_probe(
+    tpl: gs.i32["pz", "py", "px"], index: gs.i32["nb"], mat: gs.u32["words"], origin: gs.i32["c3"], dims: gs.i32["c3"]
+) -> gs.i32["pz", "py", "px"]:
+    """Materials of a block of voxels starting at `origin` (0 outside the world): collisions of the player."""
+    k, j, i = gs.index()
+    x = origin[0] + i
+    y = origin[1] + j
+    z = origin[2] + k
+    m = 0
+    if x >= 0 and y >= 0 and z >= 0 and x < dims[0] * 8 and y < dims[1] * 8 and z < dims[2] * 8:
+        v = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)]
+        if v <= -2:
+            m = -2 - v
+        elif v >= 0:
+            word = mat[v * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)]
+            m = int((word >> gs.u32((z & 3) * 8)) & gs.u32(255))
+    return m
+
+
+# ───────────────────────── Rendering ─────────────────────────
+
+
+@gs.kernel
+def vox_render(
+    tpl: gs.f32["h", "w"],
+    index: gs.i32["nb"],
+    mat: gs.u32["words"],
+    palette: gs.f32["c16", "c4"],
+    sky: gs.f32["sr", "sc", "c3"],
+    cam: gs.f32["c16"],
+    prm: gs.f32["c32"],
+) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"]):
+    """Radiance (RGB) of each pixel, the voxel it sees (`x | y << 11 | z << 22`, or -1) and its distance (m; 1e30
+    for the sky: what is drawn later, such as clouds, stops there).
+
+    One ray per pixel walks the bricks: an empty brick is crossed in one jump, a stored one voxel by voxel. At the
+    hit: sunlight with a shadow ray (same walk toward the sun), light of the sky by the orientation of the face,
+    ambient occlusion from the voxels around the face, aerial perspective. `prm`: 0-2 brick counts, 3 voxel size (m),
+    4-6 direction toward the main light (sun, or moon at night), 7-9 its irradiance, 10-12 sky radiance from above,
+    13-15 from the ground, 16 distance of the haze (m), 17 radiance of the sun disc / its irradiance, 18 scale of the sky table (daylight),
+    19-21 night-sky radiance, 22 night (stars), 23-25 direction of the sun, 26-28 its irradiance, 29-31 moon."""
+    py, px = gs.index()
+    hh = tpl.shape[0]
+    ww = tpl.shape[1]
+    bxn = int(prm[0])
+    byn = int(prm[1])
+    bzn = int(prm[2])
+    vs = prm[3]
+    ax = ((float(px) + 0.5) / float(ww) * 2.0 - 1.0) * float(ww) / float(hh) * cam[12]
+    ay = (1.0 - (float(py) + 0.5) / float(hh) * 2.0) * cam[12]
+    vdx = cam[3] + cam[6] * ax + cam[9] * ay
+    vdy = cam[4] + cam[7] * ax + cam[10] * ay
+    vdz = cam[5] + cam[8] * ax + cam[11] * ay
+    vn = gs.sqrt(vdx * vdx + vdy * vdy + vdz * vdz)
+    vdx = vdx / vn
+    vdy = vdy / vn
+    vdz = vdz / vn
+    # Sky seen along the view (also the colour of the haze)
+    # Bilinear in the table (rows: sin(elevation) = (row / (n - 1))², columns: azimuth, periodic)
+    sel = gs.min(gs.sqrt(gs.max(vdz, 0.0)) * float(sky.shape[0] - 1), float(sky.shape[0]) - 1.001)
+    saz = (gs.atan2(vdy, vdx) / 6.2831853 + 0.5) * float(sky.shape[1]) - 0.5
+    srow = int(sel)
+    fr = sel - float(srow)
+    scol = int(gs.floor(saz))
+    fc = saz - float(scol)
+    c0 = ((scol % sky.shape[1]) + sky.shape[1]) % sky.shape[1]
+    c1 = (c0 + 1) % sky.shape[1]
+    sky_r = (sky[srow, c0, 0] * (1.0 - fc) + sky[srow, c1, 0] * fc) * (1.0 - fr) + (sky[srow + 1, c0, 0] * (1.0 - fc) + sky[srow + 1, c1, 0] * fc) * fr
+    sky_g = (sky[srow, c0, 1] * (1.0 - fc) + sky[srow, c1, 1] * fc) * (1.0 - fr) + (sky[srow + 1, c0, 1] * (1.0 - fc) + sky[srow + 1, c1, 1] * fc) * fr
+    sky_b = (sky[srow, c0, 2] * (1.0 - fc) + sky[srow, c1, 2] * fc) * (1.0 - fr) + (sky[srow + 1, c0, 2] * (1.0 - fc) + sky[srow + 1, c1, 2] * fc) * fr
+    sky_r = sky_r * prm[18] + prm[19]
+    sky_g = sky_g * prm[18] + prm[20]
+    sky_b = sky_b * prm[18] + prm[21]
+    hit_cell = -1
+    out_r = sky_r
+    out_g = sky_g
+    out_b = sky_b
+    if vdz < 0.0:
+        # Below the horizon, beyond the world: the haze of the horizon
+        out_r = (sky[0, c0, 0] * (1.0 - fc) + sky[0, c1, 0] * fc) * prm[18] + prm[19]
+        out_g = (sky[0, c0, 1] * (1.0 - fc) + sky[0, c1, 1] * fc) * prm[18] + prm[20]
+        out_b = (sky[0, c0, 2] * (1.0 - fc) + sky[0, c1, 2] * fc) * prm[18] + prm[21]
+        sky_r = out_r
+        sky_g = out_g
+        sky_b = out_b
+    else:
+        # Sun: disc of 3° of radius (about eleven times the real one, as games do), soft edge, aureole; moon: disc of
+        # 2.5° lit by the night; stars
+        cs = vdx * prm[23] + vdy * prm[24] + vdz * prm[25]
+        # Small dazzling core (0.6° of radius, about twice the real sun), slightly warm; the glare around it comes from
+        # the camera (`Glare`: bloom and star). Here only the aureole of the sky (forward scattering by aerosols).
+        disc = gs.min(gs.max((cs - 0.999930) / (0.999945 - 0.999930), 0.0), 1.0)
+        bloom = gs.exp((cs - 1.0) * 40.0) * 0.006
+        out_r += prm[26] * (bloom + prm[17] * disc)
+        out_g += prm[27] * (bloom + prm[17] * disc * 0.97)
+        out_b += prm[28] * (bloom + prm[17] * disc * 0.90)
+        cm = vdx * prm[29] + vdy * prm[30] + vdz * prm[31]
+        moon = gs.min(gs.max((cm - 0.99905) / (0.99916 - 0.99905), 0.0), 1.0) * prm[22]
+        # Pale grey-blue, not blown out like the sun (night exposure is about 12 times the day's)
+        out_r += 0.055 * moon
+        out_g += 0.058 * moon
+        out_b += 0.066 * moon
+        if prm[22] > 0.0:
+            su = int(gs.floor((saz + 0.5) / float(sky.shape[1]) * 2400.0))
+            sv = int(gs.floor(gs.atan2(vdz, gs.sqrt(vdx * vdx + vdy * vdy)) * 760.0))
+            hs = gs.u32(su) * gs.u32(2654435761) ^ gs.u32(sv) * gs.u32(2246822519)
+            hs = (hs ^ (hs >> gs.u32(15))) * gs.u32(2246822519)
+            hs = hs ^ (hs >> gs.u32(13))
+            if (hs & gs.u32(4095)) < gs.u32(9):
+                star = float((hs >> gs.u32(12)) & gs.u32(255)) / 255.0
+                twinkle = 0.02 * star * star * prm[22]
+                out_r += twinkle
+                out_g += twinkle
+                out_b += twinkle * 1.1
+    # Two walks: the view ray, then the shadow ray from the hit toward the sun
+    ox = cam[0] / vs
+    oy = cam[1] / vs
+    oz = cam[2] / vs
+    dx = vdx
+    dy = vdy
+    dz = vdz
+    lim = gs.local(gs.f32, 3)
+    lim[0] = float(bxn * 8)
+    lim[1] = float(byn * 8)
+    lim[2] = float(bzn * 8)
+    hit_t = 0.0
+    hit_m = 0
+    nax = 2
+    nsg = 1.0
+    hx = 0
+    hy = 0
+    hz = 0
+    lit = 1.0
+    for walk in range(2):
+        found = 0
+        # Entry into the world box
+        t0 = 0.0
+        t1 = 1e30
+        eax = 2
+        for a in range(3):
+            o = ox
+            d = dx
+            if a == 1:
+                o = oy
+                d = dy
+            elif a == 2:
+                o = oz
+                d = dz
+            if gs.abs(d) < 1e-9:
+                if o < 0.0 or o > lim[a]:
+                    t1 = -1.0
+            else:
+                ta = (0.0 - o) / d
+                tb = (lim[a] - o) / d
+                if gs.min(ta, tb) > t0:
+                    t0 = gs.min(ta, tb)
+                    eax = a
+                t1 = gs.min(t1, gs.max(ta, tb))
+        t = t0
+        last = eax
+        # Integer cell carried from one step to the next: in f32, recomputing it from t can fall back into the
+        # cell just left (far from the origin, a step of 1e-3 along a grazing axis is below the precision)
+        carry = 0
+        ccx = 0
+        ccy = 0
+        ccz = 0
+        if t1 > t0:
+            for it in range(768):
+                if t >= t1 or found != 0:
+                    break
+                cx = ccx
+                cy = ccy
+                cz = ccz
+                if carry == 0:
+                    cx = int(gs.floor(ox + dx * (t + 1e-3)))
+                    cy = int(gs.floor(oy + dy * (t + 1e-3)))
+                    cz = int(gs.floor(oz + dz * (t + 1e-3)))
+                carry = 0
+                if cx < 0 or cy < 0 or cz < 0 or cx >= bxn * 8 or cy >= byn * 8 or cz >= bzn * 8:
+                    break
+                bi = ((cz >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)
+                v = index[bi]
+                if v <= -2:
+                    found = 1
+                    hit_m = -2 - v
+                    hx = cx
+                    hy = cy
+                    hz = cz
+                elif v == -1:
+                    # Empty brick: jump to its exit
+                    texit = 1e30
+                    for a in range(3):
+                        d = dx
+                        o = ox
+                        c = cx >> 3
+                        if a == 1:
+                            d = dy
+                            o = oy
+                            c = cy >> 3
+                        elif a == 2:
+                            d = dz
+                            o = oz
+                            c = cz >> 3
+                        if gs.abs(d) > 1e-9:
+                            edge = float(c * 8 + 8) if d > 0.0 else float(c * 8)
+                            te = (edge - o) / d
+                            if te < texit:
+                                texit = te
+                                last = a
+                    # Next cell: across the face of exit; along the other axes, the exit point, which lies within the
+                    # brick (clamped: in f32 it could round to the far side of a face already crossed)
+                    t = gs.max(texit, t)
+                    ccx = gs.min(gs.max(int(gs.floor(ox + dx * t)), (cx >> 3) * 8), (cx >> 3) * 8 + 7)
+                    ccy = gs.min(gs.max(int(gs.floor(oy + dy * t)), (cy >> 3) * 8), (cy >> 3) * 8 + 7)
+                    ccz = gs.min(gs.max(int(gs.floor(oz + dz * t)), (cz >> 3) * 8), (cz >> 3) * 8 + 7)
+                    if last == 0:
+                        ccx = (cx >> 3) * 8 + 8 if dx > 0.0 else (cx >> 3) * 8 - 1
+                    elif last == 1:
+                        ccy = (cy >> 3) * 8 + 8 if dy > 0.0 else (cy >> 3) * 8 - 1
+                    else:
+                        ccz = (cz >> 3) * 8 + 8 if dz > 0.0 else (cz >> 3) * 8 - 1
+                    carry = 1
+                else:
+                    # Stored brick: voxel by voxel until a solid voxel or the exit of the brick
+                    sx = 1 if dx > 0.0 else -1
+                    sy = 1 if dy > 0.0 else -1
+                    sz = 1 if dz > 0.0 else -1
+                    tdx = 1.0 / gs.max(gs.abs(dx), 1e-9)
+                    tdy = 1.0 / gs.max(gs.abs(dy), 1e-9)
+                    tdz = 1.0 / gs.max(gs.abs(dz), 1e-9)
+                    tmx = (float(cx + (1 if sx > 0 else 0)) - ox) / dx if gs.abs(dx) > 1e-9 else 1e30
+                    tmy = (float(cy + (1 if sy > 0 else 0)) - oy) / dy if gs.abs(dy) > 1e-9 else 1e30
+                    tmz = (float(cz + (1 if sz > 0 else 0)) - oz) / dz if gs.abs(dz) > 1e-9 else 1e30
+                    bxb = cx >> 3
+                    byb = cy >> 3
+                    bzb = cz >> 3
+                    for k in range(25):
+                        word = mat[v * 128 + ((cz & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
+                        m = int((word >> gs.u32((cz & 3) * 8)) & gs.u32(255))
+                        if m != 0:
+                            found = 1
+                            hit_m = m
+                            hx = cx
+                            hy = cy
+                            hz = cz
+                            break
+                        if tmx < tmy and tmx < tmz:
+                            t = tmx
+                            tmx += tdx
+                            cx += sx
+                            last = 0
+                        elif tmy < tmz:
+                            t = tmy
+                            tmy += tdy
+                            cy += sy
+                            last = 1
+                        else:
+                            t = tmz
+                            tmz += tdz
+                            cz += sz
+                            last = 2
+                        if (cx >> 3) != bxb or (cy >> 3) != byb or (cz >> 3) != bzb:
+                            ccx = cx
+                            ccy = cy
+                            ccz = cz
+                            carry = 1
+                            break
+        if walk == 0:
+            if found == 0:
+                break
+            hit_t = t
+            nax = last
+            d = dx
+            if nax == 1:
+                d = dy
+            elif nax == 2:
+                d = dz
+            nsg = -1.0 if d > 0.0 else 1.0
+            hit_cell = hx | (hy << 11) | (hz << 22)
+            # Shadow ray: from the hit point, slightly off the face, toward the sun
+            ox = ox + dx * hit_t + (nsg * 0.01 if nax == 0 else 0.0)
+            oy = oy + dy * hit_t + (nsg * 0.01 if nax == 1 else 0.0)
+            oz = oz + dz * hit_t + (nsg * 0.01 if nax == 2 else 0.0)
+            dx = prm[4]
+            dy = prm[5]
+            dz = prm[6]
+        elif found != 0:
+            lit = 0.0
+    if hit_cell >= 0:
+        # Normal of the face
+        nx = nsg if nax == 0 else 0.0
+        ny = nsg if nax == 1 else 0.0
+        nz = nsg if nax == 2 else 0.0
+        # Ambient occlusion: the eight voxels around the face, one layer out
+        occ = 0
+        for s in range(8):
+            # (-1, -1) (0, -1) (1, -1) (-1, 0) (1, 0) (-1, 1) (0, 1) (1, 1)
+            oa = s - 1
+            ob = -1
+            if s == 3:
+                oa = -1
+                ob = 0
+            elif s == 4:
+                oa = 1
+                ob = 0
+            elif s >= 5:
+                oa = s - 6
+                ob = 1
+            qx = hx + (int(nsg) if nax == 0 else 0)
+            qy = hy + (int(nsg) if nax == 1 else 0)
+            qz = hz + (int(nsg) if nax == 2 else 0)
+            if nax == 0:
+                qy += oa
+                qz += ob
+            elif nax == 1:
+                qx += oa
+                qz += ob
+            else:
+                qx += oa
+                qy += ob
+            if qx >= 0 and qy >= 0 and qz >= 0 and qx < bxn * 8 and qy < byn * 8 and qz < bzn * 8:
+                vq = index[((qz >> 3) * byn + (qy >> 3)) * bxn + (qx >> 3)]
+                if vq <= -2:
+                    occ += 1
+                elif vq >= 0:
+                    wq = mat[vq * 128 + ((qz & 7) >> 2) * 64 + (qy & 7) * 8 + (qx & 7)]
+                    if ((wq >> gs.u32((qz & 3) * 8)) & gs.u32(255)) != gs.u32(0):
+                        occ += 1
+        ao = 1.0 - 0.09 * float(occ)
+        cosine = gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) * lit
+        up = 0.5 + 0.5 * nz
+        # Slight variation from voxel to voxel (as real materials)
+        hv = gs.u32(hx) * gs.u32(73856093) ^ gs.u32(hy) * gs.u32(19349663) ^ gs.u32(hz) * gs.u32(83492791)
+        hv = (hv ^ (hv >> gs.u32(13))) * gs.u32(1274126177)
+        jitter = 0.92 + 0.16 * float((hv >> gs.u32(8)) & gs.u32(255)) / 255.0
+        alb_r = palette[hit_m, 0] * jitter
+        alb_g = palette[hit_m, 1] * jitter
+        alb_b = palette[hit_m, 2] * jitter
+        amb_r = (prm[10] * up + prm[13] * (1.0 - up)) * ao
+        amb_g = (prm[11] * up + prm[14] * (1.0 - up)) * ao
+        amb_b = (prm[12] * up + prm[15] * (1.0 - up)) * ao
+        col_r = alb_r * (prm[7] * cosine / 3.14159265 + amb_r)
+        col_g = alb_g * (prm[8] * cosine / 3.14159265 + amb_g)
+        col_b = alb_b * (prm[9] * cosine / 3.14159265 + amb_b)
+        fade = gs.exp(-hit_t * vs / prm[16])
+        out_r = col_r * fade + sky_r * (1.0 - fade)
+        out_g = col_g * fade + sky_g * (1.0 - fade)
+        out_b = col_b * fade + sky_b * (1.0 - fade)
+    dist = 1e30
+    if hit_cell >= 0:
+        dist = hit_t * vs
+    return out_r, out_g, out_b, hit_cell, dist

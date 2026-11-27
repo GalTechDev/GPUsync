@@ -213,6 +213,7 @@ Math functions (`gs.name` or `math.name`):
 | rounding | `floor`, `ceil`, `abs` |
 | extremes | `gs.min(a, b, …)`, `gs.max(a, b, …)` (2 values or more) |
 | integers | `gs.mulhi(a, b)`: high half of the full product (e.g. `(a * b) >> 32` without overflow, for u32) |
+| bits | `gs.popcount(x)`: bits set; `gs.clz(x)` / `gs.ctz(x)`: leading / trailing zero bits (the width of the type for 0); same type as `x` |
 | constants | `gs.pi`, `gs.e`, `gs.tau`, `gs.inf`, `gs.nan` (and `math.pi`…) |
 
 ```python

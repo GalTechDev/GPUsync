@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .kernels.k3d import upload_f32
-from .kernels.kclouds import cloud_procedural
+from .kernels.kclouds import cloud_field, cloud_procedural
 
 
 def _band_noise(n: int, low: float, high: float, rng: np.random.Generator) -> np.ndarray:
@@ -52,6 +52,24 @@ def cloud_noise(base: int = 96, detail: int = 32, seed: int = 7) -> tuple[np.nda
     fine = 0.625 * _worley(detail, 4, rng) + 0.25 * _worley(detail, 8, rng) + 0.125 * _worley(detail, 16, rng)
     fine = (fine - fine.min()) / (fine.max() - fine.min())
     return mass.astype(np.float32), fine.astype(np.float32)
+
+
+def sky_light(sky) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Sun direction and irradiance, sky radiance from above and from the ground (means over the hemispheres), from
+    the sky of a `SkyRenderer`. Kept until the sky changes (`set_sun` makes a new table)."""
+    cached = getattr(sky, "_light_cache", None)
+    if cached is not None and cached[0] is sky._sky:
+        return cached[1]
+    table = sky._sky.numpy().astype(np.float64)  # (rows, azimuths, 3), rows: sin(elevation) = (row / (n - 1))²
+    n = table.shape[0]
+    mu = np.maximum((np.arange(n) / (n - 1)) ** 2, 2e-3)
+    # Cosine-weighted mean over the upper hemisphere: irradiance / pi
+    weight = np.gradient(mu) * mu
+    down = (table.mean(axis=1) * weight[:, None]).sum(0) / weight.sum()
+    sun, e_sun = np.asarray(sky.sun, float), np.asarray(sky._sun_gpu.numpy()[4:7], float)
+    ground = np.asarray(sky.ground_albedo, float) * (e_sun * max(sun[2], 0.0) + math.pi * down) / math.pi
+    sky._light_cache = (sky._sky, (sun, e_sun, down, ground))
+    return sun, e_sun, down, ground
 
 
 @dataclass
@@ -133,38 +151,119 @@ class ProceduralClouds:
         # reference (`SkyRenderer`) of the same density: side, front and back light, mean radiance within 12 %
         self.multiple = (0.4, 0.9, 4, 1.5)
 
-    def light(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Sun direction and irradiance, sky radiance from above and from the ground (mean over the hemisphere)."""
-        sky = self.sky
-        table = sky._sky.numpy().astype(np.float64)  # (rows, azimuths, 3), rows: sin(elevation) = (row / (n - 1))²
-        n = table.shape[0]
-        mu = np.maximum((np.arange(n) / (n - 1)) ** 2, 2e-3)
-        # Cosine-weighted mean over the upper hemisphere: irradiance / pi
-        weight = np.gradient(mu) * mu
-        down = (table.mean(axis=1) * weight[:, None]).sum(0) / weight.sum()
-        sun, e_sun = np.asarray(sky.sun, float), np.asarray(sky._sun_gpu.numpy()[4:7], float)
-        ground = np.asarray(sky.ground_albedo, float) * (e_sun * max(sun[2], 0.0) + math.pi * down) / math.pi
-        return sun, e_sun, down, ground
+    def _shape(self, c: Cumulus):
+        """Box of the cloud and its bubble field on a grid (`cloud_field`), kept while the shape does not change (a
+        cloud drifting with the wind keeps its grid: the box follows its position)."""
+        from dataclasses import replace
 
-    def render(self, cam: np.ndarray, background: tuple, clouds: list[Cumulus], *, frame: int = 0) -> tuple:
-        """RGB radiance (three planes) of `background` seen through `clouds` (one for now)."""
-        out = background
-        sun, e_sun, down, ground = self.light()
-        cam_gpu = upload_f32(np.asarray(cam, dtype=np.float32), device=self.device)
-        for c in clouds:
-            bub = c.bubbles()
+        key = (c.base, c.top, c.radius, c.growth, c.shear, c.seed)
+        cache = self.__dict__.setdefault("_shapes", {})
+        if key not in cache:
+            bub = replace(c, x=0.0, y=0.0).bubbles()
             lo = (bub[:, :3] - bub[:, 3:]).min(axis=0)
             hi = (bub[:, :3] + bub[:, 3:]).max(axis=0)
             lo[2] = c.base
+            # Nodes about every 60 m (bubbles of 150 to 500 m), 96 at most per axis
+            n = np.clip(np.ceil((hi - lo) / 60.0).astype(int) + 1, 8, 96)
+            box = np.zeros(8, dtype=np.float32)
+            box[:6] = (*lo, *hi)
+            tpl = np.zeros((n[2], n[1], n[0]), dtype=np.float32)
+            grid = cloud_field(tpl, bub, box, device=self.device)
+            if len(cache) > 64:
+                cache.clear()
+            cache[key] = (lo, hi, grid)
+        lo, hi, grid = cache[key]
+        shift = np.array([c.x, c.y, 0.0])
+        return lo + shift, hi + shift, grid
+
+    def light(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return sky_light(self.sky)
+
+    def render(self, cam: np.ndarray, background: tuple, clouds: list[Cumulus], *, frame: int = 0, depth=None, light: dict | None = None) -> tuple:
+        """RGB radiance (three planes) of `background` seen through `clouds`. `depth`: distance (m) of the scenery of
+        each pixel (clouds behind it are hidden), or None for a sky without scenery. `light`: the light of a
+        `DayCycle` (sun or moon, night), otherwise the sun of the sky by day."""
+        out = background
+        if depth is None:
+            shape = background[0].shape
+            if getattr(self, "_far", None) is None or self._far.shape != shape:
+                self._far = upload_f32(np.full(shape, 1e30, np.float32), device=self.device)
+            depth = self._far
+        sun, e_sun, down, ground = self.light()
+        if light is not None:
+            sun, e_sun, down = light["dir"], light["irradiance"], light["down"]
+            ground = 0.25 * (e_sun * max(sun[2], 0.0) + math.pi * down) / math.pi
+        cam_gpu = upload_f32(np.asarray(cam, dtype=np.float32), device=self.device)
+        for c in clouds:
+            lo, hi, grid = self._shape(c)
             prm = np.zeros(48, dtype=np.float32)
             prm[0:3], prm[3:6], prm[6:9], prm[9:12] = sun, e_sun, down, ground
-            prm[12:15] = (c.base, hi[2], len(bub))
+            prm[12:14] = (c.base, hi[2])
             prm[36:42] = (*lo, *hi)
             prm[17:22] = (c.coverage, c.extinction, c.mass_period, c.detail_period, c.erosion)
             prm[22:25] = self.offset
             prm[25:28] = self.phase
             prm[28:32] = (frame % 4096, self.aerial, c.base_sharpness, self.steps)
             prm[32:36] = self.multiple
-            bub_gpu = upload_f32(bub, device=self.device)
-            out = cloud_procedural(*out, self._mass, self._fine, bub_gpu, cam_gpu, upload_f32(prm, device=self.device), device=self.device)
+            out = cloud_procedural(*out, depth, self._mass, self._fine, grid, cam_gpu, upload_f32(prm, device=self.device), device=self.device)
         return out
+
+
+class CumulusField:
+    """Fair-weather cumulus over a square of `side` (m) around `centre`, living in game time.
+
+    Each cloud is born, grows, then dissolves (`coverage` up then down) over 20 to 50 minutes and drifts with
+    `wind` (m/s, at cloud level). Their number follows the daily cycle of convection: none in the morning, they form
+    from about 10:00, are the most numerous around 15:00 and are gone after 19:30. `advance(game_seconds, hour)`."""
+
+    def __init__(self, centre, *, side: float = 30e3, wind=(6.0, 2.0), count: int = 12, base: float = 900.0, seed: int = 1):
+        self.centre = np.asarray(centre, dtype=np.float64)[:2]
+        self.side, self.wind, self.count, self.base = float(side), np.asarray(wind, dtype=np.float64), int(count), float(base)
+        self.rng = np.random.default_rng(seed)
+        self.clouds: list[tuple[Cumulus, float, float]] = []  # (cloud, age, lifetime), game seconds
+
+    @staticmethod
+    def activity(hour: float) -> float:
+        """Share of the cumulus field present at this hour (0 to 1)."""
+        rise = min(max((hour - 9.5) / 3.0, 0.0), 1.0)
+        fall = min(max((19.5 - hour) / 2.5, 0.0), 1.0)
+        return rise * fall
+
+    def _spawn(self, hour: float) -> None:
+        r = self.rng
+        half = self.side / 2.0
+        x, y = self.centre + r.uniform(-half, half, 2)
+        # Deeper clouds in the afternoon (the boundary layer has warmed): humilis, mediocris, sometimes congestus
+        strength = min(max((hour - 10.0) / 5.0, 0.0), 1.0)
+        depth = r.uniform(500.0, 1200.0) + strength * r.uniform(0.0, 1500.0) * (1.0 if r.random() < 0.6 else 0.3)
+        radius = r.uniform(700.0, 1500.0)
+        c = Cumulus(
+            x=x, y=y, base=self.base, top=self.base + depth, radius=radius, growth=1.2 + 0.8 * min(depth / 2500.0, 1.0),
+            shear=0.05, seed=int(r.integers(1, 10**6)), coverage=0.0,
+        )  # fmt: skip
+        self.clouds.append((c, 0.0, r.uniform(1200.0, 3000.0)))
+
+    def advance(self, seconds: float, hour: float) -> None:
+        """`seconds` of game time (real seconds × `DayCycle.speed`)."""
+        alive = []
+        half = self.side / 2.0
+        for c, age, life in self.clouds:
+            age += seconds
+            if age >= life:
+                continue
+            c.x += self.wind[0] * seconds
+            c.y += self.wind[1] * seconds
+            # Out of the square downwind: gone; a new one forms elsewhere
+            if abs(c.x - self.centre[0]) > half or abs(c.y - self.centre[1]) > half:
+                continue
+            k = age / life
+            c.coverage = min(k / 0.25, 1.0) * min((1.0 - k) / 0.35, 1.0)
+            c.erosion = 0.45 + 0.35 * max(0.0, (k - 0.65) / 0.35)
+            alive.append((c, age, life))
+        self.clouds = alive
+        target = int(round(self.count * self.activity(hour)))
+        if len(self.clouds) < target and self.rng.random() < seconds / 120.0 + 0.02:
+            self._spawn(hour)
+
+    def visible(self) -> list[Cumulus]:
+        return [c for c, _, _ in self.clouds if c.coverage > 0.02]

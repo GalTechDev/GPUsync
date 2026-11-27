@@ -178,7 +178,7 @@ ERRORS = [
     ("@gs.kernel\ndef k(x: gs.f32['n'], c: gs.Out[gs.i32[4]]):\n    pass\n", ["gs.Out", "grid="]),
     ("@gs.kernel(grid='x')\ndef k(x: gs.f32['n']) -> gs.f32['n']:\n    i = gs.index()\n    return x[i]\n", ["remove the return type"]),
     ("@gs.kernel(grid='x')\ndef k(x: gs.f32['n']):\n    pass\n", ["at least one output"]),
-    ("@gs.kernel(grid='x')\ndef k(x: gs.f32['n'], c: gs.Out[gs.i32[4]]):\n    i = gs.index()\n    c[0] = 1\n", ["gs.Out output", "gs.atomic_add(c"]),
+    ("@gs.kernel(grid='x')\ndef k(x: gs.f32['n'], c: gs.Out[gs.i32[4]]):\n    i = gs.index()\n    c[0] = 1\n", ["gs.Out output", "gs.write(c", "gs.atomic_add"]),
     ("@gs.kernel(grid='x')\ndef k(x: gs.f32['n'], c: gs.Out[gs.i32[4]]):\n    i = gs.index()\n    gs.atomic_add(c, 0, c[1])\n", ["write-only"]),
     ("@gs.kernel(grid='x')\ndef k(x: gs.f32['n'], c: gs.Out[gs.f64[4]]):\n    i = gs.index()\n    gs.atomic_add(c, 0, 1.0)\n", ["f64"]),
     ("@gs.kernel(grid='x')\ndef k(x: gs.f32['n'], c: gs.Out[gs.i32[4, 4]]):\n    i = gs.index()\n    gs.atomic_add(c, i, 1)\n", ["2 dimension(s), 1 index(es)"]),
@@ -224,3 +224,121 @@ def test_output_dimension_given_by_out(dev):
     want = np.array([int(all(i % s for s in (3, 5, 7)) or i == 0) for i in range(100)], np.int32)
     want[0] = 1  # k starts at x[i]: index 0 is never cleared
     check(flags, want)
+
+
+# ── gs.write, gs.atomic_or, gs.atomic_and ──
+
+
+@gs.kernel(grid="idx")
+def scatter(idx: gs.i32["n"], val: gs.f32["n"], dst: gs.Out[gs.f32["m"]]):
+    i = gs.index()
+    gs.write(dst, idx[i], val[i])
+
+
+@gs.kernel(grid="idx")
+def set_bits(idx: gs.i32["n"], mask: gs.Out[gs.u32["w"]]):
+    i = gs.index()
+    gs.atomic_or(mask, idx[i] // 32, gs.u32(1) << gs.u32(idx[i] % 32))
+
+
+@gs.kernel(grid="idx")
+def clear_bits(idx: gs.i32["n"], mask: gs.Out[gs.u32["w"]]):
+    i = gs.index()
+    gs.atomic_and(mask, idx[i] // 32, ~(gs.u32(1) << gs.u32(idx[i] % 32)))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_write_scatters_and_keeps_the_rest(dev):
+    """Distinct indices: each written once; with out= on a result still on the device, the other cells stay."""
+    start = np.arange(1000, dtype=np.float32)
+    first = scatter(np.array([3], np.int32), np.array([-1.0], np.float32), out=start.copy(), device=dev)
+    idx = np.array([0, 999, 500, 7], np.int32)
+    got = scatter(idx, np.array([10.0, 20.0, 30.0, 40.0], np.float32), out=first, device=dev).numpy()
+    want = start.copy()
+    want[3] = -1.0
+    want[idx] = [10.0, 20.0, 30.0, 40.0]
+    np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_atomic_or_and_on_a_bit_mask(dev):
+    """Many threads setting bits of the same words: every bit set, then some cleared."""
+    rng = np.random.default_rng(3)
+    on = rng.integers(0, 32 * 64, 5000).astype(np.int32)
+    mask = set_bits(on, out=np.zeros(64, np.uint32), device=dev)
+    off = on[:700]
+    got = clear_bits(off, out=mask, device=dev).numpy()
+    want = np.zeros(32 * 64, bool)
+    want[on] = True
+    want[off] = False
+    bits = ((got[:, None] >> np.arange(32, dtype=np.uint32)) & 1).astype(bool).ravel()
+    np.testing.assert_array_equal(bits, want)
+
+
+def test_bitwise_atomics_need_integers():
+    with pytest.raises(gs.TypeMismatch, match="gs.atomic_or"):
+
+        @gs.kernel(grid="idx")
+        def bad(idx: gs.i32["n"], out: gs.Out[gs.f32["m"]]):
+            i = gs.index()
+            gs.atomic_or(out, idx[i], 1.0)
+
+
+@gs.kernel(grid="idx")
+def poke(idx: gs.i32["n"], val: gs.u32["n"], world: gs.Out[gs.u32["m"]]):
+    i = gs.index()
+    gs.write(world, idx[i], val[i])
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_long_chain_of_in_place_edits(dev):
+    """`world = poke(..., out=world)` many times: every edit kept, earlier handles see the same memory when it is
+    shared (Resident wgpu), and the chain does not grow (the owner is kept, not each intermediate result)."""
+    m = 1 << 16
+    world = poke(np.array([0], np.int32), np.array([0], np.uint32), out=np.zeros(m, np.uint32), device=dev)
+    first = world
+    for k in range(300):
+        world = poke(np.array([k], np.int32), np.array([k + 1], np.uint32), out=world, device=dev)
+    got = world.numpy()
+    assert got[:300].tolist() == list(range(1, 301)) and not got[300:].any()
+    if world.mode == "resident" and first.mode == "resident":
+        assert first.numpy()[:300].tolist() == list(range(1, 301))
+
+
+# ── old = gs.atomic_add(...): fetch-and-add ──
+
+
+@gs.kernel(grid="want")
+def allocate(want: gs.i32["n"], counter: gs.Out[gs.i32[1]], first: gs.Out[gs.i32["n"]]):
+    i = gs.index()
+    start = gs.atomic_add(counter, 0, want[i])
+    gs.write(first, i, start)
+
+
+@gs.kernel(grid="x")
+def peak_before(x: gs.f32["n"], best: gs.Out[gs.f32[1]], seen: gs.Out[gs.f32["n"]]):
+    i = gs.index()
+    old = gs.atomic_max(best, 0, x[i])
+    gs.write(seen, i, old)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_atomic_add_returns_the_old_value(dev):
+    """Each thread reserves `want[i]` slots: the ranges it gets are disjoint and cover exactly the total."""
+    want = np.random.default_rng(1).integers(0, 9, 4000).astype(np.int32)
+    counter, first = allocate(want, device=dev)
+    counter, first = counter.numpy(), first.numpy()
+    assert counter[0] == want.sum()
+    order = np.argsort(first, kind="stable")
+    order = order[want[order] > 0]  # an empty request shares its start with the next one
+    ends = first[order] + want[order]
+    assert first[order][0] == 0 and (first[order][1:] == ends[:-1]).all()
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_atomic_max_returns_the_old_value_in_f32(dev):
+    x = np.random.default_rng(2).uniform(-5, 5, 2000).astype(np.float32)
+    best, seen = peak_before(x, out=(np.full(1, -np.inf, np.float32), np.zeros(2000, np.float32)), device=dev)
+    best, seen = best.numpy(), seen.numpy()
+    assert best[0] == x.max() and (seen <= x.max()).all() and np.isin(seen[seen > -np.inf], x).all()
+    assert (seen == -np.inf).sum() == 1  # exactly one thread saw the start value

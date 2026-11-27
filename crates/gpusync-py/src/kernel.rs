@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gpusync_core::{
-    Compiled, CoreError, Device, DeviceArray, Input, Mode, TransferLimits, compile, launch, parse,
-    set_transfer_limits, source, transfer_limits,
+    Compiled, CoreError, Device, DeviceArray, Input, Mode, Storage, TransferLimits, compile, launch,
+    parse, set_transfer_limits, source, transfer_limits,
 };
 use gpusync_ir::{Const, Grid, Kernel, ParamKind, Scalar};
 use pyo3::exceptions::PyException;
@@ -272,9 +272,21 @@ impl KernelIR {
         // read it (queue order, pool events). Keeping it would block any reuse
         // in a `y = f(y)` loop (each call would allocate fresh memory).
         let mut keep = keepalive;
+        // gs.Out written in place: the result is an alias of an input's memory, whose owner must
+        // outlive it (the owner of an alias input is its own owner: no chain of aliases).
+        let mut owners: Vec<(*const DeviceArray, Py<PyAny>)> = Vec::new();
         for i in items {
             if let A::Dev(d) = i {
-                if d.get().array.mode != Mode::Resident {
+                let a = d.get();
+                match &a.array.storage {
+                    Storage::Alias(p) => {
+                        if let Some(o) = &a.owner {
+                            owners.push((*p, o.clone_ref(py)));
+                        }
+                    }
+                    _ => owners.push((&a.array as *const DeviceArray, d.clone_ref(py).into_any())),
+                }
+                if a.array.mode != Mode::Resident {
                     keep.push(d.into_any());
                 }
             }
@@ -283,9 +295,19 @@ impl KernelIR {
         // may still be computed.
         Ok(arrays
             .into_iter()
-            .map(|array| DeviceArrayPy {
-                array,
-                keepalive: Mutex::new(keep.iter().map(|o| o.clone_ref(py)).collect()),
+            .map(|array| {
+                let owner = match &array.storage {
+                    Storage::Alias(p) => owners
+                        .iter()
+                        .find(|(q, _)| std::ptr::eq(*q, *p))
+                        .map(|(_, o)| o.clone_ref(py)),
+                    _ => None,
+                };
+                DeviceArrayPy {
+                    array,
+                    keepalive: Mutex::new(keep.iter().map(|o| o.clone_ref(py)).collect()),
+                    owner,
+                }
             })
             .collect())
     }
@@ -298,6 +320,8 @@ pub struct DeviceArrayPy {
     // then the NumPy arrays it could still read.
     pub(crate) array: DeviceArray,
     keepalive: Mutex<Vec<Py<PyAny>>>,
+    /// Result whose memory this one shares (gs.Out written in place), kept while this one lives.
+    owner: Option<Py<PyAny>>,
 }
 
 #[pymethods]

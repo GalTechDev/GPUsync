@@ -170,7 +170,7 @@ impl Gpu for ClDevice {
         Storage::Cl { buf, done }
     }
     fn resident(s: &Storage) -> Option<(&ClBuffer, &ClEvent)> {
-        match s {
+        match s.resolved() {
             Storage::Cl { buf, done } => Some((buf, done)),
             // Direct result in a single chunk (checked by the caller): its buffer is reused as is.
             Storage::ClDirect {
@@ -272,7 +272,7 @@ impl Gpu for CuDevice {
         Storage::Cu { buf, done }
     }
     fn resident(s: &Storage) -> Option<(&CuBuffer, &CuEvent)> {
-        match s {
+        match s.resolved() {
             Storage::Cu { buf, done } => Some((buf, done)),
             _ => None,
         }

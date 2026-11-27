@@ -181,7 +181,8 @@ pub(crate) fn atomics(k: &Kernel) -> Vec<(u8, Scalar)> {
     fn walk(b: &Block, k: &Kernel, out: &mut Vec<(u8, Scalar)>) {
         for s in b {
             match s {
-                Stmt::Atomic { op, param, .. } => {
+                // Only add / min / max need helpers (float compare-and-swap loops)
+                Stmt::Atomic { op, param, .. } if matches!(op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max) => {
                     let a = (*op as u8, k.params[*param].ty);
                     if !out.contains(&a) {
                         out.push(a);

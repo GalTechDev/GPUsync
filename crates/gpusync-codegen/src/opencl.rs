@@ -177,6 +177,33 @@ impl Gen<'_> {
                     Intrinsic::Max if args[0].ty.is_int64() => {
                         format!("(({0}) > ({1}) ? ({0}) : ({1}))", a[0], a[1])
                     }
+                    // Bit counts, as the type of the argument. CUDA: __popc, __clz, __ffs (1 + ctz, 0 for 0);
+                    // OpenCL 1.2: popcount and clz, ctz from clz of the lowest set bit.
+                    Intrinsic::PopCount | Intrinsic::Clz | Intrinsic::Ctz => {
+                        let t = args[0].ty;
+                        let ct = c_type(t);
+                        let width = if t.is_int64() { 64 } else { 32 };
+                        let x = &a[0];
+                        let body = match (f, self.cuda, t.is_int64()) {
+                            (Intrinsic::PopCount, true, false) => format!("__popc((unsigned int)({x}))"),
+                            (Intrinsic::PopCount, true, true) => format!("__popcll((unsigned long long)({x}))"),
+                            (Intrinsic::Clz, true, false) => format!("__clz((int)({x}))"),
+                            (Intrinsic::Clz, true, true) => format!("__clzll((long long)({x}))"),
+                            (Intrinsic::Ctz, true, false) => {
+                                format!("(({x}) == 0 ? 32 : __ffs((int)({x})) - 1)")
+                            }
+                            (Intrinsic::Ctz, true, true) => {
+                                format!("(({x}) == 0 ? 64 : __ffsll((long long)({x})) - 1)")
+                            }
+                            (Intrinsic::PopCount, false, _) => format!("popcount({x})"),
+                            (Intrinsic::Clz, false, _) => format!("clz({x})"),
+                            _ => format!(
+                                "(({x}) == 0 ? ({ct}){width} : ({ct}){} - clz(({x}) & (({ct})0 - ({x}))))",
+                                width - 1
+                            ),
+                        };
+                        format!("(({ct})({body}))")
+                    }
                     Intrinsic::Abs => a[0].clone(),
                     Intrinsic::Min if float => {
                         format!("{}({}, {})", self.math("fmin", args[0].ty), a[0], a[1])
@@ -398,11 +425,13 @@ impl Gen<'_> {
                 value,
                 err,
                 code,
+                result,
             } => {
                 let ty = self.k.params[*param].ty;
                 let p = param_name(self.k, *param);
                 let e = param_name(self.k, *err);
                 let (idx, ok, v) = (self.index(index), self.expr(in_bounds), self.expr(value));
+                let res = result.map(|l| local_name(self.k, l));
                 self.out.line("{");
                 self.out.depth += 1;
                 let it = match (self.wide, self.cuda) {
@@ -411,9 +440,13 @@ impl Gen<'_> {
                     (true, false) => "long",
                 };
                 self.out.line(format!("const {it} gs_ai = {idx};"));
+                if let Some(r) = &res {
+                    self.out.line(format!("{r} = ({})0;", c_type(ty)));
+                }
                 self.out.line(format!("if ({ok}) {{"));
-                let cu = ["atomicAdd", "atomicMin", "atomicMax"][*op as usize];
+                let cu = ["atomicAdd", "atomicMin", "atomicMax", "", "atomicOr", "atomicAnd"][*op as usize];
                 let call = match ty {
+                    _ if *op == AtomicOp::Write => format!("{p}[gs_ai] = {v};"),
                     // CUDA: native atomic float addition; min and max emulated.
                     Scalar::F32 if self.cuda && *op == AtomicOp::Add => {
                         format!("atomicAdd(&{p}[gs_ai], {v});")
@@ -422,7 +455,10 @@ impl Gen<'_> {
                     _ if self.cuda => format!("{cu}(&{p}[gs_ai], {v});"),
                     _ => format!("atomic_{}(&{p}[gs_ai], {v});", op.name()),
                 };
-                self.out.line(format!("    {call}"));
+                match &res {
+                    Some(r) if *op != AtomicOp::Write => self.out.line(format!("    {r} = {call}")),
+                    _ => self.out.line(format!("    {call}")),
+                }
                 self.out.line("} else {");
                 let amax = if self.cuda { "atomicMax" } else { "atomic_max" };
                 self.out.line(format!("    {amax}(&{e}[0], {code}u);"));
@@ -493,6 +529,9 @@ pub(crate) fn intrinsic_name(f: Intrinsic) -> &'static str {
         Intrinsic::Min => "min",
         Intrinsic::Max => "max",
         Intrinsic::MulHi => "mul_hi",
+        Intrinsic::PopCount => "popcount",
+        Intrinsic::Clz => "clz",
+        Intrinsic::Ctz => "ctz",
     }
 }
 
@@ -669,7 +708,7 @@ fn emit_c(
                 "fmaxf(__uint_as_float(prev), v)",
             ][op as usize];
             g.out.line(format!(
-                "__device__ inline void gs_atomic_{name}_f32(float* p, float v) {{\n    unsigned int* u = (unsigned int*)p;\n    unsigned int prev, old = *u;\n    do {{\n        prev = old;\n        old = atomicCAS(u, prev, __float_as_uint({combine}));\n    }} while (old != prev);\n}}"
+                "__device__ inline float gs_atomic_{name}_f32(float* p, float v) {{\n    unsigned int* u = (unsigned int*)p;\n    unsigned int prev, old = *u;\n    do {{\n        prev = old;\n        old = atomicCAS(u, prev, __float_as_uint({combine}));\n    }} while (old != prev);\n    return __uint_as_float(prev);\n}}"
             ));
         } else if ty == Scalar::F32 {
             let name = ["add", "min", "max"][op as usize];
@@ -679,7 +718,7 @@ fn emit_c(
                 "fmax(as_float(prev), v)",
             ][op as usize];
             g.out.line(format!(
-                "inline void gs_atomic_{name}_f32(__global float* p, float v) {{\n    volatile __global uint* u = (volatile __global uint*)p;\n    uint prev, old = *u;\n    do {{\n        prev = old;\n        old = atomic_cmpxchg(u, prev, as_uint({combine}));\n    }} while (old != prev);\n}}"
+                "inline float gs_atomic_{name}_f32(__global float* p, float v) {{\n    volatile __global uint* u = (volatile __global uint*)p;\n    uint prev, old = *u;\n    do {{\n        prev = old;\n        old = atomic_cmpxchg(u, prev, as_uint({combine}));\n    }} while (old != prev);\n    return as_float(prev);\n}}"
             ));
         }
     }

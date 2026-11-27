@@ -45,6 +45,32 @@ def mulhi(a, b):
     return _np.asarray(full >> bits).astype(a.dtype)
 
 
+def _bits(a):
+    a = _np.asarray(a)
+    if a.dtype.kind not in "iu":
+        raise TypeError("gs.popcount / gs.clz / gs.ctz expect integers")
+    return a, a.dtype.itemsize * 8, a.astype(_np.uint64) & _np.uint64((1 << (a.dtype.itemsize * 8)) - 1)
+
+
+def popcount(x):
+    """Number of bits set in an integer (32 or 64 bits), as the same type. In a kernel: native GPU instruction."""
+    a, bits, u = _bits(x)
+    return _np.asarray(_np.vectorize(lambda v: bin(int(v)).count("1"), otypes=[_np.int64])(u)).astype(a.dtype)
+
+
+def clz(x):
+    """Number of leading zero bits (the width of the type for 0)."""
+    a, bits, u = _bits(x)
+    return _np.asarray(_np.vectorize(lambda v: bits - int(v).bit_length(), otypes=[_np.int64])(u)).astype(a.dtype)
+
+
+def ctz(x):
+    """Number of trailing zero bits (the width of the type for 0)."""
+    a, bits, u = _bits(x)
+    f = lambda v: bits if int(v) == 0 else (int(v) & -int(v)).bit_length() - 1
+    return _np.asarray(_np.vectorize(f, otypes=[_np.int64])(u)).astype(a.dtype)
+
+
 def index():
     """In an indexed kernel: coordinates of the output cell being computed (`i, j = gs.index()`).
 
@@ -107,6 +133,24 @@ def atomic_max(out, index, value):
     _np.maximum.at(out, index, value)
 
 
+def atomic_or(out, index, value):
+    """In a kernel with grid=: out[index] |= value (integers), without conflicts: sets bits of a mask."""
+    _np.bitwise_or.at(out, index, value)
+
+
+def atomic_and(out, index, value):
+    """In a kernel with grid=: out[index] &= value (integers), without conflicts: clears bits of a mask."""
+    _np.bitwise_and.at(out, index, value)
+
+
+def write(out, index, value):
+    """In a kernel with grid=: out[index] = value. If several cells write the same place, one of them wins.
+
+    With `out=` set to an array that is still on the GPU, the kernel changes it in place: only the cells written
+    move, the rest of the array is not copied (editing a few voxels of a large world)."""
+    out[index] = value
+
+
 pi = _m.pi
 e = _m.e
 tau = _m.tau
@@ -115,5 +159,5 @@ nan = _m.nan
 
 __all__ = [
     "sqrt", "exp", "exp2", "log", "log2", "sin", "cos", "tan", "tanh", "atan2",
-    "floor", "ceil", "pow", "abs", "min", "max", "mulhi", "index", "local", "shared", "lane", "barrier", "matmul_u8", "store", "atomic_add", "atomic_min", "atomic_max", "pi", "e", "tau", "inf", "nan",
+    "floor", "ceil", "pow", "abs", "min", "max", "mulhi", "popcount", "clz", "ctz", "index", "local", "shared", "lane", "barrier", "matmul_u8", "store", "atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and", "write", "pi", "e", "tau", "inf", "nan",
 ]

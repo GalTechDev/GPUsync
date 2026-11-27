@@ -90,6 +90,19 @@ pub enum Storage {
     Host { ptr: *mut u8 },
     /// Host memory allocated lazily on the Rust side (Flux / CPU fallback if the caller did not pre-allocate).
     HostOwned(Vec<u8>),
+    /// The same memory as another result (a gs.Out written in place with `out=`): the caller keeps that
+    /// result alive as long as this one. Always points to a result that owns its memory.
+    Alias(*const DeviceArray),
+}
+
+impl Storage {
+    /// The storage that owns the memory (follows an alias).
+    pub fn resolved(&self) -> &Storage {
+        match self {
+            Storage::Alias(p) => unsafe { &(**p).storage },
+            s => s,
+        }
+    }
 }
 
 unsafe impl Send for Storage {}
@@ -118,7 +131,7 @@ impl DeviceArray {
 
     /// Host pointer if the result is (or will be) directly in host memory.
     pub fn host_ptr(&self) -> Option<*mut u8> {
-        match &self.storage {
+        match self.storage.resolved() {
             Storage::ClDirect { ptr, .. }
             | Storage::WgDirect { ptr, .. }
             | Storage::Host { ptr } => Some(*ptr),
@@ -135,7 +148,7 @@ impl DeviceArray {
     pub unsafe fn read_into(&self, dst: *mut u8) -> R<()> {
         let n = self.bytes();
         let chunk = transfer_limits().chunk_bytes;
-        match (&self.storage, &self.device) {
+        match (self.storage.resolved(), &self.device) {
             (Storage::ClDirect { bufs, ptr, .. }, Device::Cl(d)) => {
                 for b in bufs {
                     d.sync_host(b).map_err(dev_err)?;
@@ -601,10 +614,26 @@ type Planned = R<(Vec<Storage>, Mode, bool)>;
 /// `NoCopy` buffer already created on host memory is reused as is; wgpu's single queue
 /// orders both computations, without waiting for the host).
 fn wg_buf(s: &Storage) -> Option<&WgBuffer> {
-    match s {
+    match s.resolved() {
         Storage::Wg(b) => Some(b),
         Storage::WgDirect { bufs, .. } => bufs.first(),
         _ => None,
+    }
+}
+
+/// gs.Out at position `i` that can be written in place: a Resident wgpu result, not passed as another parameter.
+fn in_place_wg(a: &DeviceArray, ins: &[In], i: usize) -> bool {
+    matches!(a.storage.resolved(), Storage::Wg(_))
+        && ins.iter().enumerate().all(|(j, x)| {
+            j == i || !matches!(x, In::Dev(b) if std::ptr::eq(owner(b), owner(a)))
+        })
+}
+
+/// The result that owns the memory of `a` (itself, or the target of its alias).
+fn owner(a: &DeviceArray) -> *const DeviceArray {
+    match &a.storage {
+        Storage::Alias(p) => *p,
+        _ => a as *const DeviceArray,
     }
 }
 
@@ -614,7 +643,7 @@ fn reusable_direct(a: &DeviceArray, dev: &Device) -> bool {
     if a.device.id() != dev.id() {
         return false;
     }
-    match &a.storage {
+    match a.storage.resolved() {
         Storage::WgDirect { bufs, .. } => bufs.first().is_some_and(|b| b.bytes >= a.bytes()),
         Storage::ClDirect {
             bufs,
@@ -2160,6 +2189,12 @@ unsafe fn rows_wg(
                 };
                 Some(b)
             }
+            // gs.Out given with out= and still on this GPU, read by no other parameter: written in place
+            // (the result is an alias of it), without copying the whole array
+            In::Dev(a) if rows.writable[i] && fits && in_place_wg(a, ins, i) => {
+                resident_bytes += a.bytes() as u64;
+                None
+            }
             In::Dev(a) if rows.writable[i] => {
                 let bytes = a.bytes();
                 resident_bytes += bytes as u64;
@@ -2229,7 +2264,11 @@ unsafe fn rows_wg(
         drop(refs);
         let mut storages: Vec<Storage> = obufs.into_iter().map(Storage::Wg).collect();
         for i in (0..ins.len()).filter(|i| rows.writable[*i]) {
-            storages.push(Storage::Wg(owned[i].take().unwrap()));
+            storages.push(match (owned[i].take(), &ins[i]) {
+                (Some(b), _) => Storage::Wg(b),
+                (None, In::Dev(a)) => Storage::Alias(owner(a)),
+                (None, In::Host(..)) => unreachable!(),
+            });
         }
         return Ok((storages, Mode::Resident, false));
     }

@@ -159,6 +159,23 @@ impl Gen<'_> {
                         format!("gs_mulhi_{}({}, {})", args[0].ty.name(), a[0], a[1])
                     }
                     Intrinsic::Abs if args[0].ty.is_unsigned() => a[0].clone(),
+                    // 64 bits: on the two halves (no 64-bit bit counts in every WGSL backend)
+                    Intrinsic::PopCount | Intrinsic::Clz | Intrinsic::Ctz if args[0].ty.is_int64() => {
+                        let t = w_type(args[0].ty);
+                        let (lo, hi) = (format!("u32({})", a[0]), format!("u32(({}) >> 32u)", a[0]));
+                        match f {
+                            Intrinsic::PopCount => format!("{t}(countOneBits({lo}) + countOneBits({hi}))"),
+                            Intrinsic::Clz => format!(
+                                "{t}(select(32u + countLeadingZeros({lo}), countLeadingZeros({hi}), {hi} != 0u))"
+                            ),
+                            _ => format!(
+                                "{t}(select(32u + countTrailingZeros({hi}), countTrailingZeros({lo}), {lo} != 0u))"
+                            ),
+                        }
+                    }
+                    Intrinsic::PopCount => format!("countOneBits({})", a[0]),
+                    Intrinsic::Clz => format!("countLeadingZeros({})", a[0]),
+                    Intrinsic::Ctz => format!("countTrailingZeros({})", a[0]),
                     _ => format!("{}({})", intrinsic_name(*f), a.join(", ")),
                 }
             }
@@ -188,6 +205,9 @@ impl Gen<'_> {
             for s in b {
                 match s {
                     Stmt::Assign { local, .. } => c[*local] += 1,
+                    Stmt::Atomic {
+                        result: Some(l), ..
+                    } => c[*l] += 2, // written by the atomic: never constant
                     Stmt::For { var, body, .. } => {
                         c[*var] += 2; // loop variable: never constant
                         count(body, c);
@@ -296,27 +316,39 @@ impl Gen<'_> {
                 value,
                 err,
                 code,
+                result,
             } => {
                 let ty = self.k.params[*param].ty;
                 let p = param_name(self.k, *param);
                 let e = param_name(self.k, *err);
                 let (idx, ok, v) = (self.expr(index), self.expr(in_bounds), self.expr(value));
+                let res = result.map(|l| local_name(self.k, l));
                 self.out.line("{");
                 self.out.depth += 1;
                 self.out.line(format!("let gs_ai = {idx};"));
                 self.out.line(format!("let gs_av = {v};"));
+                if let Some(r) = &res {
+                    self.out.line(format!("{r} = {}(0);", w_type(ty)));
+                }
                 self.out.line(format!("if ({ok}) {{"));
                 let f = match op {
                     AtomicOp::Add => "atomicAdd",
                     AtomicOp::Min => "atomicMin",
                     AtomicOp::Max => "atomicMax",
+                    AtomicOp::Write => "atomicStore",
+                    AtomicOp::Or => "atomicOr",
+                    AtomicOp::And => "atomicAnd",
                 };
-                if ty == Scalar::F32 {
+                if *op == AtomicOp::Write {
+                    let bits = if ty == Scalar::F32 { "bitcast<u32>(gs_av)" } else { "gs_av" };
+                    self.out
+                        .line(format!("    atomicStore(&{p}[u32(gs_ai)], {bits});"));
+                } else if ty == Scalar::F32 {
                     // No float atomics in WGSL: compare-and-swap loop on the bits.
                     let combine = match op {
                         AtomicOp::Add => "bitcast<f32>(gs_old) + gs_av",
                         AtomicOp::Min => "min(bitcast<f32>(gs_old), gs_av)",
-                        AtomicOp::Max => "max(bitcast<f32>(gs_old), gs_av)",
+                        _ => "max(bitcast<f32>(gs_old), gs_av)",
                     };
                     self.out
                         .line(format!("    var gs_old = atomicLoad(&{p}[u32(gs_ai)]);"));
@@ -327,9 +359,13 @@ impl Gen<'_> {
                     self.out.line("        if (gs_r.exchanged) { break; }");
                     self.out.line("        gs_old = gs_r.old_value;");
                     self.out.line("    }");
+                    if let Some(r) = &res {
+                        self.out.line(format!("    {r} = bitcast<f32>(gs_old);"));
+                    }
                 } else {
+                    let lhs = res.as_ref().map_or("_".to_string(), |r| r.clone());
                     self.out
-                        .line(format!("    _ = {f}(&{p}[u32(gs_ai)], gs_av);"));
+                        .line(format!("    {lhs} = {f}(&{p}[u32(gs_ai)], gs_av);"));
                 }
                 self.out.line("} else {");
                 self.out

@@ -286,7 +286,8 @@ pub enum Stmt {
         n: u32,
         k: u32,
     },
-    /// `gs.atomic_add(param, index, value)` (or min, max) on a `gs.Out` array. If `in_bounds`
+    /// `gs.atomic_add(param, index, value)` (or min, max, or, and), or `gs.write` (plain store), on a
+    /// `gs.Out` array. If `in_bounds`
     /// is false, nothing is written: `code` is reported in `gs_err[0]` (atomic maximum) and
     /// the index in `gs_err[1]`.
     Atomic {
@@ -297,6 +298,9 @@ pub enum Stmt {
         value: Expr,
         err: usize,
         code: u32,
+        /// `old = gs.atomic_add(...)`: local that receives the value of the cell before the operation (0 if the
+        /// index is out of bounds).
+        result: Option<usize>,
     },
 }
 
@@ -305,6 +309,11 @@ pub enum AtomicOp {
     Add,
     Min,
     Max,
+    /// `gs.write`: plain store (the last write of the cell wins).
+    Write,
+    /// Bitwise or / and on integers (`gs.atomic_or`, `gs.atomic_and`).
+    Or,
+    And,
 }
 
 impl AtomicOp {
@@ -313,6 +322,9 @@ impl AtomicOp {
             AtomicOp::Add => "add",
             AtomicOp::Min => "min",
             AtomicOp::Max => "max",
+            AtomicOp::Write => "write",
+            AtomicOp::Or => "or",
+            AtomicOp::And => "and",
         }
     }
 }
@@ -408,6 +420,12 @@ pub enum Intrinsic {
     Max,
     /// High half of the full product of two integers of the same type (`gs.mulhi`).
     MulHi,
+    /// Number of bits set (`gs.popcount`), integers only, same type as the argument.
+    PopCount,
+    /// Number of leading zero bits (`gs.clz`): the width of the type for 0.
+    Clz,
+    /// Number of trailing zero bits (`gs.ctz`): the width of the type for 0.
+    Ctz,
 }
 
 impl Intrinsic {
@@ -427,7 +445,21 @@ impl Intrinsic {
     pub fn accepts_int(self) -> bool {
         matches!(
             self,
-            Intrinsic::Abs | Intrinsic::Min | Intrinsic::Max | Intrinsic::MulHi
+            Intrinsic::Abs
+                | Intrinsic::Min
+                | Intrinsic::Max
+                | Intrinsic::MulHi
+                | Intrinsic::PopCount
+                | Intrinsic::Clz
+                | Intrinsic::Ctz
+        )
+    }
+
+    /// Integers only (`gs.mulhi`, bit counts).
+    pub fn int_only(self) -> bool {
+        matches!(
+            self,
+            Intrinsic::MulHi | Intrinsic::PopCount | Intrinsic::Clz | Intrinsic::Ctz
         )
     }
 }
@@ -459,6 +491,9 @@ impl Intrinsic {
                 | Intrinsic::Min
                 | Intrinsic::Max
                 | Intrinsic::MulHi
+                | Intrinsic::PopCount
+                | Intrinsic::Clz
+                | Intrinsic::Ctz
         )
     }
 
@@ -481,6 +516,9 @@ impl Intrinsic {
             Intrinsic::Min => "min",
             Intrinsic::Max => "max",
             Intrinsic::MulHi => "gs.mulhi",
+            Intrinsic::PopCount => "gs.popcount",
+            Intrinsic::Clz => "gs.clz",
+            Intrinsic::Ctz => "gs.ctz",
         }
     }
 }

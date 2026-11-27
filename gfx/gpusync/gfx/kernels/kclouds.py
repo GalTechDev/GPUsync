@@ -13,24 +13,26 @@ def cloud_procedural(
     bg_r: gs.f32["h", "w"],
     bg_g: gs.f32["h", "w"],
     bg_b: gs.f32["h", "w"],
+    scenery: gs.f32["h", "w"],
     base: gs.f32["nb", "nb2", "nb3"],
     detail: gs.f32["nd", "nd2", "nd3"],
-    bub: gs.f32["nbub", "c4"],
+    field_grid: gs.f32["gz", "gy", "gx"],
     cam: gs.f32["c16"],
     prm: gs.f32["c48"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"]):
-    """RGB radiance of the background `bg` seen through the clouds.
+    """RGB radiance of the background `bg` seen through the clouds; `scenery`: distance (m) of what is drawn in the
+    background (scenery hides the clouds behind it).
 
     `prm`: 0-2 direction toward the sun, 3-5 sun irradiance, 6-8 sky radiance from above, 9-11 radiance from the
-    ground, 12 cloud base (m), 13 top, 14 number of bubbles, 17 coverage, 18 maximum extinction
+    ground, 12 cloud base (m), 13 top, 17 coverage, 18 maximum extinction
     (1/m), 19 period of the base noise (m), 20 period of the detail noise, 21 erosion, 22-24 noise offset (m, wind),
     25 forward and 26 backward asymmetry, 27 weight of the forward lobe, 28 frame number, 29 distance of the aerial
     perspective (m), 30 sharpness of the base (fraction of the height), 31 number of steps, 32 attenuation and 33 weight
     of each multiple-scattering octave, 34 number of octaves, 35 weight of the ambient light, 36-41 box around the
     cloud (x, y, z low then high).
 
-    The cloud mask is the union of the bubbles `bub` (x, y, z, radius), each one sitting on a full column down to the
-    flat base: a solid cloud under a lumpy top, like the towers of thermals."""
+    The cloud mask comes from `field_grid` (`cloud_field`, over the box), read with trilinear interpolation: the union
+    of the bubbles, each one sitting on a full column down to the flat base."""
     py, px = gs.index()
     hh = bg_r.shape[0]
     ww = bg_r.shape[1]
@@ -48,7 +50,9 @@ def cloud_procedural(
     bb = bg_b[py, px]
     zb = prm[12]
     zt = prm[13]
-    nbub = int(prm[14])
+    gxn = field_grid.shape[2]
+    gyn = field_grid.shape[1]
+    gzn = field_grid.shape[0]
     # Box around the cloud
     lo = gs.local(gs.f32, 3)
     hi = gs.local(gs.f32, 3)
@@ -74,6 +78,7 @@ def cloud_procedural(
             t1 = gs.min(t1, gs.max(ta, tb))
     if rz < 0.0:
         t1 = gs.min(t1, -cam[2] / rz)
+    t1 = gs.min(t1, scenery[py, px])
     if t1 <= t0:
         return br, bgc, bb
     nb = base.shape[0]
@@ -111,16 +116,21 @@ def cloud_procedural(
         y = cam[1] + ry * s
         z = cam[2] + rz * s
         h = (z - zb) / (zt - zb)
-        # Cloud mask: union of the bubbles, flat base
-        field = 0.0
-        for bi in range(160):
-            if bi >= nbub:
-                break
-            ex0 = x - bub[bi, 0]
-            ey0 = y - bub[bi, 1]
-            ez0 = gs.max(z - bub[bi, 2], 0.0)
-            rb = bub[bi, 3]
-            field = gs.max(field, 1.0 - (ex0 * ex0 + ey0 * ey0 + ez0 * ez0) / (rb * rb))
+        # Cloud mask: precomputed field of the bubbles, trilinear
+        fgx = gs.min(gs.max((x - lo[0]) / (hi[0] - lo[0]) * float(gxn - 1), 0.0), float(gxn) - 1.001)
+        fgy = gs.min(gs.max((y - lo[1]) / (hi[1] - lo[1]) * float(gyn - 1), 0.0), float(gyn) - 1.001)
+        fgz = gs.min(gs.max((z - lo[2]) / (hi[2] - lo[2]) * float(gzn - 1), 0.0), float(gzn) - 1.001)
+        gi = int(fgx)
+        gj = int(fgy)
+        gk = int(fgz)
+        wx0 = fgx - float(gi)
+        wy0 = fgy - float(gj)
+        wz0 = fgz - float(gk)
+        f00 = field_grid[gk, gj, gi] * (1.0 - wx0) + field_grid[gk, gj, gi + 1] * wx0
+        f01 = field_grid[gk, gj + 1, gi] * (1.0 - wx0) + field_grid[gk, gj + 1, gi + 1] * wx0
+        f10 = field_grid[gk + 1, gj, gi] * (1.0 - wx0) + field_grid[gk + 1, gj, gi + 1] * wx0
+        f11 = field_grid[gk + 1, gj + 1, gi] * (1.0 - wx0) + field_grid[gk + 1, gj + 1, gi + 1] * wx0
+        field = (f00 * (1.0 - wy0) + f01 * wy0) * (1.0 - wz0) + (f10 * (1.0 - wy0) + f11 * wy0) * wz0
         mask = gs.min(gs.max(field * 1.25, 0.0), 1.0) * coverage
         grad = gs.min(gs.max(h / sharp, 0.0), 1.0)
         dens = 0.0
@@ -187,14 +197,21 @@ def cloud_procedural(
                 lh = (lz - zb) / (zt - zb)
                 if lh < 1.0:
                     lfield = 0.0
-                    for bj in range(160):
-                        if bj >= nbub:
-                            break
-                        fx0 = lx - bub[bj, 0]
-                        fy0 = ly - bub[bj, 1]
-                        fz0 = gs.max(lz - bub[bj, 2], 0.0)
-                        rl = bub[bj, 3]
-                        lfield = gs.max(lfield, 1.0 - (fx0 * fx0 + fy0 * fy0 + fz0 * fz0) / (rl * rl))
+                    if lx >= lo[0] and lx <= hi[0] and ly >= lo[1] and ly <= hi[1]:
+                        lgx = gs.min(gs.max((lx - lo[0]) / (hi[0] - lo[0]) * float(gxn - 1), 0.0), float(gxn) - 1.001)
+                        lgy = gs.min(gs.max((ly - lo[1]) / (hi[1] - lo[1]) * float(gyn - 1), 0.0), float(gyn) - 1.001)
+                        lgz = gs.min(gs.max((lz - lo[2]) / (hi[2] - lo[2]) * float(gzn - 1), 0.0), float(gzn) - 1.001)
+                        li = int(lgx)
+                        lj = int(lgy)
+                        lk = int(lgz)
+                        vx0 = lgx - float(li)
+                        vy0 = lgy - float(lj)
+                        vz0 = lgz - float(lk)
+                        g00 = field_grid[lk, lj, li] * (1.0 - vx0) + field_grid[lk, lj, li + 1] * vx0
+                        g01 = field_grid[lk, lj + 1, li] * (1.0 - vx0) + field_grid[lk, lj + 1, li + 1] * vx0
+                        g10 = field_grid[lk + 1, lj, li] * (1.0 - vx0) + field_grid[lk + 1, lj, li + 1] * vx0
+                        g11 = field_grid[lk + 1, lj + 1, li] * (1.0 - vx0) + field_grid[lk + 1, lj + 1, li + 1] * vx0
+                        lfield = (g00 * (1.0 - vy0) + g01 * vy0) * (1.0 - vz0) + (g10 * (1.0 - vy0) + g11 * vy0) * vz0
                     lmask = gs.min(gs.max(lfield * 1.25, 0.0), 1.0) * coverage
                     lgrad = gs.min(gs.max(lh / sharp, 0.0), 1.0)
                     if lmask * lgrad > 0.0:
@@ -265,3 +282,21 @@ def cloud_procedural(
     out_g = bgc * tr + (lg * fade + bgc * alpha * (1.0 - fade))
     out_b = bb * tr + (lb * fade + bb * alpha * (1.0 - fade))
     return out_r, out_g, out_b
+
+
+@gs.kernel
+def cloud_field(tpl: gs.f32["gz", "gy", "gx"], bub: gs.f32["nbub", "c4"], box: gs.f32["c8"]) -> gs.f32["gz", "gy", "gx"]:
+    """Field of the bubbles at the nodes of a grid over the box `box` (x, y, z low then high): max over the bubbles of
+    `1 - d²/r²`, `d` measured to the bubble or to the column under it (down to the base). Computed once per cloud."""
+    k, j, i = gs.index()
+    x = box[0] + (box[3] - box[0]) * float(i) / float(tpl.shape[2] - 1)
+    y = box[1] + (box[4] - box[1]) * float(j) / float(tpl.shape[1] - 1)
+    z = box[2] + (box[5] - box[2]) * float(k) / float(tpl.shape[0] - 1)
+    field = -1.0
+    for b in range(bub.shape[0]):
+        ex0 = x - bub[b, 0]
+        ey0 = y - bub[b, 1]
+        ez0 = gs.max(z - bub[b, 2], 0.0)
+        rb = bub[b, 3]
+        field = gs.max(field, 1.0 - (ex0 * ex0 + ey0 * ey0 + ez0 * ez0) / (rb * rb))
+    return field

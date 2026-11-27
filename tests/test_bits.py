@@ -195,3 +195,62 @@ def literals(x: gs.i64[:]) -> gs.i64[:]:
 def test_literal_folding():
     x = np.arange(10, dtype=np.int64)
     check(literals(x, device="cpu"), x + ((1 << 40) | 0xFF) - (~5 ^ 3) + (-17 >> 2))
+
+
+# ── gs.popcount, gs.clz, gs.ctz ──
+
+
+@gs.kernel
+def counts_i32(x: gs.i32[:]) -> (gs.i32[:], gs.i32[:], gs.i32[:]):
+    return gs.popcount(x), gs.clz(x), gs.ctz(x)
+
+
+@gs.kernel
+def counts_u32(x: gs.u32[:]) -> (gs.u32[:], gs.u32[:], gs.u32[:]):
+    return gs.popcount(x), gs.clz(x), gs.ctz(x)
+
+
+@gs.kernel
+def counts_i64(x: gs.i64[:]) -> (gs.i64[:], gs.i64[:], gs.i64[:]):
+    return gs.popcount(x), gs.clz(x), gs.ctz(x)
+
+
+@gs.kernel
+def counts_u64(x: gs.u64[:]) -> (gs.u64[:], gs.u64[:], gs.u64[:]):
+    return gs.popcount(x), gs.clz(x), gs.ctz(x)
+
+
+def _expected(x, bits):
+    u = [int(v) & ((1 << bits) - 1) for v in x]
+    pop = [bin(v).count("1") for v in u]
+    clz = [bits - v.bit_length() for v in u]
+    ctz = [bits if v == 0 else (v & -v).bit_length() - 1 for v in u]
+    return [np.array(a, dtype=x.dtype) for a in (pop, clz, ctz)]
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+@pytest.mark.parametrize("dtype, kernel", [(np.int32, counts_i32), (np.uint32, counts_u32), (np.int64, counts_i64), (np.uint64, counts_u64)])
+def test_bit_counts(dev, dtype, kernel):
+    """Edge cases (0, all ones, one bit, sign bit) and random values, against Python integers."""
+    bits = np.dtype(dtype).itemsize * 8
+    if bits == 64 and not has_int64(dev):
+        pytest.skip("no 64-bit integers on this device")
+    info = np.iinfo(dtype)
+    edge = [0, 1, 2, 3, info.max, info.min, 1 << (bits - 2), (1 << (bits - 2)) + 1]
+    rand = RNG.integers(info.min, info.max, 1000, dtype=dtype, endpoint=True)
+    x = np.concatenate([np.array(edge, dtype=dtype), rand])
+    got = [np.asarray(g) for g in kernel(x, device=dev)]
+    for g, e, name in zip(got, _expected(x, bits), ("popcount", "clz", "ctz")):
+        np.testing.assert_array_equal(g, e, err_msg=f"{name} {np.dtype(dtype).name}")
+
+
+def test_bit_counts_outside_a_kernel_and_type_errors():
+    x = np.array([0, 1, 0b1011000, -1], dtype=np.int32)
+    assert gs.popcount(x).tolist() == [0, 1, 3, 32]
+    assert gs.clz(x).tolist() == [32, 31, 25, 0]
+    assert gs.ctz(x).tolist() == [32, 0, 3, 0]
+    with pytest.raises(gs.TypeMismatch, match="gs.popcount"):
+
+        @gs.kernel
+        def bad(x: gs.f32[:]) -> gs.f32[:]:
+            return gs.popcount(x)

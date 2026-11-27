@@ -90,15 +90,20 @@ stops the thread early ("this measurement does not count").
 - `grid=("n",)`: one thread per value of dimension `n`, useful when the input has other axes (for instance
   `xy: gs.f32["n", 2]`, points with two coordinates: one thread per point, not one per coordinate).
 
-**The three writes:**
+**The writes:**
 
 | | Effect | For |
 |---|---|---|
 | `gs.atomic_add(output, cell, value)` | `output[cell] += value` | counting, accumulating |
 | `gs.atomic_min(output, cell, value)` | `output[cell] = min(output[cell], value)` | the smallest per cell |
 | `gs.atomic_max(output, cell, value)` | `output[cell] = max(output[cell], value)` | the largest per cell |
+| `gs.atomic_or(output, cell, value)` | `output[cell] \|= value` (integers) | setting bits of a mask |
+| `gs.atomic_and(output, cell, value)` | `output[cell] &= value` (integers) | clearing bits of a mask |
+| `gs.write(output, cell, value)` | `output[cell] = value` | scattering; if several threads write the same cell, one of them wins |
 
-- Allowed types: `gs.i32`, `gs.u32`, `gs.f32`.
+- Allowed types: `gs.i32`, `gs.u32`, `gs.f32` (`atomic_or` / `atomic_and`: integers only).
+- `old = gs.atomic_add(output, cell, value)` (and the other `atomic_*`) also gives the value of the cell **before**
+  the operation: each thread can take its own range in a shared list (`start = gs.atomic_add(counter, 0, count)`).
 - `cell` is an integer, or a tuple for a multi-dimensional output: `(row, column)`.
 - You do not **read** an output inside the kernel: a thread cannot know how far the others have got.
 
@@ -169,6 +174,38 @@ for _ in range(3):                                   # three batches of measurem
     histo(batch, out=acc).numpy()                    # .numpy(): wait for the end before the next batch
 assert acc.sum() == 30_000
 ```
+
+## Changing a large array in place
+
+`out=` also takes a result that is still on the device: the kernel then writes **into that array**, without copying
+it. Only the cells written change; the call is as fast for an array of 4 MB as for one of 512 MB (Metal and Vulkan;
+OpenCL and CUDA still copy the array once per call). This is how a large world is edited a few cells at a time:
+
+```python
+@gs.kernel(grid="cells")
+def paint(cells: gs.i32["n"], colour: gs.u32["n"], world: gs.Out[gs.u32["m"]]):
+    i = gs.index()
+    gs.write(world, cells[i], colour[i])
+
+
+@gs.kernel(grid="cells")
+def occupy(cells: gs.i32["n"], mask: gs.Out[gs.u32["w"]]):
+    i = gs.index()
+    gs.atomic_or(mask, cells[i] // 32, gs.u32(1) << gs.u32(cells[i] % 32))
+
+
+world = paint(np.array([0], np.int32), np.array([0], np.uint32), out=np.zeros(1 << 20, np.uint32))
+for step in range(10):                                         # ten edits of two cells each
+    cells = np.array([step, 1000 + step], np.int32)
+    world = paint(cells, np.array([7, 9], np.uint32), out=world)
+mask = occupy(np.array([3, 40, 41], np.int32), out=np.zeros(4, np.uint32))
+assert world.numpy()[:3].tolist() == [7, 7, 7] and mask.numpy().tolist() == [8, 768, 0, 0]
+```
+
+- Write `world = paint(..., out=world)`: the result is the same memory, under a new name. An earlier handle on it
+  sees the changes too.
+- Once read with `.numpy()`, an array is no longer passed in place: the next `out=` starts from a copy of it.
+- An array also passed as an ordinary input of the same call is copied (a kernel cannot read and write one buffer).
 
 ## A cell outside the output
 

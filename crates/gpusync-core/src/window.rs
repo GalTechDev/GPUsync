@@ -105,7 +105,7 @@ impl Window {
         }
         let same_wg = matches!(&arr.device, Device::Wg(d) if Arc::ptr_eq(d, self.inner.device()));
         if same_wg {
-            let direct_buf = match &arr.storage {
+            let direct_buf = match arr.storage.resolved() {
                 Storage::Wg(b) => Some(b),
                 Storage::WgDirect { bufs, .. } if bufs.len() == 1 => bufs.first(),
                 _ => None,

@@ -147,7 +147,7 @@ class WaterSurfaceConfig:
 
     size: float = 12.0
     subdivisions: int = 56
-    flat_shading: bool = False  # True = facettes triangulaires nettes (style low-poly / cristal)
+    flat_shading: bool = False  # True: sharp triangular facets (low-poly / crystal style)
     wave_speed: float = 4.8  # wave speed in m/s, independent of the mesh (automatic sub-steps)
     damping: float = 0.985  # vertical velocity kept per 1/60 s
     height_scale: float = 0.72

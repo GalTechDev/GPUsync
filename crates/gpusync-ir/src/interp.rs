@@ -655,6 +655,7 @@ impl State<'_, '_> {
                 value,
                 err,
                 code,
+                result,
             } => {
                 let idx = self.eval_index(index)?;
                 let ok = as_bool(self.eval(in_bounds)?);
@@ -675,9 +676,18 @@ impl State<'_, '_> {
                         AtomicOp::Add => arith(BinOp::Add, cur, v),
                         AtomicOp::Min => intrinsic(Intrinsic::Min, &[cur, v]),
                         AtomicOp::Max => intrinsic(Intrinsic::Max, &[cur, v]),
+                        AtomicOp::Write => v,
+                        AtomicOp::Or => arith(BinOp::BitOr, cur, v),
+                        AtomicOp::And => arith(BinOp::BitAnd, cur, v),
                     };
                     store(new, unsafe { std::slice::from_raw_parts_mut(c, ty.size()) });
+                    if let Some(l) = result {
+                        self.locals[*l] = cur;
+                    }
                 } else {
+                    if let Some(l) = result {
+                        self.locals[*l] = convert(Const::I32(0), ty);
+                    }
                     // Nothing is written; the rejected write is reported (as on a GPU).
                     let e0 = cell(&self.args[*err], 0, 4)?;
                     let e1 = cell(&self.args[*err], 1, 4)?;
@@ -1000,6 +1010,18 @@ fn intrinsic(f: Intrinsic, v: &[Const]) -> Const {
     use Intrinsic::*;
     match (f, v) {
         (MulHi, [a, b]) => mulhi(*a, *b),
+        (PopCount, [Const::I32(x)]) => Const::I32(x.count_ones() as i32),
+        (PopCount, [Const::U32(x)]) => Const::U32(x.count_ones()),
+        (PopCount, [Const::I64(x)]) => Const::I64(x.count_ones() as i64),
+        (PopCount, [Const::U64(x)]) => Const::U64(x.count_ones() as u64),
+        (Clz, [Const::I32(x)]) => Const::I32(x.leading_zeros() as i32),
+        (Clz, [Const::U32(x)]) => Const::U32(x.leading_zeros()),
+        (Clz, [Const::I64(x)]) => Const::I64(x.leading_zeros() as i64),
+        (Clz, [Const::U64(x)]) => Const::U64(x.leading_zeros() as u64),
+        (Ctz, [Const::I32(x)]) => Const::I32(x.trailing_zeros() as i32),
+        (Ctz, [Const::U32(x)]) => Const::U32(x.trailing_zeros()),
+        (Ctz, [Const::I64(x)]) => Const::I64(x.trailing_zeros() as i64),
+        (Ctz, [Const::U64(x)]) => Const::U64(x.trailing_zeros() as u64),
         (Abs, [Const::I32(x)]) => Const::I32(x.wrapping_abs()),
         (Abs, [Const::U32(x)]) => Const::U32(*x),
         (Min, [Const::I32(x), Const::I32(y)]) => Const::I32(*x.min(y)),

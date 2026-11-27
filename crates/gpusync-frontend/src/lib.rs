@@ -866,6 +866,27 @@ impl Lowerer<'_> {
                     } else if target["_type"] == "Subscript" {
                         let v = self.expr(value)?;
                         out.push(self.store(target, v)?);
+                    } else if target["_type"] == "Name"
+                        && ["atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and"]
+                            .iter()
+                            .any(|f| self.is_gs_call(value, f))
+                    {
+                        // old = gs.atomic_add(...): the value of the cell before the operation
+                        let mut st = self.atomic(value)?;
+                        if let Stmt::Atomic { param, result, .. } = &mut st {
+                            let ty = self.params[*param].ty;
+                            let zero = ex(ty, ExprKind::Const(match ty {
+                                Scalar::I32 => Const::I32(0),
+                                Scalar::U32 => Const::U32(0),
+                                _ => Const::F32(0.0),
+                            }));
+                            if let Stmt::Assign { local, .. } =
+                                self.assign(target["id"].as_str().unwrap_or(""), Val::E(zero), None)?
+                            {
+                                *result = Some(local);
+                            }
+                        }
+                        out.push(st);
                     } else if target["_type"] == "Name" {
                         let v = self.expr(value)?;
                         out.push(self.assign(target["id"].as_str().unwrap_or(""), v, None)?);
@@ -1003,7 +1024,7 @@ impl Lowerer<'_> {
                 }
                 "Pass" => {}
                 "Expr"
-                    if ["atomic_add", "atomic_min", "atomic_max"]
+                    if ["atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and", "write"]
                         .iter()
                         .any(|f| self.is_gs_call(&s["value"], f)) =>
                 {
@@ -1153,6 +1174,9 @@ impl Lowerer<'_> {
         let op = match fname.as_str() {
             "atomic_add" => AtomicOp::Add,
             "atomic_min" => AtomicOp::Min,
+            "atomic_or" => AtomicOp::Or,
+            "atomic_and" => AtomicOp::And,
+            "write" => AtomicOp::Write,
             _ => AtomicOp::Max,
         };
         let args = call["args"].as_array().cloned().unwrap_or_default();
@@ -1237,6 +1261,12 @@ impl Lowerer<'_> {
             });
         }
         let ty = self.params[p].ty;
+        if matches!(op, AtomicOp::Or | AtomicOp::And) && !ty.is_int() {
+            return Err(self.e(
+                ErrorKind::Type,
+                format!("gs.{fname}: bitwise operation on '{target}' (gs.{ty}): the output must be gs.i32 or gs.u32"),
+            ));
+        }
         let v = self.expr(&args[2])?;
         let value = self.to_ty(
             v,
@@ -1252,6 +1282,7 @@ impl Lowerer<'_> {
             value,
             err: err_param,
             code,
+            result: None,
         })
     }
 
@@ -1726,7 +1757,7 @@ impl Lowerer<'_> {
     fn out_only(&self, id: &str) -> FrontendError {
         self.e(
             ErrorKind::Syntax,
-            format!("'{id}' is a gs.Out output, write-only: write it with gs.atomic_add({id}, index, value) (or atomic_min, atomic_max)"),
+            format!("'{id}' is a gs.Out output, write-only: write it with gs.write({id}, index, value) or gs.atomic_add (or atomic_min, atomic_max, atomic_or, atomic_and)"),
         )
     }
 
@@ -2180,6 +2211,9 @@ impl Lowerer<'_> {
             (None, "max") | (Some("gpusync"), "max") => Intrinsic::Max,
             (Some("math"), "fabs") => Intrinsic::Abs,
             (Some("gpusync"), "mulhi") => Intrinsic::MulHi,
+            (Some("gpusync"), "popcount") => Intrinsic::PopCount,
+            (Some("gpusync"), "clz") => Intrinsic::Clz,
+            (Some("gpusync"), "ctz") => Intrinsic::Ctz,
             (Some("math" | "gpusync"), n) => match n {
                 "sqrt" => Intrinsic::Sqrt,
                 "exp" => Intrinsic::Exp,
@@ -2257,6 +2291,12 @@ impl Lowerer<'_> {
             return Err(self.e(
                 ErrorKind::Type,
                 format!("gs.mulhi() expects two integers of the same type ({ty} received)"),
+            ));
+        }
+        if f.int_only() && !ty.is_int() {
+            return Err(self.e(
+                ErrorKind::Type,
+                format!("{}() expects an integer ({ty} received)", f.python_name()),
             ));
         }
         if ty.is_int() && !f.accepts_int() {

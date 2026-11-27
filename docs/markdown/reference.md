@@ -49,10 +49,12 @@ error.
 | `gs.barrier()` | `group=` | waits for the whole group |
 | `gs.store(k, v)` | `cells=` | writes the thread's k-th cell |
 | `gs.matmul_u8(c, a, b, m, n, k)` | `group=` | byte matrix product, collective |
-| `gs.atomic_add(out, i, v)`, `gs.atomic_min`, `gs.atomic_max` | `grid=` | atomic write into a `gs.Out`; `i` integer or tuple |
+| `gs.atomic_add(out, i, v)`, `gs.atomic_min`, `gs.atomic_max`, `gs.atomic_or`, `gs.atomic_and` | `grid=` | atomic write into a `gs.Out`; `i` integer or tuple; `old = gs.atomic_add(...)` gives the previous value |
+| `gs.write(out, i, v)` | `grid=` | plain write into a `gs.Out`; with `out=` on a result still on the device, in place |
 | `gs.sqrt`, `exp`, `exp2`, `log`, `log2`, `pow`, `sin`, `cos`, `tan`, `tanh`, `atan2`, `floor`, `ceil`, `abs` | everywhere | native GPU functions (also through `math.*`) |
 | `gs.min(a, b, …)`, `gs.max(a, b, …)` | everywhere | two values or more |
 | `gs.mulhi(a, b)` | everywhere | high half of the full product of two integers of the same type |
+| `gs.popcount(x)`, `gs.clz(x)`, `gs.ctz(x)` | everywhere | bits set, leading and trailing zero bits of an integer |
 | `gs.pi`, `gs.e`, `gs.tau`, `gs.inf`, `gs.nan` | everywhere | constants |
 | `x.shape[k]`, `len(x)` | indexed | sizes of an array |
 | `float()`, `int()`, `gs.f32()`… | everywhere | conversions (`int` truncates toward zero) |
