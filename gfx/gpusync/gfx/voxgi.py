@@ -35,6 +35,10 @@ class VoxelGI:
     def reset(self) -> None:
         self.history = None
 
+    def shift(self, dx: int, dy: int) -> None:
+        """The world moved through the land: the voxels seen got new numbers; the light settles again."""
+        self.reset()
+
     def params(self, prm: np.ndarray) -> None:
         self.sun = prm[7:10].copy()
         prm[48], prm[49], prm[50], prm[51] = 1.0, float(self.frame % 65536), self.sun_radius, float(self.reach)

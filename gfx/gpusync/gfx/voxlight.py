@@ -31,6 +31,12 @@ class VoxelLight:
         self._tpl = np.zeros(self.shape, np.float32)
         world.light = self
 
+    def shift(self, dx: int, dy: int) -> None:
+        """The world moved by (dx, dy) voxels (whole windows of 8 cells): the volume is where it was in the land."""
+        if self.origin is not None:
+            self.origin = self.origin - np.array([dx // 4, dy // 4, 0], np.int32)
+        self._gathered = None
+
     def update(self, position) -> None:
         """Gathers the emission and the blocking (again only when the world changed, the window moved, or every
         `regather` frames: fire), then propagates `steps` times (the values settle over a few frames)."""

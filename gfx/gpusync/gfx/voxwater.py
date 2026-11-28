@@ -81,6 +81,32 @@ class VoxelWater:
     def _ground_prm(self, full: bool) -> np.ndarray:
         return np.array([self.cell, 1.0 if full else 0.0, 0.3, WET], np.float32)
 
+    def shift(self, dx: int, dy: int) -> None:
+        """The world moved by (dx, dy) voxels through the land (`voxstream.py`): the layer follows, the strip that came
+        in gets the sea and its rivers, at rest; the particles (spray) are dropped."""
+        from .voxstream import _move
+
+        w, dev = self.world, self.device
+        h = _move(self.h.numpy(), dx, dy, -1.0)
+        new = h < 0.0
+        src = _move(self.sources.numpy(), dx, dy, 0.0)
+        self.ground = upload_f32(_move(self.ground.numpy(), dx, dy, 0.0), device=dev)
+        self.h = upload_f32(np.maximum(h, 0.0), device=dev)
+        self.ground_changed(displace=False)
+        g = self.ground.numpy()
+        fill = np.maximum(w.config.sea_level + self.tide - g, 0.0)
+        rl = getattr(w, "river_level", None)
+        if rl is not None:
+            fill = np.maximum(fill, np.where(rl > 0, rl - g, 0.0))
+        self.h = upload_f32(np.where(new, fill, h).astype(np.float32), device=dev)
+        self.sources = upload_f32(src, device=dev)
+        zero = np.zeros(self.shape, np.float32)
+        self.flux = tuple(upload_f32(zero, device=dev) for _ in range(4))
+        self.vx = self.vy = upload_f32(zero, device=dev)
+        self.state = upload_f32(np.zeros((self.pool, 8), np.float32), device=dev)
+        self.counter = upload_i32(np.zeros(1, np.int32), device=dev)
+        self._surface = None
+
     # ── Terrain ──
 
     def ground_changed(self, displace: bool = True) -> None:

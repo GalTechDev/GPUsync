@@ -85,6 +85,15 @@ class VoxelWeather:
     def snowing(self) -> bool:
         return self.rain > 0.05 and self.temperature < 0.5
 
+    def shift(self, dx: int, dy: int) -> None:
+        """The world moved by (dx, dy) voxels through the land: snow and wet ground follow (none on the strip that came
+        in: it settles there with the weather)."""
+        from .voxstream import _move
+
+        self.snow = upload_f32(_move(self.snow.numpy(), dx, dy, 0.0), device=self.device)
+        self.wet = upload_f32(_move(self.wet.numpy(), dx, dy, 0.0), device=self.device)
+        self.tops_changed()
+
     def tops_changed(self) -> None:
         """The voxels changed: the top of each column again (what gets snow and rain)."""
         w = self.world

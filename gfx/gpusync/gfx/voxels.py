@@ -214,6 +214,8 @@ class VoxelWorld:
         self.landscape = None
         self.time = 0.0  # seconds of play, for what flickers
         self.version = 0  # counts the changes of the voxels (caches compare it)
+        self.edited: set = set()  # chunks of the land changed in this world (kept when the world moves away)
+        self.stash: dict = {}  # chunks changed and left behind: their bricks, put back when the world comes back
         if generate:
             self.generate()
 
@@ -441,26 +443,46 @@ class VoxelWorld:
         call (two threads never mix bytes of different materials)."""
         dev = self.device
         k = 0.1 / self.config.voxel
+        # Only what reaches into this world (trees of the land around stand mostly outside it)
+        nx, ny = self.config.nx, self.config.ny
+        if len(segs):
+            r = np.maximum(segs[:, 6], segs[:, 7]) + 1.0
+            lo_x, hi_x = np.minimum(segs[:, 0], segs[:, 3]) - r, np.maximum(segs[:, 0], segs[:, 3]) + r
+            lo_y, hi_y = np.minimum(segs[:, 1], segs[:, 4]) - r, np.maximum(segs[:, 1], segs[:, 4]) + r
+            segs = segs[(hi_x >= 0) & (lo_x < nx) & (hi_y >= 0) & (lo_y < ny)]
+        if len(tufts):
+            r = tufts[:, 3] + 1.0
+            tufts = tufts[(tufts[:, 0] + r >= 0) & (tufts[:, 0] - r < nx) & (tufts[:, 1] + r >= 0) & (tufts[:, 1] - r < ny)]
         clump = np.array([max(round(2.0 * k), 1), 0, 0, 0], np.float32)
+        self._parts = np.zeros(16, np.int32)  # threads sharing each tuft or branch
         for m in np.unique(tufts[:, 6]).astype(int) if len(tufts) else []:
             part = np.ascontiguousarray(tufts[tufts[:, 6] == m])
-            self.mat = vox_stamp_tufts(part, self.index, self.dims, clump, out=self.mat, device=dev)
+            self.mat = vox_stamp_tufts(part, self.index, self.dims, clump, self._parts, out=self.mat, device=dev)
         # In a coarse world, branches thinner than a third of a voxel are left out
         thin = np.array([0.0 if k >= 1.0 else 0.33, 0, 0, 0], np.float32)
         for m in np.unique(segs[:, 8]).astype(int) if len(segs) else []:
             part = np.ascontiguousarray(segs[segs[:, 8] == m])
-            self.mat = vox_stamp_segments(part, self.index, self.dims, thin, out=self.mat, device=dev)
+            self.mat = vox_stamp_segments(part, self.index, self.dims, thin, self._parts, out=self.mat, device=dev)
 
     def generate(self) -> None:
         """Builds the world: map of the columns, trees, brick classification and slots, then the stored bricks."""
         dev, prm, cfg = self.device, self._gen_params(), self.config
-        height, biome, moisture, water = vox_columns(np.zeros((cfg.ny, cfg.nx), np.float32), prm, device=dev)
-        h, bm = height.numpy(), biome.numpy()
+        # The map of the columns with the land around, 8 m wide: trees and boulders standing just outside reach in
+        # (pieces of the endless land made apart join without a seam)
+        pad = int(round(8.0 / cfg.voxel))
+        pprm = prm.copy()
+        pprm[16] -= pad
+        pprm[17] -= pad
+        maps = vox_columns(np.zeros((cfg.ny + 2 * pad, cfg.nx + 2 * pad), np.float32), pprm, device=dev)
+        hp, bmp, _, wp = (a.numpy() for a in maps)
+        inner = (slice(pad, pad + cfg.ny), slice(pad, pad + cfg.nx))
+        h, bm, water = hp[inner].copy(), bmp[inner].copy(), wp[inner]
+        height, biome = upload_f32(h, device=dev), upload_i32(bm, device=dev)
         self.flow = np.zeros_like(h)
         if cfg.erosion > 0:
             h, self.flow = self._erode(h)
         # Rivers of the noise: the surface of their water (m; 0: none)
-        self.river_level, self.springs = water.numpy() * cfg.voxel, []
+        self.river_level, self.springs = water * cfg.voxel, []
         if cfg.rivers > 0:
             h, self.river_level, self.springs = self._rivers(h, cfg.rivers)
         if cfg.erosion > 0 or cfg.rivers > 0:
@@ -470,15 +492,7 @@ class VoxelWorld:
             bm = np.where(self.river_level > 0, 6, bm).astype(np.int32)
             biome = upload_i32(bm, device=dev)
         self.heightmap, self.biome = h * cfg.voxel, bm
-        # The land around, 8 m wide: trees and boulders standing just outside reach in (pieces of the endless land
-        # made apart join without a seam)
-        pad = int(round(8.0 / cfg.voxel))
-        pprm = prm.copy()
-        pprm[16] -= pad
-        pprm[17] -= pad
-        hp_, bmp_, _, _ = vox_columns(np.zeros((cfg.ny + 2 * pad, cfg.nx + 2 * pad), np.float32), pprm, device=dev)
-        hp, bmp = hp_.numpy(), bmp_.numpy()
-        hp[pad:-pad, pad:-pad], bmp[pad:-pad, pad:-pad] = h, bm
+        hp[inner], bmp[inner] = h, bm
         trees, cells, treetop = self._trees(hp, bmp, pad)
         self.tree_count = int(((trees[:, 3] > 0) & (trees[:, 7] < 1.5)).sum())
         segs = tufts = None
@@ -660,6 +674,10 @@ class VoxelWorld:
 
     def _changed(self, lo=None, span=None) -> None:
         self.version += 1
+        if lo is not None:
+            from .voxstream import mark_edited
+
+            mark_edited(self, lo, span)
         if self.objects is not None:
             self.objects.dirty = True
         if self.water is not None:
@@ -668,6 +686,13 @@ class VoxelWorld:
             self.weather.tops_changed()
         if self.physics is not None and lo is not None:
             self.physics.activate_bricks(lo, span)
+
+    def shift(self, sx: int, sy: int, pieces: dict | None = None) -> np.ndarray:
+        """Moves this world by (sx, sy) bricks through the endless land (`voxstream.py`; `pieces`: the strips coming in,
+        made ahead); returns the offset of its frame (m): positions in it are to be moved by minus it."""
+        from .voxstream import shift_world
+
+        return shift_world(self, sx, sy, pieces)
 
     # ── Undo, save ──
 

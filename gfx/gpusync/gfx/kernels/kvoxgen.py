@@ -413,7 +413,7 @@ def vox_fill_map(
                                 gap = float(hv & gs.u32(255)) / 255.0
                                 # Clumps of 3 × 3 × 3 voxels (at 10 cm): leaves gather in tufts, rock in lumps
                                 cl = gs.max(int(3.0 * k10), 1)
-                                hcl = gs.u32(wx // cl + int(trees[ti, 0]) * 7) * gs.u32(73856093) ^ gs.u32(wy // cl) * gs.u32(19349663) ^ gs.u32(z // cl) * gs.u32(83492791)
+                                hcl = gs.u32(wx // cl + (int(trees[ti, 0]) + int(prm[16])) * 7) * gs.u32(73856093) ^ gs.u32(wy // cl) * gs.u32(19349663) ^ gs.u32(z // cl) * gs.u32(83492791)
                                 hcl = (hcl ^ (hcl >> gs.u32(13))) * gs.u32(1274126177)
                                 clump = float((hcl >> gs.u32(8)) & gs.u32(255)) / 255.0
                                 if pk > 1.5:
@@ -423,13 +423,13 @@ def vox_fill_map(
                                     e = r2 / (rr * rr) + (dz - hh2 * 0.35) * (dz - hh2 * 0.35) / (hh2 * hh2 * 0.42)
                                     if pk < 2.5:
                                         if e < 0.82 + 0.3 * clump:
-                                            m = 14 if (int(trees[ti, 0] + trees[ti, 1]) % 3) == 0 else 3
+                                            m = 14 if ((int(trees[ti, 0]) + int(prm[16]) + int(trees[ti, 1]) + int(prm[17])) % 3 + 3) % 3 == 0 else 3
                                             if dz > hh2 * 0.45 and clump > 0.45:
                                                 m = 24
                                     elif e < 0.7 + 0.35 * clump and gap > 0.18:
                                         m = 37
                                         if gap > 0.985 and e > 0.5:
-                                            m = 32 + int(trees[ti, 1]) % 2 * 2
+                                            m = 32 + ((int(trees[ti, 1]) + int(prm[17])) % 2 + 2) % 2 * 2
                                 else:
                                     # Trunk tapering to 60 % at the top, a little wider at the foot
                                     tr = trees[ti, 4] * (1.0 - 0.4 * gs.min(gs.max(dz / trees[ti, 3], 0.0), 1.0)) + 0.8 * k10 * gs.max(1.0 - dz / (4.0 * k10), 0.0)
@@ -663,16 +663,18 @@ def ero_apply(height: gs.f32["gy", "gx"], delta: gs.f32["gy", "gx"]) -> gs.f32["
 # ───────────────────────── Trees stamped into the world ─────────────────────────
 
 
-@gs.kernel(grid=("n",))
+@gs.kernel(grid=("n", "p"))
 def vox_stamp_tufts(
-    tufts: gs.f32["n", "c8"], index: gs.i32["nb"], dims: gs.i32["c3"], prm: gs.f32["c4"], mat: gs.Out[gs.u32["words"]]
+    tufts: gs.f32["n", "c8"], index: gs.i32["nb"], dims: gs.i32["c3"], prm: gs.f32["c4"], parts: gs.i32["p"],
+    mat: gs.Out[gs.u32["words"]],
 ):
     """Tufts of leaves into the air (never over ground or bark): `tufts` (x, y, z, radius in voxels, vertical
     flattening, density, material, seed), one thread per tuft. A tuft is a lumpy blob, star-shaped around its centre
     (how far it reaches depends on the direction only, from a few waves of the seed): every leaf sees the centre
     through leaves, so no piece of a tuft floats apart. Lower density, deeper lumps. All tufts of a call have the same
-    material (no mixed bytes). `prm` is unused (kept for the call)."""
-    t = gs.index()
+    material (no mixed bytes). `prm` is unused (kept for the call). Each tuft is shared by the threads of `parts`
+    (16: every 16th voxel of its box each)."""
+    t, part = gs.index()
     cx = tufts[t, 0]
     cy = tufts[t, 1]
     cz = tufts[t, 2]
@@ -691,7 +693,8 @@ def vox_stamp_tufts(
         hs = (hs ^ (hs >> gs.u32(13))) * gs.u32(3266489917) + gs.u32(q * 7919)
         wv[q] = float((hs >> gs.u32(8)) & gs.u32(65535)) / 65535.0 * 2.0 - 1.0
     depth = 0.25 + 0.4 * (1.0 - gs.min(tufts[t, 5], 1.0))
-    for k in range(9261):
+    for kk in range(579):
+        k = kk * 16 + part
         if k >= n * n * n:
             break
         x = x0 + k % n
@@ -722,15 +725,17 @@ def vox_stamp_tufts(
                         gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
 
 
-@gs.kernel(grid=("n",))
+@gs.kernel(grid=("n", "p"))
 def vox_stamp_segments(
-    segs: gs.f32["n", "c9"], index: gs.i32["nb"], dims: gs.i32["c3"], prm: gs.f32["c4"], mat: gs.Out[gs.u32["words"]]
+    segs: gs.f32["n", "c9"], index: gs.i32["nb"], dims: gs.i32["c3"], prm: gs.f32["c4"], parts: gs.i32["p"],
+    mat: gs.Out[gs.u32["words"]],
 ):
     """Bark: tapered capsules `segs` (x0, y0, z0, x1, y1, z1, r0, r1 in voxels, material), one thread per segment,
     written over air, leaves and plants (not over the ground: roots go into it unseen). A branch thinner than
     `prm[0]` voxels is skipped (coarse worlds); one thinner than a voxel is the line of voxels it crosses, face to face. All segments of a
-    call have the same material."""
-    s = gs.index()
+    call have the same material. A capsule is shared by the threads of `parts` (16: every 16th voxel of its box
+    each); a twig's line is walked by the first."""
+    s, part = gs.index()
     ax = segs[s, 0]
     ay = segs[s, 1]
     az = segs[s, 2]
@@ -740,7 +745,7 @@ def vox_stamp_segments(
     ra = segs[s, 6]
     rb = segs[s, 7]
     m = int(segs[s, 8])
-    if gs.max(ra, rb) >= prm[0] and gs.max(ra, rb) < 0.87:
+    if gs.max(ra, rb) >= prm[0] and gs.max(ra, rb) < 0.87 and part == 0:
         # A twig thinner than a voxel: the voxels the line crosses, one after the other through their faces (a
         # sphere test would leave gaps and corner-only contacts along a diagonal)
         gx = int(gs.floor(ax))
@@ -784,7 +789,7 @@ def vox_stamp_segments(
             else:
                 tmz += tdz
                 gz += stz
-    elif gs.max(ra, rb) >= prm[0]:
+    elif gs.max(ra, rb) >= prm[0] and gs.max(ra, rb) >= 0.87:
         rmax = gs.max(gs.max(ra, rb), 0.55)
         x0 = int(gs.floor(gs.min(ax, bx) - rmax))
         y0 = int(gs.floor(gs.min(ay, by) - rmax))
@@ -796,7 +801,8 @@ def vox_stamp_segments(
         dy = by - ay
         dz = bz - az
         ll = gs.max(dx * dx + dy * dy + dz * dz, 1e-6)
-        for k in range(16384):
+        for kk in range(1024):
+            k = kk * 16 + part
             if k >= nx * ny * nz:
                 break
             x = x0 + k % nx

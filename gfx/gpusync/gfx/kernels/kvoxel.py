@@ -1383,3 +1383,16 @@ def vox_write_mask(
             w = slot * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
             gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
             gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
+
+
+@gs.kernel(grid="pairs")
+def vox_copy_slots(pairs: gs.i32["n2"], src: gs.u32["sw"], dst: gs.Out[gs.u32["dw"]]):
+    """Copies stored bricks from one store of voxels to another: brick `pairs[2 i]` of `src` into slot
+    `pairs[2 i + 1]` of `dst` (the 128 words of each). For moving a world through the endless land (`voxstream.py`):
+    the bricks kept are packed into a fresh store, those of the new strips are added after them."""
+    j = gs.index()
+    if j % 2 == 0:
+        a = pairs[j]
+        b = pairs[j + 1]
+        for w in range(128):
+            gs.write(dst, b * 128 + w, src[a * 128 + w])

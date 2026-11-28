@@ -9,6 +9,7 @@ All in voxels of the world. Sizes below are in metres (the same tree at any voxe
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import numpy as np
@@ -66,18 +67,27 @@ MIX = {
 }
 
 
-def _orthonormal(d: np.ndarray) -> tuple:
-    a = np.array([1.0, 0.0, 0.0]) if abs(d[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-    u = np.cross(d, a)
-    u /= np.linalg.norm(u)
-    return u, np.cross(d, u)
+def _orthonormal(d) -> tuple:
+    """Two unit vectors across `d` (plain floats: numpy is slow on vectors of three)."""
+    dx, dy, dz = float(d[0]), float(d[1]), float(d[2])
+    ax, ay = (1.0, 0.0) if abs(dx) < 0.9 else (0.0, 1.0)
+    # u = d × a (a has no z)
+    ux, uy, uz = -dz * ay, dz * ax, dx * ay - dy * ax
+    n = math.sqrt(ux * ux + uy * uy + uz * uz)
+    ux, uy, uz = ux / n, uy / n, uz / n
+    return (ux, uy, uz), (dy * uz - dz * uy, dz * ux - dx * uz, dx * uy - dy * ux)
 
 
-def _tilt(d: np.ndarray, angle: float, around: float) -> np.ndarray:
-    u, v = _orthonormal(d)
+def _tilt(d, angle: float, around: float) -> np.ndarray:
+    (ux, uy, uz), (vx, vy, vz) = _orthonormal(d)
     r = math.radians(angle)
-    out = d * math.cos(r) + (u * math.cos(around) + v * math.sin(around)) * math.sin(r)
-    return out / np.linalg.norm(out)
+    c, s_ = math.cos(r), math.sin(r)
+    ca, sa = math.cos(around), math.sin(around)
+    ox = float(d[0]) * c + (ux * ca + vx * sa) * s_
+    oy = float(d[1]) * c + (uy * ca + vy * sa) * s_
+    oz = float(d[2]) * c + (uz * ca + vz * sa) * s_
+    n = math.sqrt(ox * ox + oy * oy + oz * oz)
+    return np.array([ox / n, oy / n, oz / n])
 
 
 def grow(species: Species, base: np.ndarray, rng: np.random.Generator, material: dict, scale: float = 1.0) -> tuple:
@@ -228,6 +238,9 @@ def remains(base: np.ndarray, rng: np.random.Generator, material: dict) -> tuple
     return segs, tufts
 
 
+_GROWN: "OrderedDict" = OrderedDict()  # trees grown per cell of the land (voxels of the land), most recent last
+
+
 def cell_rng(seed: int, salt: int, i: int, j: int) -> np.random.Generator:
     """Random numbers of one cell of a grid over the endless land: the same whichever world draws them."""
     return np.random.default_rng([seed & 0xFFFFFFFF, salt, i & 0xFFFFFFFF, j & 0xFFFFFFFF])
@@ -251,6 +264,7 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
     ny, nx = height_vox.shape
     cell = spacing / voxel
     segs, tufts, trunks = [], [], []
+    to_vox = 1.0 / voxel
     for gi, gj, ox, oy in cells_over(origin, (nx, ny), cell):
         rng = cell_rng(seed, 7, gi, gj)
         x = (gi + rng.uniform(0.15, 0.85)) * cell - ox
@@ -260,26 +274,46 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
         i, j = int(x), int(y)
         kind = int(biome[j, i])
         ground = (math.floor(height_vox[j, i]) + 1) * voxel
-        if rng.random() >= chance.get(kind, 0.0):
-            # No tree here: in a forest, sometimes what an old one left (a log, a stump) or mushrooms
-            if kind in (1, 5) and rng.random() < 0.35:
-                s, t = remains(np.array([x * voxel, y * voxel, ground]), rng, material)
-                segs += s
-                tufts += t
-            continue
-        mix = MIX.get(kind, MIX[0])
-        names, weights = zip(*mix)
-        name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
-        base = np.array([x * voxel, y * voxel, (math.floor(height_vox[j, i]) + 1) * voxel])
-        # Young and old trees
-        scale = rng.uniform(0.65, 1.15)
-        s, t = grow(SPECIES[name], base, rng, material, scale)
-        segs += s
-        tufts += t
-        trunks.append((base[0], base[1], name))
-    to_vox = 1.0 / voxel
-    S = np.array(segs, np.float32).reshape(-1, 9)
-    S[:, :8] *= to_vox
-    T = np.array(tufts, np.float32).reshape(-1, 8)
-    T[:, :4] *= to_vox
+        # Each cell's tree is grown once (in voxels of the land) and kept: a world moving through the land meets the
+        # same cells again and again
+        key = (seed, voxel, gi, gj, kind, int(math.floor(height_vox[j, i])), id(material))
+        grown = _GROWN.get(key)
+        if grown is None:
+            s, t, trunk = [], [], None
+            lx, ly = (x + ox) * voxel, (y + oy) * voxel
+            if rng.random() >= chance.get(kind, 0.0):
+                # No tree here: in a forest, sometimes what an old one left (a log, a stump) or mushrooms
+                if kind in (1, 5) and rng.random() < 0.35:
+                    s, t = remains(np.array([lx, ly, ground]), rng, material)
+            else:
+                mix = MIX.get(kind, MIX[0])
+                names, weights = zip(*mix)
+                name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
+                # Young and old trees
+                scale = rng.uniform(0.65, 1.15)
+                s, t = grow(SPECIES[name], np.array([lx, ly, ground]), rng, material, scale)
+                trunk = (lx, ly, name)
+            S_ = np.array(s, np.float64).reshape(-1, 9)
+            S_[:, :8] *= to_vox
+            T_ = np.array(t, np.float64).reshape(-1, 8)
+            T_[:, :4] *= to_vox
+            grown = (S_, T_, trunk)
+            _GROWN[key] = grown
+            if len(_GROWN) > 6000:
+                _GROWN.popitem(last=False)
+        S_, T_, trunk = grown
+        if len(S_):
+            S_ = S_.copy()
+            S_[:, [0, 3]] -= ox
+            S_[:, [1, 4]] -= oy
+            segs.append(S_)
+        if len(T_):
+            T_ = T_.copy()
+            T_[:, 0] -= ox
+            T_[:, 1] -= oy
+            tufts.append(T_)
+        if trunk is not None:
+            trunks.append((trunk[0] - ox * voxel, trunk[1] - oy * voxel, trunk[2]))
+    S = np.concatenate(segs).astype(np.float32) if segs else np.zeros((0, 9), np.float32)
+    T = np.concatenate(tufts).astype(np.float32) if tufts else np.zeros((0, 8), np.float32)
     return S, T, trunks

@@ -175,6 +175,10 @@ class VoxelPhysics:
             box.burning = burning or box.age == 0
             if moves:
                 changed = True
+                # The chunks of the land it covers are changed (kept when the world moves away from them)
+                from .voxstream import mark_edited
+
+                mark_edited(w, box.lo, box.span)
             box.idle = 0 if (moves or burning) else box.idle + 1
             if box.idle > 60 and box.age > 2:
                 self.boxes.remove(box)

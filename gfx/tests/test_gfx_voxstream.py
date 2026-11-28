@@ -1,0 +1,42 @@
+"""The endless land streamed around the player: a world moved through it matches the land there, and keeps edits."""
+
+from dataclasses import replace
+
+import numpy as np
+
+from gpusync.gfx.voxels import MATERIAL_INDEX as MI
+from gpusync.gfx.voxels import VoxelConfig, VoxelWorld
+from gpusync.gfx.voxstream import Streamer
+
+
+def test_moved_world_is_the_land_there_and_edits_come_back():
+    cfg = VoxelConfig(nx=256, ny=256, nz=384)
+    w = VoxelWorld(cfg)
+    home = w.config.origin
+    gz = w.height(4.0, 4.0)
+    w.edit((4.0, 4.0, gz + 0.5), (0.4, 0.4, 0.4), MI["brick"], shape="box")
+    for _ in range(5):
+        w.shift(8, 0)
+    assert w.stash, "the edited chunk was kept when it left"
+    fresh = VoxelWorld(replace(cfg, origin=w.config.origin))
+    a, b = w.probe((0, 0, 0), (384, 256, 256)), fresh.probe((0, 0, 0), (384, 256, 256))
+    assert (a == b).mean() > 0.9999
+    for _ in range(5):
+        w.shift(-8, 0)
+    assert w.config.origin == home
+    blk = w.probe((int(3.5 / 0.1), int(3.5 / 0.1), int(gz / 0.1)), (12, 12, 12))
+    assert (blk == MI["brick"]).sum() == 8 * 8 * 8
+
+
+def test_streamer_keeps_the_player_in_the_middle():
+    w = VoxelWorld(VoxelConfig(nx=256, ny=256, nz=384, trees=False))
+    st = Streamer(w)
+    pos = np.array([12.8, 12.8, 0.0])
+    start = np.array(w.config.origin) + pos[:2]
+    for _ in range(600):
+        pos[:2] += (0.1, -0.05)
+        pos -= st.follow(pos)
+    assert st.moves >= 8
+    walked = np.array(w.config.origin) + pos[:2] - start
+    assert np.allclose(walked, (60.0, -30.0), atol=1e-6)
+    assert (abs(pos[:2] - 12.8) < 6.4 + 0.11).all()

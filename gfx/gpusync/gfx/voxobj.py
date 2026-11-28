@@ -47,6 +47,13 @@ class VoxelObjects:
         self._shift = np.zeros(2, np.int32)
         self._time = None
 
+    def shift(self, dx: int, dy: int) -> None:
+        """The world moved by (dx, dy) voxels through the land: the window is where it was in the land (the tufts keep
+        their swing), read again (the strip that came in)."""
+        if self.origin is not None:
+            self.origin = (self.origin - np.array([dx, dy])).astype(np.int32)
+        self.dirty = True
+
     def _header(self) -> np.ndarray:
         return np.array([self.size, self.cells, SLOTS, self.origin[0], self.origin[1], self.cell_base, self.object_base, RECORD], np.int32)
 
