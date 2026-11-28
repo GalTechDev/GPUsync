@@ -66,7 +66,7 @@ MATERIALS: list[Material] = [
     Material("gold ore", (0.68, 0.55, 0.22), density=4000.0, hardness=1.8, span=30),
     Material("granite", (0.48, 0.42, 0.40), density=2700.0, hardness=2.0, span=40),
     Material("basalt", (0.18, 0.18, 0.19), density=2900.0, hardness=2.0, span=40),
-    Material("glass", (0.85, 0.90, 0.92), density=2500.0, hardness=0.3, transparent=True, span=15),
+    Material("glass", (0.70, 0.86, 0.84), density=2500.0, hardness=0.3, transparent=True, span=15),
     Material("lamp", (0.95, 0.85, 0.60), emission=0.8, density=2000.0, hardness=0.3, span=10),
     Material("lava", (0.80, 0.25, 0.05), emission=2.0, density=3100.0, hardness=0.0, span=4),
     Material("planks", (0.48, 0.34, 0.20), density=600.0, hardness=0.6, span=40, burns="burning wood", ashes="charcoal"),
@@ -129,6 +129,7 @@ class VoxelWorld:
         self.redo_stack: list = []
         self.water = None  # a `VoxelWater` riding on this world (told of every edit)
         self.physics = None  # a `VoxelPhysics` (sand, collapses, fire), told of every edit
+        self.light = None  # a `VoxelLight` (glow of lamps and fire, sky light), read by `render`
         self.time = 0.0  # seconds of play, for what flickers
         if generate:
             self.generate()
@@ -372,9 +373,16 @@ class VoxelWorld:
         tpl = getattr(self, "_tpl", None)
         if tpl is None or tpl.shape != (height, width):
             self._tpl = tpl = np.zeros((height, width), np.float32)
+        if self.light is not None and self.light.planes is not None:
+            self.light.render_params(prm)
+            planes = self.light.planes
+        else:
+            if getattr(self, "_no_light", None) is None:
+                self._no_light = tuple(upload_f32(np.zeros((1, 1, 1), np.float32), device=self.device) for _ in range(4))
+            planes = self._no_light
         return vox_render(
             tpl, self.index, self.mat, self._palette, sky._sky, upload_f32(np.asarray(cam, np.float32), device=self.device),
-            upload_f32(prm, device=self.device), device=self.device,
+            upload_f32(prm, device=self.device), *planes, device=self.device,
         )  # fmt: skip
 
 
@@ -391,11 +399,13 @@ def rules() -> np.ndarray:
 
 
 def palette() -> np.ndarray:
-    """`(256, 4)`: albedo and emission of each material number."""
-    p = np.zeros((256, 4), dtype=np.float32)
+    """`(256, 8)`: albedo (RGB), emission, transparent (1), share of light it blocks, of each material number."""
+    p = np.zeros((256, 8), dtype=np.float32)
     p[:, :3] = 0.4
+    p[:, 5] = 1.0
     for i, m in enumerate(MATERIALS):
-        p[i, :3], p[i, 3] = m.albedo, m.emission
+        p[i, :3], p[i, 3], p[i, 4] = m.albedo, m.emission, float(m.transparent)
+        p[i, 5] = 0.0 if i == 0 else 0.1 if m.transparent else 0.6 if "leaves" in m.name or "needles" in m.name else 1.0
     return p
 
 

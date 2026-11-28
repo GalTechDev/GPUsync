@@ -127,10 +127,14 @@ def vox_render(
     tpl: gs.f32["h", "w"],
     index: gs.i32["nb"],
     mat: gs.u32["words"],
-    palette: gs.f32["c256", "c4"],
+    palette: gs.f32["c256", "c8"],
     sky: gs.f32["sr", "sc", "c3"],
     cam: gs.f32["c16"],
     prm: gs.f32["c48"],
+    lr: gs.f32["lz", "ly", "lx"],
+    lg: gs.f32["lz", "ly", "lx"],
+    lb: gs.f32["lz", "ly", "lx"],
+    ls: gs.f32["lz", "ly", "lx"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"]):
     """Radiance (RGB) of each pixel, the voxel it sees (`x | y << 11 | z << 22`, or -1) and its distance (m; 1e30
     for the sky: what is drawn later, such as clouds, stops there).
@@ -141,7 +145,11 @@ def vox_render(
     4-6 direction toward the main light (sun, or moon at night), 7-9 its irradiance, 10-12 sky radiance from above,
     13-15 from the ground, 16 distance of the haze (m), 17 radiance of the sun disc / its irradiance, 18 scale of the sky table (daylight),
     19-21 night-sky radiance, 22 night (stars), 23-25 direction of the sun, 26-28 its irradiance, 29-31 moon, 32 time (s),
-    33 radiance of an emission of 1 (materials that glow: lamps, lava, fire; flickering from an emission of 1)."""
+    33 radiance of an emission of 1 (materials that glow: lamps, lava, fire; flickering from an emission of 1),
+    34-36 first cell of the light volume (`lr…ls`, cells of 4 voxels, `kernels/kvoxlight.py`), 37 gain of its glow,
+    38 weight of its sky light on the ambient light (0: no volume).
+
+    Transparent voxels (glass, ice) let the ray through, tinted, with the reflection of the sky on their first face."""
     py, px = gs.index()
     hh = tpl.shape[0]
     ww = tpl.shape[1]
@@ -234,6 +242,11 @@ def vox_render(
     hy = 0
     hz = 0
     lit = 1.0
+    glass_n = 0
+    glass_axis = 2
+    tint_r = 1.0
+    tint_g = 1.0
+    tint_b = 1.0
     for walk in range(2):
         found = 0
         # Entry into the world box
@@ -340,7 +353,16 @@ def vox_render(
                     for k in range(25):
                         word = mat[v * 128 + ((cz & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
                         m = int((word >> gs.u32((cz & 3) * 8)) & gs.u32(255))
-                        if m != 0:
+                        if m != 0 and palette[m, 4] > 0.5:
+                            # Glass, ice: through, tinted a little at each voxel; the face of entry reflects
+                            if walk == 0:
+                                if glass_n == 0:
+                                    glass_axis = last
+                                glass_n += 1
+                                tint_r = tint_r * (1.0 - 0.45 * (1.0 - palette[m, 0]))
+                                tint_g = tint_g * (1.0 - 0.45 * (1.0 - palette[m, 1]))
+                                tint_b = tint_b * (1.0 - 0.45 * (1.0 - palette[m, 2]))
+                        elif m != 0:
                             found = 1
                             hit_m = m
                             hx = cx
@@ -442,6 +464,37 @@ def vox_render(
         amb_r = (prm[10] * up + prm[13] * (1.0 - up)) * ao
         amb_g = (prm[11] * up + prm[14] * (1.0 - up)) * ao
         amb_b = (prm[12] * up + prm[15] * (1.0 - up)) * ao
+        # Light volume, read in front of the face: glow of lamps and fire, and how open the place is to the sky
+        if prm[38] > 0.0:
+            lu = (float(hx) + 0.5 + nx * 1.5) * 0.25 - prm[34] - 0.5
+            lv = (float(hy) + 0.5 + ny * 1.5) * 0.25 - prm[35] - 0.5
+            lw = (float(hz) + 0.5 + nz * 1.5) * 0.25 - prm[36] - 0.5
+            lu = gs.min(gs.max(lu, 0.0), float(lr.shape[2]) - 1.001)
+            lv = gs.min(gs.max(lv, 0.0), float(lr.shape[1]) - 1.001)
+            lw = gs.min(gs.max(lw, 0.0), float(lr.shape[0]) - 1.001)
+            iu = int(lu)
+            iv = int(lv)
+            iw = int(lw)
+            fu = lu - float(iu)
+            fv = lv - float(iv)
+            fw = lw - float(iw)
+            gr = 0.0
+            gg = 0.0
+            gb = 0.0
+            gsk = 0.0
+            for c in range(8):
+                du = c % 2
+                dv = (c // 2) % 2
+                dw = c // 4
+                wgt = (fu if du == 1 else 1.0 - fu) * (fv if dv == 1 else 1.0 - fv) * (fw if dw == 1 else 1.0 - fw)
+                gr += lr[iw + dw, iv + dv, iu + du] * wgt
+                gg += lg[iw + dw, iv + dv, iu + du] * wgt
+                gb += lb[iw + dw, iv + dv, iu + du] * wgt
+                gsk += ls[iw + dw, iv + dv, iu + du] * wgt
+            open_sky = 1.0 - prm[38] * (1.0 - gs.min(gsk * 1.25, 1.0))
+            amb_r = amb_r * open_sky + gr * prm[37]
+            amb_g = amb_g * open_sky + gg * prm[37]
+            amb_b = amb_b * open_sky + gb * prm[37]
         col_r = alb_r * (prm[7] * cosine / 3.14159265 + amb_r)
         col_g = alb_g * (prm[8] * cosine / 3.14159265 + amb_g)
         col_b = alb_b * (prm[9] * cosine / 3.14159265 + amb_b)
@@ -458,6 +511,18 @@ def vox_render(
         out_r = col_r * fade + sky_r * (1.0 - fade)
         out_g = col_g * fade + sky_g * (1.0 - fade)
         out_b = col_b * fade + sky_b * (1.0 - fade)
+    if glass_n > 0:
+        # Seen through glass: tinted, plus the sky mirrored by its first face (Fresnel, n = 1.5)
+        gd = dx if glass_axis == 0 else (dy if glass_axis == 1 else dz)
+        gc = gs.min(gs.abs(gd), 1.0)
+        gf = 0.06 + 0.94 * gs.pow(1.0 - gc, 5.0)
+        # What the face mirrors: the sky when looking at it from below, the lit ground when from above
+        ref_r = sky_r if gd > 0.0 or glass_axis != 2 else prm[13]
+        ref_g = sky_g if gd > 0.0 or glass_axis != 2 else prm[14]
+        ref_b = sky_b if gd > 0.0 or glass_axis != 2 else prm[15]
+        out_r = out_r * tint_r * (1.0 - gf) + ref_r * gf * 1.6
+        out_g = out_g * tint_g * (1.0 - gf) + ref_g * gf * 1.6
+        out_b = out_b * tint_b * (1.0 - gf) + ref_b * gf * 1.6
     dist = 1e30
     if hit_cell >= 0:
         dist = hit_t * vs

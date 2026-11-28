@@ -1,0 +1,51 @@
+"""Light volume of a voxel world: glow of lamps, lava and fire on what surrounds them, and the sky light that does not
+reach caves and the floor of a forest (`kernels/kvoxlight.py`).
+
+    light = VoxelLight(world)          # the world's `render` then reads it
+    light.update(camera_position)      # each frame: the window follows the camera"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from .kernels.k3d import upload_f32
+from .kernels.kvoxlight import vl_gather, vl_spread
+
+
+class VoxelLight:
+    """A window of `size` × `size` cells of 0.4 m (4 voxels) around the camera, over the whole height of the world."""
+
+    def __init__(self, world, *, size: int = 128, steps: int = 4) -> None:
+        self.world, self.device = world, world.device
+        self.size, self.steps = size, steps
+        self.shape = (int(world.dims[2]) * 2, size, size)
+        self.origin = None
+        self.planes = None
+        self.decay, self.sky_side, self.gain = 0.72, 0.75, 1.0
+        # How the volume enters the image: gain of the glow, weight of the sky light on the ambient light
+        self.glow, self.occlusion = 3.0, 0.85
+        self._tpl = np.zeros(self.shape, np.float32)
+        world.light = self
+
+    def update(self, position) -> None:
+        """Gathers the emission, then propagates `steps` times (the values settle over a few frames)."""
+        w, dev = self.world, self.device
+        vs = w.config.voxel
+        c = (np.asarray(position[:2]) / vs / 4).astype(int)
+        origin = np.array([(c[0] - self.size // 2) // 8 * 8, (c[1] - self.size // 2) // 8 * 8, 0], np.int32)
+        if self.planes is None:
+            sky = np.ones(self.shape, np.float32)
+            zero = np.zeros(self.shape, np.float32)
+            self.planes = tuple(upload_f32(a, device=dev) for a in (zero, zero, zero, sky))
+            shift = np.zeros(3, np.int32)
+        else:
+            shift = (origin - self.origin).astype(np.int32)
+        self.origin = origin
+        er, eg, eb, fill = vl_gather(self._tpl, w.index, w.mat, w._palette, w.dims, origin, device=dev)
+        prm = np.array([self.decay, self.sky_side, self.gain, 0.0], np.float32)
+        for k in range(self.steps):
+            self.planes = vl_spread(er, eg, eb, fill, *self.planes, shift if k == 0 else np.zeros(3, np.int32), prm, device=dev)
+
+    def render_params(self, prm: np.ndarray) -> None:
+        prm[34:37] = self.origin
+        prm[37], prm[38] = self.glow, self.occlusion

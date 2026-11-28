@@ -15,7 +15,7 @@ import math
 import numpy as np
 
 from .kernels.k3d import upload_f32, upload_i32
-from .kernels.kvoxwater import vw_depth, vw_emit, vw_flux, vw_ground, vw_particles, vw_probe, vw_render, vw_spawn, vw_splat, vw_surface, vw_tiles
+from .kernels.kvoxwater import vw_depth, vw_displace, vw_emit, vw_flux, vw_ground, vw_particles, vw_probe, vw_render, vw_spawn, vw_splat, vw_surface, vw_tiles
 from .procedural import sky_light
 
 TILE = 16
@@ -41,7 +41,7 @@ class VoxelWater:
         # Optics: extinction (1/m) of a clear lake, a little green; albedo of the water body
         self.extinction = np.array([0.42, 0.10, 0.075])
         self.colour = np.array([0.010, 0.045, 0.050])
-        self.ripples, self.caustics, self.foam = 1.0, 0.8, 1.0
+        self.ripples, self.caustics, self.foam, self.reflections = 1.0, 0.8, 1.0, 1.0
         dev, shape = self.device, self.shape
         zero = np.zeros(shape, np.float32)
         if ground is not None:
@@ -67,9 +67,12 @@ class VoxelWater:
     # ── Terrain ──
 
     def ground_changed(self) -> None:
-        """The voxels changed: recompute the ground under the water (the water stays, and flows into new holes)."""
+        """The voxels changed: recompute the ground under the water (it flows into new holes; blocks built in it push it
+        away, the volume they take is removed)."""
         w = self.world
-        self.ground = vw_ground(self.ground, w.index, w.mat, w.dims, self.ground, self.h, self._ground_prm(full=False), device=self.device)
+        new = vw_ground(self.ground, w.index, w.mat, w.dims, self.ground, self.h, self._ground_prm(full=False), device=self.device)
+        self.h = vw_displace(self.h, self.ground, new, device=self.device)
+        self.ground = new
         self._surface = None
 
     @property
@@ -180,4 +183,5 @@ class VoxelWater:
         prm[18:21], prm[21:24] = self.extinction, self.colour
         prm[24], prm[25], prm[26], prm[27], prm[28] = self.ripples, 400.0, self.caustics, self.foam, 1.0
         prm[29] = 8.0  # flames: a little brighter than a white surface in full sun
+        prm[30] = self.reflections
         return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), device=dev)

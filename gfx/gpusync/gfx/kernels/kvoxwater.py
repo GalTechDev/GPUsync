@@ -435,7 +435,7 @@ def vw_render(
     vely: gs.f32["ny", "nx"],
     zb: gs.u32["zh", "zw"],
     cover: gs.f32["zh", "zw"],
-    palette: gs.f32["c256", "c4"],
+    palette: gs.f32["c256", "c8"],
     sky: gs.f32["sr", "sc", "c3"],
     cam: gs.f32["c16"],
     prm: gs.f32["c48"],
@@ -449,7 +449,7 @@ def vw_render(
     the fast water; spray on top. `prm`: 0 cell size (m), 1 tile size (cells), 2 wet depth, 3 time (s), 4-6 direction of
     the main light, 7-9 its irradiance, 10-12 sky radiance from above, 13 haze distance, 14 scale of the sky table,
     15-17 night sky, 18-20 extinction of the water (1/m, RGB), 21-23 albedo of the water body (scattering), 24 ripple
-    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames."""
+    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames, 30 weight of the reflections of the terrain (screen space)."""
     py, px = gs.index()
     hh = r.shape[0]
     ww = r.shape[1]
@@ -738,6 +738,48 @@ def vw_render(
         if hit != 0 and under == 0:
             # Fresnel (Schlick, water: F0 = 0.02)
             fres = 0.02 + 0.98 * gs.pow(1.0 - cosv, 5.0)
+            # Reflection of the terrain: march the reflected ray in the image (screen space), steps growing; where it
+            # passes just behind what the image shows (above the water), that is what the water mirrors
+            if prm[30] > 0.0:
+                aspect = float(ww) / float(hh)
+                rn = gs.sqrt(rx * rx + ry * ry + rz * rz)
+                ux = rx / rn
+                uy = ry / rn
+                uz = rz / rn
+                step = 0.12
+                tr = 0.05
+                for sr in range(22):
+                    tr += step
+                    step *= 1.28
+                    qx3 = hx + ux * tr - ox
+                    qy3 = hy + uy * tr - oy
+                    qz3 = hz + uz * tr - oz
+                    zf = qx3 * cam[3] + qy3 * cam[4] + qz3 * cam[5]
+                    if zf < 0.1:
+                        break
+                    fxs = ((qx3 * cam[6] + qy3 * cam[7] + qz3 * cam[8]) / zf / (aspect * cam[12]) + 1.0) * 0.5 * float(ww)
+                    fys = (1.0 - (qx3 * cam[9] + qy3 * cam[10] + qz3 * cam[11]) / zf / cam[12]) * 0.5 * float(hh)
+                    sxp = int(fxs)
+                    syp = int(fys)
+                    if fxs < 0.0 or fys < 0.0 or sxp >= ww or syp >= hh:
+                        break
+                    seen = dist[syp, sxp]
+                    far_r = gs.sqrt(qx3 * qx3 + qy3 * qy3 + qz3 * qz3)
+                    if seen < 1e29 and seen < far_r and far_r - seen < gs.max(step * 2.5, 0.25):
+                        # The point seen there must stand above the water (not the bottom of the lake)
+                        sax = ((float(sxp) + 0.5) / float(ww) * 2.0 - 1.0) * aspect * cam[12]
+                        say = (1.0 - (float(syp) + 0.5) / float(hh) * 2.0) * cam[12]
+                        svz = cam[5] + cam[8] * sax + cam[11] * say
+                        svx = cam[3] + cam[6] * sax + cam[9] * say
+                        svy = cam[4] + cam[7] * sax + cam[10] * say
+                        svn = gs.sqrt(svx * svx + svy * svy + svz * svz)
+                        if oz + svz / svn * seen > hz - 0.05:
+                            border = gs.min(gs.min(fxs, float(ww) - fxs), gs.min(fys, float(hh) - fys)) / (0.08 * float(hh))
+                            conf = gs.min(border, 1.0) * prm[30]
+                            sky_rr = sky_rr * (1.0 - conf) + r[syp, sxp] * conf
+                            sky_rg = sky_rg * (1.0 - conf) + g[syp, sxp] * conf
+                            sky_rb = sky_rb * (1.0 - conf) + b[syp, sxp] * conf
+                        break
             # Refraction: the terrain image looked up beside the pixel, along the slope of the surface
             push = gs.min(gs.max(scene - tw, 0.0), 1.5) * 0.25 * 0.5 * float(hh) / (gs.max(tw, 0.5) * cam[12])
             # Bent toward the inside: against the tilt of the surface (zero on calm water)
@@ -932,3 +974,14 @@ def vw_probe(tpl: gs.f32["c2"], h: gs.f32["ny", "nx"], g: gs.f32["ny", "nx"], ce
     i = gs.min(gs.max(cell[0], 0), h.shape[1] - 1)
     j = gs.min(gs.max(cell[1], 0), h.shape[0] - 1)
     return h[j, i] if k == 0 else g[j, i]
+
+
+@gs.kernel
+def vw_displace(h: gs.f32["ny", "nx"], old: gs.f32["ny", "nx"], new: gs.f32["ny", "nx"]) -> gs.f32["ny", "nx"]:
+    """Depth once the ground changed: where it rose (blocks built in the water), the level stays and the water above
+    the blocks is gone (pushed away; not lifted on top of a wall); where it sank, the water stays (and flows in)."""
+    j, i = gs.index()
+    d = h[j, i]
+    if new[j, i] > old[j, i]:
+        d = gs.max(old[j, i] + h[j, i] - new[j, i], 0.0)
+    return d
