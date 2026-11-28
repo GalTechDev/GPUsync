@@ -42,6 +42,9 @@ class VoxelWater:
         self.extinction = np.array([0.42, 0.10, 0.075])
         self.colour = np.array([0.010, 0.045, 0.050])
         self.ripples, self.caustics, self.foam, self.reflections = 1.0, 0.8, 1.0, 1.0
+        # Rain on the layer (m per real second; the weather converts from game time), and how fast a thin film soaks
+        # in; `raindrops` (0 to 1) draws the rings of the drops on the surface
+        self.rain, self.infiltration, self.raindrops = 0.0, 0.0, 0.0
         dev, shape = self.device, self.shape
         zero = np.zeros(shape, np.float32)
         if ground is not None:
@@ -129,7 +132,7 @@ class VoxelWater:
         dt = min(dt, 4 * self.max_dt)
         n = max(1, int(math.ceil(dt / self.max_dt - 1e-6)))
         sub = dt / n
-        prm = np.array([sub, 9.81, self.cell, self.damping, 1.0, WET, 0.0, 0.0], np.float32)
+        prm = np.array([sub, 9.81, self.cell, self.damping, 1.0, WET, self.rain, self.infiltration], np.float32)
         # Particles: they land (their volume goes into `dv`), then the new ones are put in
         pprm = np.array([dt, self.cell, w.config.voxel, 9.81, 0.4, WET, 0.0, 0.0], np.float32)
         srf = self.surface
@@ -184,4 +187,5 @@ class VoxelWater:
         prm[24], prm[25], prm[26], prm[27], prm[28] = self.ripples, 400.0, self.caustics, self.foam, 1.0
         prm[29] = 8.0  # flames: a little brighter than a white surface in full sun
         prm[30] = self.reflections
+        prm[31] = self.raindrops
         return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), device=dev)

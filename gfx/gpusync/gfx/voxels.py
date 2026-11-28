@@ -130,6 +130,7 @@ class VoxelWorld:
         self.water = None  # a `VoxelWater` riding on this world (told of every edit)
         self.physics = None  # a `VoxelPhysics` (sand, collapses, fire), told of every edit
         self.light = None  # a `VoxelLight` (glow of lamps and fire, sky light), read by `render`
+        self.weather = None  # a `VoxelWeather` (snow cover, wet ground, seasons), read by `render`
         self.time = 0.0  # seconds of play, for what flickers
         if generate:
             self.generate()
@@ -271,6 +272,8 @@ class VoxelWorld:
     def _changed(self, lo=None, span=None) -> None:
         if self.water is not None:
             self.water.ground_changed()
+        if self.weather is not None:
+            self.weather.tops_changed()
         if self.physics is not None and lo is not None:
             self.physics.activate_bricks(lo, span)
 
@@ -380,9 +383,16 @@ class VoxelWorld:
             if getattr(self, "_no_light", None) is None:
                 self._no_light = tuple(upload_f32(np.zeros((1, 1, 1), np.float32), device=self.device) for _ in range(4))
             planes = self._no_light
+        if self.weather is not None and self.weather.maps is not None:
+            maps = self.weather.maps
+            self.weather.render_params(prm)
+        else:
+            if getattr(self, "_no_maps", None) is None:
+                self._no_maps = tuple(upload_f32(np.zeros((1, 1), np.float32), device=self.device) for _ in range(3))
+            maps = self._no_maps
         return vox_render(
             tpl, self.index, self.mat, self._palette, sky._sky, upload_f32(np.asarray(cam, np.float32), device=self.device),
-            upload_f32(prm, device=self.device), *planes, device=self.device,
+            upload_f32(prm, device=self.device), *planes, *maps, device=self.device,
         )  # fmt: skip
 
 

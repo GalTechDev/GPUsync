@@ -108,7 +108,8 @@ def vw_depth(
     prm: gs.f32["c8"],
 ) -> (gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"]):
     """New depth (inflows − outflows, plus the volume `dv` × `prm[4]` brought by particles) and the velocity of the
-    water (m/s, x and y). `prm`: 0 time step, 2 cell size, 4 share of `dv` to add."""
+    water (m/s, x and y). `prm`: 0 time step, 2 cell size, 4 share of `dv` to add, 6 rain (m/s), 7 infiltration of
+    thin films (m/s)."""
     j, i = gs.index()
     ny = h.shape[0]
     nx = h.shape[1]
@@ -130,7 +131,10 @@ def vw_depth(
     inflow = from_left + from_right + from_down + from_up
     outflow = fl[j, i] + fr[j, i] + fd[j, i] + fu[j, i]
     old = h[j, i]
-    nh = gs.max(old + dt * (inflow - outflow) / (l * l) + dv[j, i] * prm[4] / (l * l), 0.0)
+    nh = gs.max(old + dt * (inflow - outflow) / (l * l) + dv[j, i] * prm[4] / (l * l) + prm[6] * dt, 0.0)
+    # A thin film soaks into the ground (lakes keep their water)
+    if nh < 0.03:
+        nh = gs.max(nh - prm[7] * dt, 0.0)
     mean = gs.max(0.5 * (old + nh), 0.02)
     vx = 0.5 * (from_left - fl[j, i] + fr[j, i] - from_right) / (l * mean)
     vy = 0.5 * (from_down - fd[j, i] + fu[j, i] - from_up) / (l * mean)
@@ -449,7 +453,7 @@ def vw_render(
     the fast water; spray on top. `prm`: 0 cell size (m), 1 tile size (cells), 2 wet depth, 3 time (s), 4-6 direction of
     the main light, 7-9 its irradiance, 10-12 sky radiance from above, 13 haze distance, 14 scale of the sky table,
     15-17 night sky, 18-20 extinction of the water (1/m, RGB), 21-23 albedo of the water body (scattering), 24 ripple
-    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames, 30 weight of the reflections of the terrain (screen space)."""
+    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames, 30 weight of the reflections of the terrain (screen space), 31 rain on the surface (rings, 0 to 1)."""
     py, px = gs.index()
     hh = r.shape[0]
     ww = r.shape[1]
@@ -674,6 +678,29 @@ def vw_render(
                 amp = 0.012 / kk * (1.0 + 2.5 * gs.min(speed, 2.0)) * wgt * gs.min(gs.max(6.2831853 / kk / (4.0 * pix), 0.0), 1.0)
                 rgx += amp * kx * gs.cos(phase)
                 rgy += amp * ky * gs.cos(phase)
+            # Rain: rings spreading from drops, one drop at a time in each cell of 40 cm
+            if prm[31] > 0.0:
+                rbx = int(gs.floor(hx / 0.4 - 0.5))
+                rby = int(gs.floor(hy / 0.4 - 0.5))
+                for rc in range(4):
+                    rgxi = rbx + rc % 2
+                    rgyi = rby + rc // 2
+                    hr = gs.u32(rgxi) * gs.u32(73856093) ^ gs.u32(rgyi) * gs.u32(19349663)
+                    hr = (hr ^ (hr >> gs.u32(13))) * gs.u32(1274126177)
+                    ra = float(hr & gs.u32(255)) / 255.0
+                    rb = float((hr >> gs.u32(8)) & gs.u32(255)) / 255.0
+                    rcp = float((hr >> gs.u32(16)) & gs.u32(255)) / 255.0
+                    rd_ = float((hr >> gs.u32(24)) & gs.u32(255)) / 255.0
+                    period = 0.6 + 0.8 * rcp
+                    ph = prm[3] / period + rd_
+                    ph = ph - gs.floor(ph)
+                    ddx = hx - (float(rgxi) + 0.2 + 0.6 * ra) * 0.4
+                    ddy = hy - (float(rgyi) + 0.2 + 0.6 * rb) * 0.4
+                    dd = gs.sqrt(ddx * ddx + ddy * ddy) + 1e-4
+                    xr = dd - ph * 0.35
+                    ring = prm[31] * (1.0 - ph) * (1.0 - ph) * gs.exp(-xr * xr * 900.0) * gs.cos(xr * 70.0) * 0.5
+                    rgx += ring * ddx / dd
+                    rgy += ring * ddy / dd
             fade = prm[24] * gs.min(wdepth / 0.05, 1.0)
             nrm_x = -(gsx + rgx * fade)
             nrm_y = -(gsy + rgy * fade)

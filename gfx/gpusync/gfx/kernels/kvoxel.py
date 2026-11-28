@@ -135,6 +135,9 @@ def vox_render(
     lg: gs.f32["lz", "ly", "lx"],
     lb: gs.f32["lz", "ly", "lx"],
     ls: gs.f32["lz", "ly", "lx"],
+    snow: gs.f32["wy", "wx"],
+    wet: gs.f32["wy", "wx"],
+    top: gs.f32["wy", "wx"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"]):
     """Radiance (RGB) of each pixel, the voxel it sees (`x | y << 11 | z << 22`, or -1) and its distance (m; 1e30
     for the sky: what is drawn later, such as clouds, stops there).
@@ -147,7 +150,9 @@ def vox_render(
     19-21 night-sky radiance, 22 night (stars), 23-25 direction of the sun, 26-28 its irradiance, 29-31 moon, 32 time (s),
     33 radiance of an emission of 1 (materials that glow: lamps, lava, fire; flickering from an emission of 1),
     34-36 first cell of the light volume (`lr…ls`, cells of 4 voxels, `kernels/kvoxlight.py`), 37 gain of its glow,
-    38 weight of its sky light on the ambient light (0: no volume).
+    38 weight of its sky light on the ambient light (0: no volume), 39 weather maps in use (`snow` depth in m, `wet`
+    0 to 1, `top` of each column in m: only the top of a column gets snow and rain), 40 autumn (leaves turn yellow,
+    orange and red, tree by tree), 41 dry grass (summer drought, winter).
 
     Transparent voxels (glass, ice) let the ray through, tinted, with the reflection of the sky on their first face."""
     py, px = gs.index()
@@ -461,6 +466,41 @@ def vox_render(
         alb_r = palette[hit_m, 0] * jitter
         alb_g = palette[hit_m, 1] * jitter
         alb_b = palette[hit_m, 2] * jitter
+        # Seasons: the leaves of each tree turn their own colour in autumn; grass dries
+        if hit_m == 7 and prm[40] > 0.0:
+            ht = gs.u32(hx >> 5) * gs.u32(2654435761) ^ gs.u32(hy >> 5) * gs.u32(2246822519)
+            ht = (ht ^ (ht >> gs.u32(15))) * gs.u32(2246822519)
+            hue = float((ht >> gs.u32(8)) & gs.u32(255)) / 255.0
+            tr = 0.30 if hue < 0.33 else (0.36 if hue < 0.7 else 0.24)
+            tg = 0.10 if hue < 0.33 else (0.24 if hue < 0.7 else 0.05)
+            tb = 0.02
+            turn = prm[40] * (0.55 + 0.45 * float((ht >> gs.u32(16)) & gs.u32(255)) / 255.0)
+            alb_r = alb_r * (1.0 - turn) + tr * jitter * turn
+            alb_g = alb_g * (1.0 - turn) + tg * jitter * turn
+            alb_b = alb_b * (1.0 - turn) + tb * jitter * turn
+        if hit_m == 1 and prm[41] > 0.0:
+            alb_r = alb_r * (1.0 - prm[41]) + 0.22 * jitter * prm[41]
+            alb_g = alb_g * (1.0 - prm[41]) + 0.20 * jitter * prm[41]
+            alb_b = alb_b * (1.0 - prm[41]) + 0.09 * jitter * prm[41]
+        # Weather on the top of the column: snow cover, wet surfaces (darker, glossy)
+        gloss = 0.0
+        if prm[39] > 0.0:
+            if float(hz + 1) * vs >= top[hy, hx] - 0.05:
+                sn = snow[hy, hx]
+                wt = wet[hy, hx]
+                cover = 0.0
+                if nz > 0.5:
+                    cover = gs.min(sn / 0.03, 1.0)
+                elif sn > 0.02:
+                    cover = gs.min(sn / 0.05, 1.0) * 0.9
+                alb_r = alb_r * (1.0 - cover) + 0.80 * jitter * cover
+                alb_g = alb_g * (1.0 - cover) + 0.83 * jitter * cover
+                alb_b = alb_b * (1.0 - cover) + 0.88 * jitter * cover
+                dark = 1.0 - 0.6 * wt * (1.0 - cover)
+                alb_r = alb_r * dark
+                alb_g = alb_g * dark
+                alb_b = alb_b * dark
+                gloss = wt * (1.0 - cover) * (0.08 if nz > 0.5 else 0.03)
         amb_r = (prm[10] * up + prm[13] * (1.0 - up)) * ao
         amb_g = (prm[11] * up + prm[14] * (1.0 - up)) * ao
         amb_b = (prm[12] * up + prm[15] * (1.0 - up)) * ao
@@ -507,6 +547,10 @@ def vox_render(
             col_r += glow * prm[33] * palette[hit_m, 0] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
             col_g += glow * prm[33] * palette[hit_m, 1] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
             col_b += glow * prm[33] * palette[hit_m, 2] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
+        # A wet surface mirrors a little of the sky
+        col_r += gloss * sky_r
+        col_g += gloss * sky_g
+        col_b += gloss * sky_b
         fade = gs.exp(-hit_t * vs / prm[16])
         out_r = col_r * fade + sky_r * (1.0 - fade)
         out_g = col_g * fade + sky_g * (1.0 - fade)
