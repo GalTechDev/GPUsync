@@ -117,6 +117,7 @@ class VoxelWater:
         self.state = upload_f32(np.zeros((self.pool, 8), np.float32), device=dev)
         self.counter = upload_i32(np.zeros(1, np.int32), device=dev)
         self._surface = None
+        self._shore = None  # (the world moved: the shore map again now)
 
     # ── Terrain ──
 
@@ -129,12 +130,15 @@ class VoxelWater:
             self.h = vw_displace(self.h, self.ground, new, device=self.device)
         self.ground = new
         self._surface = None
-        self._shore = None
+        self._shore_stale = True
 
     def shore(self):
         """The depth of the sea (m, up to 4) smoothed over 3 m: the waves of the shore run along it (the steps of the
         voxels of the bottom would break their crests into dashes). Made again when the ground changes."""
-        if getattr(self, "_shore", None) is None:
+        # (made again at most every 2 s of play when the ground changed: the ground is searched again every frames)
+        stale = getattr(self, "_shore_stale", True) and self.time - getattr(self, "_shore_t", -1e9) > 2.0
+        if getattr(self, "_shore", None) is None or stale:
+            self._shore_stale, self._shore_t = False, self.time
             d = np.clip(self.world.sea_local + self.tide - self.ground.numpy(), 0.0, 4.0).astype(np.float64)
             for axis in (0, 1, 0, 1):
                 r = 15
