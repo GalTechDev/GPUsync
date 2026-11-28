@@ -199,7 +199,7 @@ def vox_render(
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
     of the sun for its soft shadows (radians), 51 longest bounce ray (steps), 52 bounce rays in one pixel of four
-    per frame (1) or in all (0), 53 brightest bounce sample (luminance), 54 sea plane at the sea level (1), 55-58 the
+    per frame (1), in all (0), or traced apart by `kernels/kbounce.py` (2), 53 brightest bounce sample (luminance), 54 sea plane at the sea level (1), 55-58 the
     rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves, 62 free voxel objects in `objs` (1: `kernels/kvoxobj.py`; the plants of the grid they stand for are not drawn).
 
     Outputs: radiance (RGB, with the bounced light already added when 48 is 0, without it otherwise), voxel seen,
@@ -324,7 +324,10 @@ def vox_render(
     gi_on = prm[48] > 0.5
     # The bounce ray: in one pixel of each 2 × 2 block per frame when `prm[52]` is 1 (the denoiser fills the others)
     bounce = gi_on
-    if prm[52] > 0.5:
+    if prm[52] > 1.5:
+        # Traced apart (`kernels/kbounce.py`): every pixel marked for it here
+        bounce = False
+    elif prm[52] > 0.5:
         bounce = gi_on and ((px & 1) + 2 * (py & 1)) == int(prm[49]) % 4
     # Random numbers of this pixel and frame
     hr = gs.u32(px) * gs.u32(1973) + gs.u32(py) * gs.u32(9277) + gs.u32(int(prm[49])) * gs.u32(26699)
@@ -537,7 +540,8 @@ def vox_render(
                             ccz = cz
                             carry = 1
                             break
-        if ob_on and walk < 2 and t1 > t0:
+        # (their shadows only near the camera: beyond, too small to see)
+        if ob_on and walk < 2 and t1 > t0 and (walk == 0 or hit_t * vs < 14.0):
             # Free voxel objects, up to the hit in the grid: the cells of the window the ray crosses (2D, within the
             # heights they hold), and in each the blocks it lists, met in their own frame
             oc_ta = walk_t0

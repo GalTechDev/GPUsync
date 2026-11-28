@@ -18,7 +18,7 @@ from .kernels.kgi import gi_compose, gi_filter, gi_temporal, gi_visible
 class VoxelGI:
     """Settings and history of the bounced light. `frames`: most frames averaged; `passes`: spatial passes."""
 
-    def __init__(self, world, *, frames: int = 24, passes: int = 3, sun_radius: float = 0.5, reach: int = 160) -> None:
+    def __init__(self, world, *, frames: int = 24, passes: int = 2, sun_radius: float = 0.5, reach: int = 96) -> None:
         self.world, self.device = world, world.device
         self.frames, self.passes = frames, passes
         self.sun_radius = np.radians(sun_radius)  # soft shadows: the angular radius of the sun disc (degrees)
@@ -26,6 +26,7 @@ class VoxelGI:
         self.tolerance, self.settle = 0.03, 6.0
         self.clamp = 3.0
         self.sparse = True  # a bounce ray in one pixel of four per frame (4 × cheaper; slower to settle)
+        self.apart = True  # those rays traced by a kernel of their own (`kernels/kbounce.py`): no idle SIMD lanes
         self.frame = 0
         self.history = None
         self.prev = None
@@ -42,7 +43,7 @@ class VoxelGI:
     def params(self, prm: np.ndarray) -> None:
         self.sun = prm[7:10].copy()
         prm[48], prm[49], prm[50], prm[51] = 1.0, float(self.frame % 65536), self.sun_radius, float(self.reach)
-        prm[52] = 1.0 if self.sparse else 0.0
+        prm[52] = (2.0 if self.apart else 1.0) if self.sparse else 0.0
         # Brightest sample: a little above the sky light from above (scaled with the light of the hour)
         down = float(np.dot(prm[10:13], [0.2126, 0.7152, 0.0722]))
         sun = float(np.dot(prm[7:10], [0.2126, 0.7152, 0.0722]))

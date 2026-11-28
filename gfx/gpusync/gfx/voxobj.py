@@ -22,9 +22,10 @@ from .kernels.kvoxobj import HEADER, RECORD, SLOTS, obj_clear, obj_extract, obj_
 
 
 class VoxelObjects:
-    """The window of free tufts around the camera: `size` columns on a side (38.4 m at 10 cm)."""
+    """The window of free tufts around the camera: `size` columns on a side (28.8 m at 10 cm; the tilt fades out by
+    12 m, beyond which the plants of the grid, standing still, look the same)."""
 
-    def __init__(self, world, size: int = 384, refresh: float = 1.0) -> None:
+    def __init__(self, world, size: int = 288, refresh: float = 1.0) -> None:
         self.world = world
         self.size = size - size % 4
         self.cells = self.size // 4
@@ -58,10 +59,10 @@ class VoxelObjects:
         return np.array([self.size, self.cells, SLOTS, self.origin[0], self.origin[1], self.cell_base, self.object_base, RECORD], np.int32)
 
     def update(self, eye) -> None:
-        """Moves the window under the camera (in steps of 3.2 m), reads the tufts again if needed, poses them."""
+        """Moves the window under the camera (in steps of 1.6 m), reads the tufts again if needed, poses them."""
         w = self.world
         vs = w.config.voxel
-        step = 32
+        step = 16
         centre = np.floor(np.asarray(eye[:2], float) / vs / step).astype(int) * step
         origin = centre - self.size // 2
         if self.origin is None or (np.asarray(origin) != self.origin).any():

@@ -879,11 +879,22 @@ class VoxelWorld:
         gi = self.gi if gi is None else (self.gi if gi else None)
         if gi is not None:
             gi.params(prm)
+        prm_dev = upload_f32(prm, device=self.device)
         out = vox_render(
-            tpl, self.index, self.mat, self._palette, sky._sky, upload_f32(prm, device=self.device), *planes, *maps, far[0], objs, device=self.device,
+            tpl, self.index, self.mat, self._palette, sky._sky, prm_dev, *planes, *maps, far[0], objs, device=self.device,
         )  # fmt: skip
         if gi is None:
             return out[:5]
+        if prm[52] > 1.5:
+            # The bounce rays, traced apart: one thread per block of 2 × 2 pixels
+            from .kernels.kbounce import vox_bounce
+
+            qt = getattr(self, "_qtpl", None)
+            if qt is None or qt.shape != ((height + 1) // 2, (width + 1) // 2):
+                self._qtpl = qt = np.zeros(((height + 1) // 2, (width + 1) // 2), np.float32)
+            gr, gg, gb = vox_bounce(qt, self.index, self.mat, self._palette, sky._sky, prm_dev, planes[3], out[4], out[11],
+                                    out=(out[5], out[6], out[7]), device=self.device)  # fmt: skip
+            out = (*out[:5], gr, gg, gb, *out[8:])
         r, g, b = gi.resolve(out, cam, (prm[42], prm[43]))
         return r, g, b, out[3], out[4]
 
