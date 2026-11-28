@@ -20,12 +20,12 @@ from .kernels.kvoxsim import vs_fall, vs_fire, vs_ignite, vs_loose, vs_snapshot,
 from .voxels import MATERIAL_INDEX, rules
 
 # Margins of a box around an edit (m): sideways, below, above (a tree cut at its foot is 9 m tall); the largest box (m³)
-MARGIN_M = (3.2, 2.4, 9.6)
+MARGIN_M = (6.4, 2.4, 12.0)
 MAX_VOLUME = 19.2**3
 
 
 class _Box:
-    __slots__ = ("lo", "span", "sup", "idle", "pending", "tpl", "cols", "age", "burning", "loose", "loose_hist")
+    __slots__ = ("lo", "span", "sup", "idle", "pending", "tpl", "cols", "age", "burning", "loose", "loose_hist", "crumble")
 
     def __init__(self, lo, span):
         self.lo, self.span = np.asarray(lo, np.int32), np.asarray(span, np.int32)
@@ -36,6 +36,7 @@ class _Box:
         self.burning = True
         self.loose = None
         self.loose_hist: list = []
+        self.crumble = False
         shape = (int(span[2]) * 8, int(span[1]) * 8, int(span[0]) * 8)
         self.tpl = np.zeros(shape, np.int32)
         self.cols = np.zeros(shape[1:], np.int32)
@@ -64,6 +65,9 @@ class VoxelPhysics:
         # Loose solids leave as rigid bodies (True) or fall voxel by voxel (False)
         self.rigid = True
         self.bodies: list = []
+        self._moved: dict = {}
+        self.max_body_voxels = 4000  # larger loose pieces fall voxel by voxel
+        self.max_body_size = 3.0  # (m) so do longer ones (the bricks along a body's path stay allocated)
         self.max_bodies = 6
         world.physics = self
 
@@ -190,15 +194,18 @@ class VoxelPhysics:
                 snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
             if box.sup is None:
                 box.sup = upload_i32(np.zeros(box.tpl.shape, np.int32), device=dev)
-            # More iterations right after things moved: a chunk that lands is known as held sooner (less sagging)
-            for _ in range(self.iterations * (3 if moves else 1)):
+            # Right after the box opened (an edit): enough iterations for the support to reach across the whole box
+            # at once (a cut tree is known loose in one go, not bit by bit); after moves, a few more
+            n_it = self.iterations * (3 if moves else 1)
+            if box.age <= 2:
+                n_it = max(n_it, int(max(box.tpl.shape) * 0.75))
+            for _ in range(n_it):
                 box.sup = vs_support(snap, box.sup, self.rules, lo, device=dev)
             if self.rigid:
-                # Loose solids counted last frame: they leave now, whole
-                # Loose solids, once their count has settled (the support takes a few frames to tell a whole piece)
+                # Loose solids, once their count has settled
                 count = int(box.loose.numpy()[0]) if box.loose is not None else 0
-                box.loose_hist = (box.loose_hist + [count])[-10:]
-                if count > 0 and len(box.loose_hist) == 10 and len(set(box.loose_hist)) == 1:
+                box.loose_hist = (box.loose_hist + [count])[-3:]
+                if count > 0 and len(box.loose_hist) == 3 and len(set(box.loose_hist)) == 1:
                     self._extract(box, snap)
                     box.loose_hist = []
                     snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
@@ -212,7 +219,7 @@ class VoxelPhysics:
                 for mode in (0, 1):
                     if mode:
                         snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
-                    prm = np.array([axis, sign, (self.frame * 7919 + k * 31) & 0xFFFFFF, (q // 4) % 2, mode, int(self.rigid), 0, 0], np.int32)
+                    prm = np.array([axis, sign, (self.frame * 7919 + k * 31) & 0xFFFFFF, (q // 4) % 2, mode, int(self.rigid and not box.crumble), 0, 0], np.int32)
                     w.mat, box.sup, moved = vs_fall(box.cols, snap, w.index, w.dims, lo, self.rules, prm,
                                                     out=(w.mat, box.sup, np.zeros(1, np.int32)), device=dev)  # fmt: skip
                     box.pending.append(moved)
@@ -262,12 +269,32 @@ class VoxelPhysics:
         flag = loose[zz, yy, xx]
         density = np.array([m.density for m in MATERIALS] + [2000.0] * (256 - len(MATERIALS)))
         parts = []
-        for part in components(cells):
+        for part in components(cells, gap=3):
             rel = part - lo
             if loose[rel[:, 2], rel[:, 1], rel[:, 0]].any():
                 parts.append(part)
         del flag
+        # What comes loose together leaves together: the pieces of a cut tree (trunk, limbs, tufts of leaves a few
+        # voxels from their twigs) make one body; crumbs fall as debris
+        big = [p_ for p_ in parts if len(p_) >= 12]
+        small = [p_ for p_ in parts if len(p_) < 12]
+        total = sum(len(p_) for p_ in big)
+        extent = 0.0
+        if big:
+            allc = np.concatenate(big)
+            extent = float((allc.max(0) - allc.min(0)).max()) * w.config.voxel
+        if total > self.max_body_voxels or extent > self.max_body_size:
+            # Too large for a rigid body (a whole tree): this box lets its loose solids fall voxel by voxel
+            box.crumble = True
+            return
+        parts = ([np.concatenate(big)] if big else []) + small
         for part in parts:
+            # A piece that already moved twice near here stays as it lies (no endless jostling)
+            key = tuple((part.mean(0) // 16).astype(int))
+            moved = self._moved.get(key, 0)
+            if moved >= 2 and len(part) >= 12:
+                continue
+            self._moved[key] = moved + 1
             mats = s[part[:, 2] - lo[2], part[:, 1] - lo[1], part[:, 0] - lo[0]]
             # Out of the world first (the body is written back at its own pose)
             block_lo = part.min(0)

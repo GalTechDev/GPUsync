@@ -200,7 +200,7 @@ def vox_render(
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
     of the sun for its soft shadows (radians), 51 longest bounce ray (steps), 52 bounce rays in one pixel of four
     per frame (1) or in all (0), 53 brightest bounce sample (luminance), 54 sea plane at the sea level (1), 55-58 the
-    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves.
+    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves, 62 tips of the grass bent by the gusts (1).
 
     Outputs: radiance (RGB, with the bounced light already added when 48 is 0, without it otherwise), voxel seen,
     distance; then the bounced light (the radiance arriving, to multiply by the albedo; noisy, one sample), what it
@@ -342,6 +342,18 @@ def vox_render(
     tint_r = 1.0
     tint_g = 1.0
     tint_b = 1.0
+    # Wind over the grass: direction (one voxel along the main axis of the wind), strength, threshold of the gusts
+    wsp_ = gs.sqrt(prm[59] * prm[59] + prm[60] * prm[60]) + 1e-3
+    wux = prm[59] / wsp_
+    wuy = prm[60] / wsp_
+    wsx = 0
+    wsy = 0
+    if gs.abs(wux) >= gs.abs(wuy):
+        wsx = 1 if wux > 0.0 else -1
+    else:
+        wsy = 1 if wuy > 0.0 else -1
+    sway_on = prm[61] > 0.0 and prm[62] > 0.5
+    sway_thr = 1.3 - 1.6 * gs.min(wsp_ / 10.0, 1.0)
     for walk in range(4):
         found = 0
         steps = 768 if walk < 2 else int(prm[51])
@@ -449,6 +461,40 @@ def vox_render(
                     for k in range(25):
                         word = mat[v * 128 + ((cz & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
                         m = int((word >> gs.u32((cz & 3) * 8)) & gs.u32(255))
+                        # Wind in the grass (view rays only): where a gust passes, the tips of the blades and the
+                        # flowers lean one voxel downwind (the tip of this column leaves, the upwind one comes in)
+                        if walk == 0 and sway_on and (m == 0 or (m >= 30 and m <= 36)) and cz >= 2:
+                            gx_ = (float(cx) + 0.5) * vs
+                            gy_ = (float(cy) + 0.5) * vs
+                            along_ = gx_ * wux + gy_ * wuy - prm[32] * (1.5 + 0.6 * wsp_)
+                            across_ = -gx_ * wuy + gy_ * wux
+                            gust_ = gs.sin(along_ * 0.9 + gs.sin(across_ * 0.37) * 1.7) + 0.5 * gs.sin(along_ * 2.3 - across_ * 0.8 + prm[32] * 1.3)
+                            if gust_ > sway_thr:
+                                bel = 0
+                                if m != 0:
+                                    zb_ = cz - 1
+                                    vb_ = index[((zb_ >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)]
+                                    if vb_ >= 0:
+                                        wb_ = mat[vb_ * 128 + ((zb_ & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
+                                        bel = int((wb_ >> gs.u32((zb_ & 3) * 8)) & gs.u32(255))
+                                    if bel >= 30 and bel <= 36:
+                                        m = 0
+                                if m == 0:
+                                    gux = cx - wsx
+                                    guy = cy - wsy
+                                    if gux >= 0 and guy >= 0 and gux < bxn * 8 and guy < byn * 8:
+                                        vu_ = index[((cz >> 3) * byn + (guy >> 3)) * bxn + (gux >> 3)]
+                                        if vu_ >= 0:
+                                            wu_ = mat[vu_ * 128 + ((cz & 7) >> 2) * 64 + (guy & 7) * 8 + (gux & 7)]
+                                            mu_ = int((wu_ >> gs.u32((cz & 3) * 8)) & gs.u32(255))
+                                            if mu_ >= 30 and mu_ <= 36:
+                                                zb2 = cz - 1
+                                                vb2 = index[((zb2 >> 3) * byn + (guy >> 3)) * bxn + (gux >> 3)]
+                                                if vb2 >= 0:
+                                                    wb2 = mat[vb2 * 128 + ((zb2 & 7) >> 2) * 64 + (guy & 7) * 8 + (gux & 7)]
+                                                    mb2 = int((wb2 >> gs.u32((zb2 & 3) * 8)) & gs.u32(255))
+                                                    if mb2 >= 30 and mb2 <= 36:
+                                                        m = mu_
                         if m != 0 and palette[m, 4] > 0.5:
                             # Glass, ice: through, tinted a little at each voxel; the face of entry reflects
                             if walk == 0:

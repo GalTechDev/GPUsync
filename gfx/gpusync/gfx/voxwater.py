@@ -39,8 +39,9 @@ class VoxelWater:
         self.damping = 0.9995
         self.max_dt = 1.0 / 120.0
         # Optics: extinction (1/m) of a clear lake, a little green; albedo of the water body
-        self.extinction = np.array([0.42, 0.10, 0.075])
-        self.colour = np.array([0.010, 0.045, 0.050])
+        # Optics: a clear lake (you see the bottom through a metre or two), slightly blue-green in the depths
+        self.extinction = np.array([0.30, 0.06, 0.045])
+        self.colour = np.array([0.008, 0.035, 0.045])
         self.ripples, self.caustics, self.foam, self.reflections = 1.0, 0.8, 1.0, 1.0
         # Rain on the layer (m per real second; the weather converts from game time), and how fast a thin film soaks
         # in; `raindrops` (0 to 1) draws the rings of the drops on the surface

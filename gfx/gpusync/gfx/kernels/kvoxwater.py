@@ -1022,6 +1022,8 @@ def vw_render(
                 shore = gs.min(edge, 1.0) * gs.min(gs.max(1.0 - wdepth / 0.12, 0.0), 1.0)
                 rush = gs.min(gs.max((speed - 1.2) / 2.0, 0.0), 1.0)
                 foam = gs.min(gs.max((gs.max(shore, rush) * 1.2 - (1.0 - nsum) * 1.2), 0.0), 1.0) * 0.8 * prm[27]
+                # Not on a film of a few millimetres over the sand (speckled outlines)
+                foam = foam * gs.min(gs.max((wdepth - 0.01) / 0.03, 0.0), 1.0)
                 light_r = (prm[7] * ndl + 3.14159265 * prm[10]) * 0.75 / 3.14159265
                 light_g = (prm[8] * ndl + 3.14159265 * prm[11]) * 0.75 / 3.14159265
                 light_b = (prm[9] * ndl + 3.14159265 * prm[12]) * 0.75 / 3.14159265

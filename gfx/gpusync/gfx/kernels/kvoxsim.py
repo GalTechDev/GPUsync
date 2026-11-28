@@ -61,7 +61,8 @@ def vs_support(snap: gs.i32["sz", "sy", "sx"], sup: gs.i32["sz", "sy", "sx"], ru
             best = 0
         else:
             mb = snap[k - 1, j, i]
-            if mb != 0 and rules[mb, 4] >= rank:
+            # Resting on anything solid holds (a log on a bush stays); holding sideways needs the same rank
+            if mb != 0 and rules[mb, 0] != GRANULAR:
                 best = sup[k - 1, j, i]
         if kind != GRANULAR and best > 0:
             # Sideways or hanging: one more than the neighbour (faces; for foliage, edges and corners too)

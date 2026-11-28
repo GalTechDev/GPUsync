@@ -18,8 +18,17 @@ GRAVITY = 9.81
 NEIGHBOURS = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) != (0, 0, 0)]
 
 
-def components(cells: np.ndarray, *, connect26: bool = True) -> list[np.ndarray]:
-    """Connected groups of voxel coordinates `(n, 3)` (26-neighbourhood: leaves joined by an edge stay together)."""
+def components(cells: np.ndarray, *, connect26: bool = True, gap: int = 1) -> list[np.ndarray]:
+    """Connected groups of voxel coordinates `(n, 3)` (26-neighbourhood: leaves joined by an edge stay together).
+    `gap` > 1: voxels within cells of `gap` voxels that touch are joined too (a tuft of leaves a voxel away from its
+    twig belongs to the tree)."""
+    if gap > 1:
+        keys = cells // gap
+        uniq, inverse = np.unique(keys, axis=0, return_inverse=True)
+        groups = components(uniq, connect26=True, gap=1)
+        lookup = {tuple(k): g for g, comp in enumerate(groups) for k in comp.tolist()}
+        label = np.array([lookup[tuple(k)] for k in uniq.tolist()])[inverse.ravel()]
+        return [cells[label == g] for g in range(len(groups))]
     index = {tuple(c): n for n, c in enumerate(cells.tolist())}
     seen = np.zeros(len(cells), bool)
     out = []
@@ -196,11 +205,19 @@ class RigidBody:
                 if np.linalg.norm(push) > 1e-6:
                     self.com += push / np.linalg.norm(push) * vs * (0.5 if deep.any() else 0.08)
                 # Rolling resistance on the ground; resting contact: slow motion dies out (no jitter)
-                self.w *= 0.985
+                # Rolling on the ground dies out quickly (a log rolls a little, a crown does not)
+                self.w *= 0.95
                 if np.linalg.norm(self.v) < 0.1 and np.linalg.norm(self.w) < 0.08:
                     self.v *= 0.7
                     self.w *= 0.85
             self.w *= 0.995
+            # Bounded: a bad contact never throws a piece across the world
+            sp = np.linalg.norm(self.v)
+            if sp > 14.0:
+                self.v *= 14.0 / sp
+            sw = np.linalg.norm(self.w)
+            if sw > 5.0:
+                self.w *= 5.0 / sw
             self.com += self.v * h
             self.R = rotation(self.w * h) @ self.R
             u, _, vt_ = np.linalg.svd(self.R)
@@ -224,4 +241,4 @@ class RigidBody:
 
     @property
     def asleep(self) -> bool:
-        return self.rest > 20 or self.age > 12.0
+        return self.rest > 20 or self.age > 8.0

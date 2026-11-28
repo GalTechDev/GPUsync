@@ -170,6 +170,7 @@ class VoxelWorld:
         self.far_enabled = True  # the far relief beyond the voxels (off when a `VoxelLandscape` ring takes over)
         self.tide = 0.0  # the sea is this much above its level now (m)
         self.wind = np.array([2.0, 1.0])  # over the land (m/s): set by the weather
+        self.sway = True  # the grass bends in the gusts (view rays)
         self.landscape = None
         self.time = 0.0  # seconds of play, for what flickers
         self.version = 0  # counts the changes of the voxels (caches compare it)
@@ -702,6 +703,7 @@ class VoxelWorld:
         prm[42], prm[43] = (0.5, 0.5) if jitter is None else jitter
         prm[59:61] = self.wind
         prm[61] = min(float(np.linalg.norm(self.wind)) / 8.0, 1.0) * 0.5 + 0.15
+        prm[62] = 1.0 if self.sway else 0.0
         far = self.far_terrain()
         prm[44:48] = (*far[2], self.config.sea_level + self.tide)
         if not self.far_enabled:
