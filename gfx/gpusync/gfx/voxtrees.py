@@ -1,0 +1,263 @@
+"""Procedural trees for a voxel world: a skeleton grown by recursive branching (trunk, limbs, branches, twigs, each
+tapering, bending toward the light or drooping), tufts of leaves on the twigs, in several species.
+
+A tree is a list of primitives, drawn into the voxels on the GPU (`kernels/kvoxgen.py`, `vox_stamp_*`):
+- segments `(x0, y0, z0, x1, y1, z1, r0, r1, material)`: tapered capsules of bark;
+- tufts `(x, y, z, r, flattening, density, material, seed)`: clumps of leaves or needles, with holes.
+All in voxels of the world. Sizes below are in metres (the same tree at any voxel size)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class Species:
+    name: str
+    bark: str
+    leaves: str
+    height: tuple  # trunk length range (m)
+    radius: tuple  # trunk radius at the foot (m)
+    split: float  # share of the trunk below the first limbs
+    limbs: tuple  # number of limbs from the trunk (min, max)
+    spread: float  # angle of limbs from the axis (degrees)
+    depth: int  # levels of branching below the limbs
+    children: tuple  # branches per branch (min, max)
+    shrink: float  # length of a child / its parent
+    thin: float  # radius of a child / its parent
+    up: float  # bending toward the sky per segment (+) or drooping (-)
+    tuft: tuple  # radius of a tuft of leaves (m)
+    tufts: int  # tufts per twig end
+    leader: bool  # the trunk goes on to the top (conifers, birch)
+    whorls: bool = False  # branches in rings around the trunk (spruce)
+    flatten: float = 1.0  # tufts squashed vertically (< 1)
+    density: float = 0.78  # share of a tuft's voxels filled
+
+
+SPECIES = {
+    "oak": Species("oak", "wood", "leaves", (2.6, 4.0), (0.24, 0.38), 0.55, (3, 5), 52.0, 3, (2, 3), 0.72, 0.62, 0.08,
+                   (0.55, 0.85), 3, False, flatten=0.8),
+    "beech": Species("beech", "beech bark", "beech leaves", (4.0, 6.0), (0.2, 0.3), 0.45, (4, 6), 38.0, 3, (2, 3), 0.7, 0.6,
+                     0.14, (0.5, 0.75), 3, False, flatten=0.75),
+    "birch": Species("birch", "birch bark", "birch leaves", (6.0, 9.0), (0.11, 0.17), 0.35, (6, 9), 34.0, 2, (2, 3), 0.62,
+                     0.55, -0.05, (0.35, 0.55), 2, True, flatten=0.85, density=0.62),
+    "pine": Species("pine", "pine bark", "pine needles", (8.0, 12.0), (0.18, 0.28), 0.62, (9, 14), 58.0, 2, (2, 3), 0.55,
+                    0.55, 0.22, (0.45, 0.65), 3, True, flatten=0.7, density=0.85),
+    "spruce": Species("spruce", "pine bark", "spruce needles", (7.0, 11.0), (0.16, 0.24), 0.12, (5, 6), 82.0, 1, (2, 3), 0.45,
+                      0.5, -0.12, (0.32, 0.45), 3, True, whorls=True, flatten=0.5, density=0.85),
+    "poplar": Species("poplar", "beech bark", "poplar leaves", (8.0, 11.0), (0.17, 0.25), 0.18, (10, 14), 18.0, 1, (2, 2), 0.55,
+                      0.55, 0.25, (0.45, 0.6), 2, True, flatten=1.0),
+    "dead": Species("dead", "dead wood", "", (3.0, 6.0), (0.18, 0.3), 0.5, (2, 4), 48.0, 2, (1, 2), 0.65, 0.6, 0.05, (0.0, 0.0),
+                    0, False),
+}
+
+# Mix of species per biome (0 plains, 1 forest, 2 dry, 3 shore, 4 mountain, 5 taiga)
+MIX = {
+    0: (("oak", 0.5), ("poplar", 0.2), ("birch", 0.2), ("beech", 0.1)),
+    1: (("oak", 0.35), ("beech", 0.3), ("birch", 0.25), ("pine", 0.1)),
+    2: (("pine", 0.6), ("dead", 0.25), ("oak", 0.15)),
+    3: (("pine", 0.7), ("birch", 0.3)),
+    4: (("spruce", 0.6), ("pine", 0.3), ("dead", 0.1)),
+    5: (("spruce", 0.55), ("pine", 0.25), ("birch", 0.2)),
+}
+
+
+def _orthonormal(d: np.ndarray) -> tuple:
+    a = np.array([1.0, 0.0, 0.0]) if abs(d[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u = np.cross(d, a)
+    u /= np.linalg.norm(u)
+    return u, np.cross(d, u)
+
+
+def _tilt(d: np.ndarray, angle: float, around: float) -> np.ndarray:
+    u, v = _orthonormal(d)
+    r = math.radians(angle)
+    out = d * math.cos(r) + (u * math.cos(around) + v * math.sin(around)) * math.sin(r)
+    return out / np.linalg.norm(out)
+
+
+def grow(species: Species, base: np.ndarray, rng: np.random.Generator, material: dict, scale: float = 1.0) -> tuple:
+    """One tree at `base` (m): `(segments, tufts)` in metres, lists of tuples (material numbers from `material`)."""
+    sp = species
+    segs, tufts = [], []
+    bark = material[sp.bark]
+    leaf = material[sp.leaves] if sp.leaves else 0
+    height = rng.uniform(*sp.height) * scale
+    r0 = rng.uniform(*sp.radius) * scale
+
+    def leaves_at(p: np.ndarray, d: np.ndarray, count: int, size: float) -> None:
+        for _ in range(count):
+            off = rng.normal(0.0, size * 0.55, 3)
+            off[2] = abs(off[2]) * 0.4 + size * 0.15
+            r = rng.uniform(*sp.tuft) * scale
+            tufts.append((*(p + off + d * size * 0.3), r, sp.flatten, sp.density, leaf, int(rng.integers(0, 2**30))))
+
+    def branch(p: np.ndarray, d: np.ndarray, length: float, radius: float, level: int) -> None:
+        # A branch in 3 bending segments
+        n = 3
+        q = p.copy()
+        rad = radius
+        for k in range(n):
+            d = d + np.array([0.0, 0.0, sp.up]) + rng.normal(0.0, 0.12, 3)
+            d /= np.linalg.norm(d)
+            nxt = q + d * length / n
+            r_end = max(radius * (1.0 - 0.45 * (k + 1) / n), 0.03 * scale)
+            segs.append((*q, *nxt, rad, r_end, bark))
+            q, rad = nxt, r_end
+            # Leaves along the outer part of thin branches (conifers: needles all along their branches)
+            if leaf and ((sp.leader and sp.flatten < 0.8) or (level >= sp.depth - 1 and k >= 1 and rng.random() < 0.6)):
+                leaves_at(q, d, 1, length * 0.35)
+        if level >= sp.depth:
+            if leaf:
+                leaves_at(q, d, sp.tufts, length * 0.6)
+            return
+        for c in range(int(rng.integers(sp.children[0], sp.children[1] + 1))):
+            around = rng.uniform(0, 2 * math.pi)
+            cd = _tilt(d, rng.uniform(25.0, 45.0), around)
+            branch(q, cd, length * sp.shrink * rng.uniform(0.8, 1.1), rad * sp.thin * 1.2, level + 1)
+
+    # Trunk, with a gentle lean and kinks
+    up = np.array([0.0, 0.0, 1.0])
+    lean = _tilt(up, rng.uniform(0.0, 6.0), rng.uniform(0, 2 * math.pi))
+    p = np.asarray(base, float) - np.array([0.0, 0.0, 0.15 * scale])
+    n_trunk = 6
+    d = lean
+    top_len = height
+    pts = [p.copy()]
+    for k in range(n_trunk):
+        d = d + rng.normal(0.0, 0.04, 3) + np.array([0.0, 0.0, 0.05])
+        d /= np.linalg.norm(d)
+        nxt = pts[-1] + d * top_len / n_trunk
+        t0, t1 = k / n_trunk, (k + 1) / n_trunk
+        # Flared foot, tapering to 35 % at the top for a leader, 65 % otherwise
+        end = 0.35 if sp.leader else 0.65
+        ra = r0 * (1.0 - (1.0 - end) * t0) * (1.0 + 0.6 * max(0.0, 1.0 - t0 * 8))
+        rb = r0 * (1.0 - (1.0 - end) * t1)
+        segs.append((*pts[-1], *nxt, ra, rb, bark))
+        pts.append(nxt)
+    # Roots at the foot: a few short buttresses into the ground
+    for k in range(int(rng.integers(3, 6))):
+        a = rng.uniform(0, 2 * math.pi) + k
+        tip = pts[0] + np.array([math.cos(a), math.sin(a), -0.25]) * r0 * 3.5
+        segs.append((*(pts[0] + np.array([0, 0, r0 * 0.8])), *tip, r0 * 0.5, r0 * 0.15, bark))
+    # Limbs
+    limbs = int(rng.integers(sp.limbs[0], sp.limbs[1] + 1))
+    for k in range(limbs):
+        if sp.whorls:
+            # Spruce: rings of branches from the split up to the top, shorter higher up, drooping
+            t = sp.split + (1.0 - sp.split) * (k + rng.uniform(0, 1)) / limbs
+        elif sp.leader:
+            t = sp.split + (0.95 - sp.split) * rng.uniform(0, 1)
+        else:
+            t = sp.split + rng.uniform(-0.05, 0.25)
+        idx = min(int(t * n_trunk), n_trunk - 1)
+        f = t * n_trunk - idx
+        origin = pts[idx] + (pts[idx + 1] - pts[idx]) * f
+        if sp.whorls:
+            ring = int(rng.integers(4, 7))
+            for j in range(ring):
+                around = 2 * math.pi * j / ring + rng.uniform(-0.3, 0.3) + k
+                cd = _tilt(up, sp.spread + rng.uniform(-8, 8), around)
+                length = (1.0 - t) * height * 0.42 * rng.uniform(0.85, 1.1) + 0.3 * scale
+                branch(origin, cd, length, r0 * 0.28, 1)
+            continue
+        around = rng.uniform(0, 2 * math.pi)
+        cd = _tilt(lean, sp.spread + rng.uniform(-10, 10), around)
+        length = height * (0.55 if not sp.leader else 0.38 * (1.2 - t)) * rng.uniform(0.8, 1.15)
+        branch(origin, cd, length, r0 * (0.55 if not sp.leader else 0.32), 1)
+    # The top of a tree without a leader is its limbs; with one, leaves around the top
+    if leaf and sp.leader:
+        leaves_at(pts[-1], lean, sp.tufts + 2, height * 0.08)
+    return segs, tufts
+
+
+def remains(base: np.ndarray, rng: np.random.Generator, material: dict) -> tuple:
+    """A fallen log with moss, a stump, or a ring of mushrooms, at `base` (m)."""
+    segs, tufts = [], []
+    roll = rng.random()
+    if roll < 0.4:
+        # Fallen log: a long trunk on the ground, a few broken limbs, moss on top
+        a = rng.uniform(0, 2 * math.pi)
+        length = rng.uniform(2.5, 5.0)
+        r = rng.uniform(0.15, 0.28)
+        d = np.array([math.cos(a), math.sin(a), 0.0])
+        p0 = base + np.array([0.0, 0.0, r * 0.7])
+        p1 = p0 + d * length + np.array([0.0, 0.0, rng.uniform(-0.1, 0.15)])
+        bark = material[str(rng.choice(["dead wood", "wood", "birch bark"]))]
+        segs.append((*p0, *p1, r, r * 0.8, bark))
+        for _ in range(int(rng.integers(1, 4))):
+            t = rng.uniform(0.3, 0.9)
+            q = p0 + (p1 - p0) * t
+            e = q + _tilt(np.array([0.0, 0.0, 1.0]), rng.uniform(30, 70), rng.uniform(0, 2 * math.pi)) * rng.uniform(0.4, 0.9)
+            segs.append((*q, *e, r * 0.35, r * 0.15, bark))
+        n = max(int(length / 0.6), 1)
+        for k in range(n):
+            q = p0 + (p1 - p0) * (k + 0.5) / n + np.array([0.0, 0.0, r * 0.7])
+            tufts.append((*q, r * rng.uniform(0.8, 1.3), 0.45, 0.8, material["moss"], int(rng.integers(0, 2**30))))
+    elif roll < 0.7:
+        # Stump with roots, moss on its cut
+        r = rng.uniform(0.2, 0.35)
+        h = rng.uniform(0.3, 0.7)
+        bark = material[str(rng.choice(["wood", "dead wood", "pine bark"]))]
+        segs.append((*(base - np.array([0, 0, 0.1])), *(base + np.array([0, 0, h])), r * 1.2, r, bark))
+        for k in range(4):
+            a = k * math.pi / 2 + rng.uniform(-0.4, 0.4)
+            tip = base + np.array([math.cos(a), math.sin(a), -0.2]) * r * 3.0
+            segs.append((*(base + np.array([0, 0, 0.1])), *tip, r * 0.5, r * 0.15, bark))
+        tufts.append((*(base + np.array([0, 0, h])), r * 0.9, 0.3, 0.9, material["moss"], int(rng.integers(0, 2**30))))
+    else:
+        # Mushrooms: a small ring, red or brown caps on pale stems
+        cap = material[str(rng.choice(["mushroom cap", "brown cap"]))]
+        n = int(rng.integers(3, 8))
+        a0 = rng.uniform(0, 2 * math.pi)
+        for k in range(n):
+            a = a0 + 2 * math.pi * k / n
+            q = base + np.array([math.cos(a), math.sin(a), 0.0]) * rng.uniform(0.3, 0.8)
+            h = rng.uniform(0.08, 0.2)
+            segs.append((*q, *(q + np.array([0, 0, h])), 0.03, 0.025, material["mushroom stem"]))
+            tufts.append((*(q + np.array([0, 0, h + 0.03])), rng.uniform(0.06, 0.12), 0.45, 1.0, cap, int(rng.integers(0, 2**30))))
+    return segs, tufts
+
+
+def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, spacing: float = 4.2,
+           chance: dict | None = None, material: dict) -> tuple:  # fmt: skip
+    """Trees over a map of the ground (voxels) by biome, on a jittered grid of `spacing` m: `(segments, tufts)` as
+    float32 arrays in voxels, and the list of trunk positions."""
+    rng = np.random.default_rng(seed * 7 + 3)
+    chance = chance or {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.12, 5: 0.45, 6: 0.0}
+    ny, nx = height_vox.shape
+    cell = spacing / voxel
+    segs, tufts, trunks = [], [], []
+    for cy in np.arange(0.0, ny - cell, cell):
+        for cx in np.arange(0.0, nx - cell, cell):
+            x = cx + rng.uniform(0.15, 0.85) * cell
+            y = cy + rng.uniform(0.15, 0.85) * cell
+            i, j = int(x), int(y)
+            kind = int(biome[j, i])
+            ground = (math.floor(height_vox[j, i]) + 1) * voxel
+            if rng.random() >= chance.get(kind, 0.0):
+                # No tree here: in a forest, sometimes what an old one left (a log, a stump) or mushrooms
+                if kind in (1, 5) and rng.random() < 0.35:
+                    s, t = remains(np.array([x * voxel, y * voxel, ground]), rng, material)
+                    segs += s
+                    tufts += t
+                continue
+            mix = MIX.get(kind, MIX[0])
+            names, weights = zip(*mix)
+            name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
+            base = np.array([x * voxel, y * voxel, (math.floor(height_vox[j, i]) + 1) * voxel])
+            # Young and old trees
+            scale = rng.uniform(0.65, 1.15)
+            s, t = grow(SPECIES[name], base, rng, material, scale)
+            segs += s
+            tufts += t
+            trunks.append((base[0], base[1], name))
+    to_vox = 1.0 / voxel
+    S = np.array(segs, np.float32).reshape(-1, 9)
+    S[:, :8] *= to_vox
+    T = np.array(tufts, np.float32).reshape(-1, 8)
+    T[:, :4] *= to_vox
+    return S, T, trunks

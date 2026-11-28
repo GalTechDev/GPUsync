@@ -65,14 +65,14 @@ def vw_ground(
             z = (z >> 3) * 8 - 1
         elif v <= -2:
             m = -2 - v
-            if m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
+            if m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
                 found = 1
             else:
                 z = (z >> 3) * 8 - 1
         else:
             word = mat[v * 128 + ((z & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
             m = int((word >> gs.u32((z & 3) * 8)) & gs.u32(255))
-            if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
+            if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
                 found = 1
             else:
                 z -= 1
@@ -89,7 +89,7 @@ def vw_ground(
             elif vf >= 0:
                 wf = mat[vf * 128 + ((zf & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
                 mf = int((wf >> gs.u32((zf & 3) * 8)) & gs.u32(255))
-            if mf == 0 or mf == WOOD or mf == LEAVES or mf == PINE or (mf >= 30 and mf <= 36):
+            if mf == 0 or mf == WOOD or mf == LEAVES or mf == PINE or (mf >= 30 and mf <= 50 and mf != 47):
                 z = zf
                 found = 0
     for it in range(600):
@@ -101,14 +101,14 @@ def vw_ground(
             z = (z >> 3) * 8 - 1
         elif v <= -2:
             m = -2 - v
-            if m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
+            if m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
                 found = 1
             else:
                 z = (z >> 3) * 8 - 1
         else:
             word = mat[v * 128 + ((z & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
             m = int((word >> gs.u32((z & 3) * 8)) & gs.u32(255))
-            if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
+            if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
                 found = 1
             else:
                 z -= 1
@@ -343,7 +343,7 @@ def vw_particles(
                     elif v >= 0:
                         word = mat[v * 128 + ((zi & 7) >> 2) * 64 + (yi & 7) * 8 + (xi & 7)]
                         m = int((word >> gs.u32((zi & 3) * 8)) & gs.u32(255))
-                    if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
+                    if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
                         landed = 1
         if landed == 0 and life <= 0.0:
             landed = 1

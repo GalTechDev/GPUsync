@@ -683,7 +683,7 @@ def vox_render(
         hv = gs.u32(hx) * gs.u32(73856093) ^ gs.u32(hy) * gs.u32(19349663) ^ gs.u32(hz) * gs.u32(83492791)
         hv = (hv ^ (hv >> gs.u32(13))) * gs.u32(1274126177)
         jitter = 0.92 + 0.16 * float((hv >> gs.u32(8)) & gs.u32(255)) / 255.0
-        if hit_m >= 30 and hit_m <= 31:
+        if (hit_m >= 30 and hit_m <= 31) or hit_m == 46:
             # Blades of grass: each its own shade, the young ones lighter
             jitter = 0.65 + 0.75 * float((hv >> gs.u32(8)) & gs.u32(255)) / 255.0
         alb_r = palette[hit_m, 0] * jitter
@@ -734,9 +734,17 @@ def vox_render(
             if hit_m == 1 or hit_m == 23:
                 alb_r = alb_r * (1.0 + tex * 0.9)
                 alb_b = alb_b * (1.0 - tex * 0.5)
+        # Birch bark: black dashes across the white
+        if hit_m == 39:
+            hb_ = gs.u32(hx // 2) * gs.u32(73856093) ^ gs.u32(hy // 2) * gs.u32(19349663) ^ gs.u32(hz) * gs.u32(83492791)
+            hb_ = (hb_ ^ (hb_ >> gs.u32(13))) * gs.u32(1274126177)
+            if float((hb_ >> gs.u32(8)) & gs.u32(255)) / 255.0 < 0.22:
+                alb_r = alb_r * 0.12
+                alb_g = alb_g * 0.12
+                alb_b = alb_b * 0.12
         # Wind: gusts running over the grass and the crowns (lighter where the blades bend and the leaves turn over),
         # along the wind `prm[59:61]` (m/s), their strength growing with it
-        if prm[61] > 0.0 and (hit_m == 7 or hit_m == 22 or (hit_m >= 30 and hit_m <= 37)):
+        if prm[61] > 0.0 and (hit_m == 7 or hit_m == 22 or (hit_m >= 30 and hit_m <= 37) or (hit_m >= 42 and hit_m <= 46)):
             wpx_ = (float(hx) + 0.5) * vs
             wpy_ = (float(hy) + 0.5) * vs
             wsp = gs.sqrt(prm[59] * prm[59] + prm[60] * prm[60]) + 1e-3
@@ -746,7 +754,7 @@ def vox_render(
             across = -wpx_ * uy_ + wpy_ * ux_
             gust = gs.sin(along * 0.45 + gs.sin(across * 0.21) * 1.7) * 0.6 + gs.sin(along * 1.3 - across * 0.4) * 0.4
             flick = 0.0
-            if hit_m == 7 or hit_m == 22 or hit_m == 37:
+            if hit_m == 7 or hit_m == 22 or hit_m == 37 or hit_m >= 42:
                 # Leaves: each tuft its own flutter
                 flick = gs.sin(prm[32] * (6.0 + float((hv >> gs.u32(3)) & gs.u32(7))) + float((hv >> gs.u32(11)) & gs.u32(255)) * 0.1) * 0.5
             sway = prm[61] * (gs.max(gust, 0.0) * 0.8 + flick * 0.35)
@@ -754,7 +762,7 @@ def vox_render(
             alb_g = alb_g * (1.0 + sway * 0.7)
             alb_b = alb_b * (1.0 + sway * 0.4)
         # Seasons: the leaves of each tree turn their own colour in autumn; grass dries
-        if hit_m == 7 and prm[40] > 0.0:
+        if (hit_m == 7 or (hit_m >= 42 and hit_m <= 44)) and prm[40] > 0.0:
             tree_cell = gs.max(int(3.2 / vs), 1)
             ht = gs.u32(hx // tree_cell) * gs.u32(2654435761) ^ gs.u32(hy // tree_cell) * gs.u32(2246822519)
             ht = (ht ^ (ht >> gs.u32(15))) * gs.u32(2246822519)

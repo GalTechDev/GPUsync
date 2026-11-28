@@ -17,7 +17,7 @@ import gpusync as gs
 from .kernels.k3d import upload_f32
 from .kernels.k3d import upload_i32, upload_u32
 from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore, vox_write, vox_write_mask
-from .kernels.kvoxgen import ero_apply, ero_droplets, vox_classify_map, vox_columns, vox_fill_map
+from .kernels.kvoxgen import ero_apply, ero_droplets, vox_classify_map, vox_columns, vox_fill_map, vox_stamp_segments, vox_stamp_tufts
 from .procedural import sky_light
 
 
@@ -93,6 +93,21 @@ MATERIALS += [
     Material("blue flower", (0.15, 0.20, 0.60), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
     Material("fern", (0.05, 0.16, 0.04), texture=(0.4, 0.4), density=200.0, hardness=0.05, span=6, burns="burning leaves", passable=True),
     Material("bush leaves", (0.05, 0.12, 0.04), texture=(0.4, 0.45), density=200.0, hardness=0.1, span=10, burns="burning leaves"),
+    # Trees (voxtrees.py): barks and foliage by species
+    Material("beech bark", (0.30, 0.29, 0.27), texture=(0.3, 0.25), density=700.0, hardness=0.8, span=60, burns="burning wood", ashes="charcoal"),
+    Material("birch bark", (0.62, 0.60, 0.55), texture=(0.12, 0.7), density=650.0, hardness=0.7, span=50, burns="burning wood", ashes="charcoal"),
+    Material("pine bark", (0.20, 0.11, 0.07), texture=(0.2, 0.4), density=550.0, hardness=0.7, span=60, burns="burning wood", ashes="charcoal"),
+    Material("dead wood", (0.24, 0.22, 0.20), texture=(0.25, 0.3), density=450.0, hardness=0.5, span=40, burns="burning wood", ashes="charcoal"),
+    Material("beech leaves", (0.08, 0.17, 0.04), texture=(0.5, 0.4), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
+    Material("birch leaves", (0.13, 0.22, 0.05), texture=(0.4, 0.4), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
+    Material("poplar leaves", (0.09, 0.16, 0.05), texture=(0.4, 0.45), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
+    Material("spruce needles", (0.025, 0.07, 0.045), texture=(0.4, 0.35), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
+    # Ground cover
+    Material("clover", (0.06, 0.15, 0.035), texture=(0.7, 0.45), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("leaf litter", (0.21, 0.12, 0.05), texture=(0.35, 0.5), density=600.0, hardness=0.2, span=6, burns="burning grass", ashes="ash"),
+    Material("mushroom cap", (0.55, 0.06, 0.03), density=300.0, hardness=0.05, span=6, passable=True),
+    Material("mushroom stem", (0.72, 0.68, 0.60), density=300.0, hardness=0.05, span=6, passable=True),
+    Material("brown cap", (0.30, 0.18, 0.09), density=300.0, hardness=0.05, span=6, passable=True),
 ]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
 # Voxels that stop a body (not air, not plants)
@@ -121,6 +136,7 @@ class VoxelConfig:
     cave_scale: float = 6.0
     cave_depth: float = 1.5  # no cave closer to the surface
     trees: bool = True
+    old_trees: bool = False  # the former lollipop trees instead of the grown ones (voxtrees.py)
     erosion: int = 48  # batches of 4096 raindrops eroding the terrain (0: none)
     rivers: int = 2  # streams carved from a spring on high ground down to the sea
     origin: tuple = (0.0, 0.0)  # where its corner sits (m), for a world around another one
@@ -185,7 +201,7 @@ class VoxelWorld:
         k = 0.1 / vs  # sizes below are given in voxels of 10 cm
         sea = cfg.sea_level / vs
         rows = []
-        if cfg.trees:
+        if cfg.trees and cfg.old_trees:
             cell = int(round(5.0 / vs))
             chance = {0: 0.08, 1: 0.9, 2: 0.03, 3: 0.0, 4: 0.05, 5: 0.6, 6: 0.0}
             for cy in range(0, cfg.ny - cell + 1, cell):
@@ -206,6 +222,7 @@ class VoxelWorld:
                     if top >= cfg.nz - 2:
                         continue
                     rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
+        if cfg.trees:
             # Boulders (mountains, taiga, plains, shore) and bushes (forest edges, plains, dry land)
             cell = int(round(2.5 / vs))
             boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08, 6: 0.15}
@@ -367,6 +384,21 @@ class VoxelWorld:
         lvl = level[yy][:, xx].astype(np.float32)
         return out, lvl, springs
 
+    def _stamp_trees(self, segs: np.ndarray, tufts: np.ndarray) -> None:
+        """Grown trees drawn into the stored bricks: leaves first (into air), then bark over them, one material per
+        call (two threads never mix bytes of different materials)."""
+        dev = self.device
+        k = 0.1 / self.config.voxel
+        clump = np.array([max(round(2.0 * k), 1), 0, 0, 0], np.float32)
+        for m in np.unique(tufts[:, 6]).astype(int) if len(tufts) else []:
+            part = np.ascontiguousarray(tufts[tufts[:, 6] == m])
+            self.mat = vox_stamp_tufts(part, self.index, self.dims, clump, out=self.mat, device=dev)
+        # In a coarse world, branches thinner than a third of a voxel are left out
+        thin = np.array([0.0 if k >= 1.0 else 0.33, 0, 0, 0], np.float32)
+        for m in np.unique(segs[:, 8]).astype(int) if len(segs) else []:
+            part = np.ascontiguousarray(segs[segs[:, 8] == m])
+            self.mat = vox_stamp_segments(part, self.index, self.dims, thin, out=self.mat, device=dev)
+
     def generate(self) -> None:
         """Builds the world: map of the columns, trees, brick classification and slots, then the stored bricks."""
         dev, prm, cfg = self.device, self._gen_params(), self.config
@@ -387,6 +419,31 @@ class VoxelWorld:
         self.heightmap, self.biome = h * cfg.voxel, bm
         trees, cells, treetop = self._trees(h, bm)
         self.tree_count = int(((trees[:, 3] > 0) & (trees[:, 7] < 1.5)).sum())
+        segs = tufts = None
+        if cfg.trees and not cfg.old_trees:
+            from .voxtrees import forest
+
+            segs, tufts, trunks = forest(h, bm, cfg.voxel, cfg.seed, material=MATERIAL_INDEX)
+            self.tree_count = len(trunks)
+            # Room for them: the top of the tallest primitive over each brick column it reaches
+            bx_n, by_n = self.dims[0], self.dims[1]
+            for arr, rcol in ((segs, (6, 7)), (tufts, (3, 3))):
+                if len(arr) == 0:
+                    continue
+                r = np.maximum(arr[:, rcol[0]], arr[:, rcol[1]]) + 1.0
+                xs = arr[:, [0, 3]] if arr.shape[1] == 9 else arr[:, [0, 0]]
+                ys = arr[:, [1, 4]] if arr.shape[1] == 9 else arr[:, [1, 1]]
+                zs = arr[:, [2, 5]] if arr.shape[1] == 9 else arr[:, [2, 2]]
+                x0 = np.clip(((xs.min(1) - r) // 8).astype(int), 0, bx_n - 1)
+                x1 = np.clip(((xs.max(1) + r) // 8).astype(int), 0, bx_n - 1)
+                y0 = np.clip(((ys.min(1) - r) // 8).astype(int), 0, by_n - 1)
+                y1 = np.clip(((ys.max(1) + r) // 8).astype(int), 0, by_n - 1)
+                top = zs.max(1) + r + 1.0
+                for dy in range(3):
+                    for dx in range(3):
+                        xx = np.minimum(x0 + dx, x1)
+                        yy = np.minimum(y0 + dy, y1)
+                        np.maximum.at(treetop, (yy, xx), top)
         self.index, counter, owner = vox_classify_map(
             np.zeros(self.bricks, np.int32), height, treetop, prm,
             out=(np.full(self.bricks, -1, np.int32), np.zeros(1, np.int32), np.zeros(self.bricks, np.int32)), device=dev,
@@ -395,6 +452,8 @@ class VoxelWorld:
         self.capacity = min(self.bricks, int(self.stored * (1.0 + cfg.headroom)) + 1024)
         self._counter = counter
         self.mat = vox_fill_map(owner, self.stored, height, biome, trees, cells, prm, out=np.zeros(self.capacity * 128, np.uint32), device=dev)
+        if segs is not None:
+            self._stamp_trees(segs, tufts)
         self.undo_stack.clear()
         self.redo_stack.clear()
         if self.physics is not None:

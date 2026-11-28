@@ -219,6 +219,17 @@ def vox_fill_map(
                         # Surface and layers by biome
                         if depth == 0:
                             m = 1
+                            if kind == 1 or kind == 5:
+                                # Forest floor: leaf litter, moss and grass in patches
+                                hf = gs.u32(x // gs.max(int(6.0 * prm[19]), 1)) * gs.u32(73856093) ^ gs.u32(y // gs.max(int(6.0 * prm[19]), 1)) * gs.u32(19349663) ^ gs.u32(int(prm[3]) + 77)
+                                hf = (hf ^ (hf >> gs.u32(13))) * gs.u32(1274126177)
+                                pick = float((hf >> gs.u32(8)) & gs.u32(255)) / 255.0
+                                if pick < 0.4:
+                                    m = 47
+                                elif pick < 0.55:
+                                    m = 24
+                                if kind == 5 and pick < 0.4:
+                                    m = 22
                             if kind == 6:
                                 # River bed: pebbles, sand in the slow parts
                                 m = 9 if ((x * 7 + y * 13) // gs.max(int(4.0 * prm[19]), 1)) % 5 != 0 else 4
@@ -381,34 +392,81 @@ def vox_fill_map(
                                                 rad = rad * (0.7 + 0.3 * (1.0 - ((zz / (6.0 * k10)) - gs.floor(zz / (6.0 * k10)))))
                                                 if r2 < rad * rad and gap > 0.12 and clump > 0.15:
                                                     m = 22
-                        # Grass, flowers and ferns on grass (plains, forest, taiga below the snow), a hash per column
+                        # Ground cover on grass and forest floors (below the snow): a low carpet of clover, blades of
+                        # grass taller in lush places, meadows of flowers in patches of one colour, ferns in forests.
+                        # Smooth fields from value noise (3 m: lushness, 5 m: blooming), a hash per column.
                         gcol = gs.u32(x) * gs.u32(2246822519) ^ gs.u32(y) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
                         gcol = (gcol ^ (gcol >> gs.u32(15))) * gs.u32(2654435761)
                         gcol = gcol ^ (gcol >> gs.u32(13))
                         if m == 0 and cliff == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
-                            groll = float(gcol & gs.u32(1023)) / 1023.0
-                            gh = 0.0
-                            # Patches: denser in meadows (value of a coarse hash of 1.6 m cells)
-                            pc = gs.max(int(16.0 * k10), 1)
-                            hp = gs.u32(x // pc) * gs.u32(73856093) ^ gs.u32(y // pc) * gs.u32(19349663) ^ gs.u32(int(prm[3]))
-                            hp = (hp ^ (hp >> gs.u32(13))) * gs.u32(1274126177)
-                            patch = float((hp >> gs.u32(8)) & gs.u32(255)) / 255.0
-                            density = 0.25 + 0.45 * patch
-                            if kind == 1:
-                                density = density * 0.55
-                            if groll < density:
-                                # Mostly short (10-20 cm), tall in the lush patches
-                                hr_ = float((gcol >> gs.u32(10)) & gs.u32(255)) / 255.0
-                                gh = (1.0 + gs.floor(hr_ * hr_ * (1.5 + 2.5 * patch) + 0.3)) * k10
+                            lush = 0.0
+                            bloom = 0.0
+                            hue = 0
+                            for fld in range(2):
+                                csz = 30.0 * k10 if fld == 0 else 50.0 * k10
+                                fx = float(x) / csz
+                                fy = float(y) / csz
+                                ix_ = int(gs.floor(fx))
+                                iy_ = int(gs.floor(fy))
+                                ux = fx - float(ix_)
+                                uy = fy - float(iy_)
+                                ux = ux * ux * (3.0 - 2.0 * ux)
+                                uy = uy * uy * (3.0 - 2.0 * uy)
+                                acc = 0.0
+                                for c in range(4):
+                                    hq = gs.u32(ix_ + c % 2) * gs.u32(73856093) ^ gs.u32(iy_ + c // 2) * gs.u32(19349663) ^ gs.u32(int(prm[3]) * 7 + fld * 911)
+                                    hq = (hq ^ (hq >> gs.u32(13))) * gs.u32(1274126177)
+                                    val = float((hq >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                                    acc += val * (ux if c % 2 == 1 else 1.0 - ux) * (uy if c // 2 == 1 else 1.0 - uy)
+                                    if fld == 1 and c == 0:
+                                        # The colour of the patch: the nearest cell's
+                                        hn = gs.u32(int(gs.floor(fx + 0.5))) * gs.u32(83492791) ^ gs.u32(int(gs.floor(fy + 0.5))) * gs.u32(2654435761)
+                                        hn = (hn ^ (hn >> gs.u32(15))) * gs.u32(2246822519)
+                                        hue = int((hn >> gs.u32(9)) % gs.u32(5))
+                                if fld == 0:
+                                    lush = acc
+                                else:
+                                    bloom = acc
+                            forest_floor = kind == 1 or kind == 5
                             dzg = float(z - top)
-                            if dzg >= 1.0 and dzg <= gh:
-                                m = 31 if kind == 2 else 30
-                                fr = float((gcol >> gs.u32(18)) & gs.u32(1023)) / 1023.0
-                                if fr < 0.035 * patch and dzg > gh - 1.0 and kind != 2:
-                                    # A flower at the tip
-                                    m = 32 + int(gs.floor(fr / (0.035 * patch + 1e-6) * 4.0)) % 4
-                                elif fr > 0.985 and kind == 1:
+                            r1 = float(gcol & gs.u32(1023)) / 1023.0
+                            r2 = float((gcol >> gs.u32(10)) & gs.u32(1023)) / 1023.0
+                            r3 = float((gcol >> gs.u32(20)) & gs.u32(1023)) / 1023.0
+                            # Blades: sparse, taller where lush
+                            # Blades: sparse, mostly one voxel over the carpet, the tall ones only where very lush
+                            blade = 0.06 + 0.22 * lush
+                            if forest_floor:
+                                blade = blade * 0.4
+                            gh = 0.0
+                            if r1 < blade:
+                                gh = (1.0 + gs.floor(r2 * r2 * r2 * (1.0 + 4.0 * lush * lush))) * k10
+                            # Flowers: in blooming patches (meadows), one colour per patch, a few others mixed in
+                            fh = 0.0
+                            if not forest_floor and kind != 2 and bloom > 0.5 and r3 < (bloom - 0.5) * 1.3:
+                                fh = (1.0 + gs.floor(r2 * 2.0)) * k10 + k10
+                            # Ferns in forests: clumps
+                            fern = 0.0
+                            if forest_floor and lush > 0.55 and r3 < (lush - 0.55) * 1.6:
+                                fern = (2.0 + gs.floor(r2 * 3.0)) * k10
+                            if dzg >= 1.0:
+                                if dzg <= fh:
+                                    m = 30
+                                    if dzg > fh - k10:
+                                        flower = hue if r1 > 0.2 else int(r1 * 25.0) % 5
+                                        m = 32 + flower % 4
+                                        if flower == 4:
+                                            m = 34
+                                elif dzg <= fern:
                                     m = 36
+                                elif dzg <= gh:
+                                    m = 31 if kind == 2 else 30
+                                elif dzg <= k10 and kind != 2:
+                                    # The carpet: clover over most of the ground, less in forests (litter there)
+                                    carpet = 0.45 + 0.45 * lush
+                                    if forest_floor:
+                                        carpet = 0.25 + 0.35 * lush
+                                    if r2 < carpet:
+                                        m = 46
                     word = word | (gs.u32(m) << gs.u32(k * 8))
                 gs.write(mat, s * 128 + half * 64 + col, word)
 
@@ -505,3 +563,112 @@ def ero_apply(height: gs.f32["gy", "gx"], delta: gs.f32["gy", "gx"]) -> gs.f32["
     same heights: unbounded, their sum would dig pits that grow from batch to batch)."""
     j, i = gs.index()
     return height[j, i] + gs.min(gs.max(delta[j, i], -0.25), 0.25)
+
+
+# ───────────────────────── Trees stamped into the world ─────────────────────────
+
+
+@gs.kernel(grid=("n",))
+def vox_stamp_tufts(
+    tufts: gs.f32["n", "c8"], index: gs.i32["nb"], dims: gs.i32["c3"], prm: gs.f32["c4"], mat: gs.Out[gs.u32["words"]]
+):
+    """Tufts of leaves into the air (never over ground or bark): `tufts` (x, y, z, radius in voxels, vertical
+    flattening, density, material, seed), one thread per tuft. Inside, leaves gather in clumps of `prm[0]` voxels with
+    holes between, thinner toward the edge. All tufts of a call have the same material (no mixed bytes)."""
+    t = gs.index()
+    cx = tufts[t, 0]
+    cy = tufts[t, 1]
+    cz = tufts[t, 2]
+    r = gs.max(tufts[t, 3], 0.6)
+    fl = tufts[t, 4]
+    m = int(tufts[t, 6])
+    sd = gs.u32(int(tufts[t, 7]))
+    n = int(gs.ceil(r)) * 2 + 1
+    x0 = int(gs.floor(cx)) - n // 2
+    y0 = int(gs.floor(cy)) - n // 2
+    z0 = int(gs.floor(cz)) - n // 2
+    cl = gs.max(int(prm[0]), 1)
+    for k in range(9261):
+        if k >= n * n * n:
+            break
+        x = x0 + k % n
+        y = y0 + (k // n) % n
+        z = z0 + k // (n * n)
+        ex = (float(x) + 0.5 - cx) / r
+        ey = (float(y) + 0.5 - cy) / r
+        ez = (float(z) + 0.5 - cz) / (r * fl)
+        e = ex * ex + ey * ey + ez * ez
+        if e < 1.0 and x >= 0 and y >= 0 and z >= 0 and x < dims[0] * 8 and y < dims[1] * 8 and z < dims[2] * 8:
+            hc = gs.u32(x // cl) * gs.u32(73856093) ^ gs.u32(y // cl) * gs.u32(19349663) ^ gs.u32(z // cl) * gs.u32(83492791) ^ sd
+            hc = (hc ^ (hc >> gs.u32(13))) * gs.u32(1274126177)
+            clump = float((hc >> gs.u32(8)) & gs.u32(255)) / 255.0
+            hv = gs.u32(x) * gs.u32(2654435761) ^ gs.u32(y) * gs.u32(2246822519) ^ gs.u32(z) * gs.u32(3266489917)
+            hv = (hv ^ (hv >> gs.u32(15))) * gs.u32(2246822519)
+            fine = float(hv & gs.u32(255)) / 255.0
+            keep = tufts[t, 5] * (1.0 - 0.55 * e)
+            if clump < keep + 0.15 and fine < 0.6 + 0.4 * keep:
+                slot = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)]
+                if slot >= 0:
+                    w = slot * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
+                    old = gs.atomic_or(mat, w, gs.u32(0))
+                    cur = int((old >> gs.u32((z & 3) * 8)) & gs.u32(255))
+                    # Into air, or over the low plants of the ground (clover, grass)
+                    if cur == 0 or cur == 30 or cur == 31 or cur == 46:
+                        gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
+                        gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
+
+
+@gs.kernel(grid=("n",))
+def vox_stamp_segments(
+    segs: gs.f32["n", "c9"], index: gs.i32["nb"], dims: gs.i32["c3"], prm: gs.f32["c4"], mat: gs.Out[gs.u32["words"]]
+):
+    """Bark: tapered capsules `segs` (x0, y0, z0, x1, y1, z1, r0, r1 in voxels, material), one thread per segment,
+    written over air, leaves and plants (not over the ground: roots go into it unseen). A branch thinner than
+    `prm[0]` voxels is skipped (coarse worlds), thinner than half a voxel drawn half a voxel thick. All segments of a
+    call have the same material."""
+    s = gs.index()
+    ax = segs[s, 0]
+    ay = segs[s, 1]
+    az = segs[s, 2]
+    bx = segs[s, 3]
+    by = segs[s, 4]
+    bz = segs[s, 5]
+    ra = segs[s, 6]
+    rb = segs[s, 7]
+    m = int(segs[s, 8])
+    if gs.max(ra, rb) >= prm[0]:
+        rmax = gs.max(gs.max(ra, rb), 0.55)
+        x0 = int(gs.floor(gs.min(ax, bx) - rmax))
+        y0 = int(gs.floor(gs.min(ay, by) - rmax))
+        z0 = int(gs.floor(gs.min(az, bz) - rmax))
+        nx = int(gs.floor(gs.max(ax, bx) + rmax)) - x0 + 1
+        ny = int(gs.floor(gs.max(ay, by) + rmax)) - y0 + 1
+        nz = int(gs.floor(gs.max(az, bz) + rmax)) - z0 + 1
+        dx = bx - ax
+        dy = by - ay
+        dz = bz - az
+        ll = gs.max(dx * dx + dy * dy + dz * dz, 1e-6)
+        for k in range(16384):
+            if k >= nx * ny * nz:
+                break
+            x = x0 + k % nx
+            y = y0 + (k // nx) % ny
+            z = z0 + k // (nx * ny)
+            px = float(x) + 0.5 - ax
+            py = float(y) + 0.5 - ay
+            pz = float(z) + 0.5 - az
+            t = gs.min(gs.max((px * dx + py * dy + pz * dz) / ll, 0.0), 1.0)
+            qx = px - dx * t
+            qy = py - dy * t
+            qz = pz - dz * t
+            rr = gs.max(ra + (rb - ra) * t, 0.5)
+            if qx * qx + qy * qy + qz * qz <= rr * rr and x >= 0 and y >= 0 and z >= 0 and x < dims[0] * 8 and y < dims[1] * 8 and z < dims[2] * 8:
+                slot = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)]
+                if slot >= 0:
+                    w = slot * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
+                    old = gs.atomic_or(mat, w, gs.u32(0))
+                    cur = int((old >> gs.u32((z & 3) * 8)) & gs.u32(255))
+                    # Over air, leaves, needles, plants and other bark; not over the ground
+                    if cur == 0 or cur == 6 or cur == 7 or cur == 22 or (cur >= 30 and cur <= 46) or cur >= 48:
+                        gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
+                        gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
