@@ -357,6 +357,7 @@ def vox_render(
     sway_amp = 0.12 + 0.3 * gs.min(wsp_ / 10.0, 1.0)  # tilt of a tuft (radians)
     wsx_ = 1 if wux > 0.05 else (-1 if wux < -0.05 else 0)
     wsy_ = 1 if wuy > 0.05 else (-1 if wuy < -0.05 else 0)
+    wdom_x = gs.abs(wux) >= gs.abs(wuy)
     for walk in range(4):
         found = 0
         steps = 768 if walk < 2 else int(prm[51])
@@ -471,6 +472,7 @@ def vox_render(
                         # tuft of its own column and those of its upwind neighbours (whose tops lean into it). View rays
                         # only; shadow and bounce rays see the plants still.
                         tf_near = 0
+                        tf_only = 0
                         if walk == 0 and sway_on and (m == 0 or (m >= 30 and m <= 36) or m == 46) and cz >= 1:
                             tf_near = 1
                             if m == 0:
@@ -482,6 +484,21 @@ def vox_render(
                                     tf_wn = mat[tf_vn * 128 + ((tf_zn & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
                                     if ((tf_wn >> gs.u32((tf_zn & 3) * 8)) & gs.u32(255)) == gs.u32(0):
                                         tf_near = 0
+                                # Air above air: still near a tuft when the column upwind (along the main axis of the wind)
+                                # holds a plant at this height or the next (its tilted cubes reach over into this cell).
+                                # One word read: the four voxels of the column around this height.
+                                tf_gx2 = cx - (wsx_ if wdom_x else 0)
+                                tf_gy2 = cy - (0 if wdom_x else wsy_)
+                                if tf_near == 0 and (tf_gx2 != cx or tf_gy2 != cy) and tf_gx2 >= 0 and tf_gy2 >= 0 and tf_gx2 < bxn * 8 and tf_gy2 < byn * 8:
+                                    tf_vg = index[((cz >> 3) * byn + (tf_gy2 >> 3)) * bxn + (tf_gx2 >> 3)]
+                                    if tf_vg >= 0:
+                                        tf_wg = mat[tf_vg * 128 + ((cz & 7) >> 2) * 64 + (tf_gy2 & 7) * 8 + (tf_gx2 & 7)]
+                                        tf_sh = (cz & 3) * 8
+                                        tf_mg = int((tf_wg >> gs.u32(tf_sh)) & gs.u32(255))
+                                        tf_mg1 = int((tf_wg >> gs.u32(gs.min(tf_sh + 8, 24))) & gs.u32(255))
+                                        if (tf_mg >= 30 and tf_mg <= 36) or tf_mg == 46 or (tf_mg1 >= 30 and tf_mg1 <= 36) or tf_mg1 == 46:
+                                            tf_near = 1
+                                            tf_only = 1 if wdom_x else 2  # only that column can reach here
                         if tf_near != 0:
                             tf_te = gs.min(gs.min(tmx, tmy), tmz)
                             tf_hit_c = 0
@@ -493,7 +510,7 @@ def vox_render(
                                 tf_qx = cx - (wsx_ if tf_cand == 1 else 0)
                                 tf_qy = cy - (wsy_ if tf_cand == 2 else 0)
                                 tf_skip = 0
-                                if (tf_cand == 1 and wsx_ == 0) or (tf_cand == 2 and wsy_ == 0):
+                                if (tf_cand == 1 and wsx_ == 0) or (tf_cand == 2 and wsy_ == 0) or (tf_only != 0 and tf_cand != tf_only):
                                     tf_skip = 1
                                 if tf_skip == 0 and tf_hit_c == 0 and tf_qx >= 0 and tf_qy >= 0 and tf_qx < bxn * 8 and tf_qy < byn * 8:
                                     # The tuft of column q tf_near this height: from a plant voxel at cz or cz + 1 (a tilted
