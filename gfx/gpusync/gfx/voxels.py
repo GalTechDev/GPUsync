@@ -131,6 +131,7 @@ class VoxelWorld:
         self.physics = None  # a `VoxelPhysics` (sand, collapses, fire), told of every edit
         self.light = None  # a `VoxelLight` (glow of lamps and fire, sky light), read by `render`
         self.weather = None  # a `VoxelWeather` (snow cover, wet ground, seasons), read by `render`
+        self.gi = None  # a `VoxelGI` (bounced light traced and denoised), used by `render`
         self.time = 0.0  # seconds of play, for what flickers
         self.version = 0  # counts the changes of the voxels (caches compare it)
         if generate:
@@ -410,7 +411,7 @@ class VoxelWorld:
     # ── Rendering ──
 
     def render(self, sky, cam: np.ndarray, width: int, height: int, *, haze: float = 3000.0, light: dict | None = None,
-               jitter: tuple | None = None) -> tuple:
+               jitter: tuple | None = None, gi: bool | None = None) -> tuple:
         """`(r, g, b, cell, distance)`: radiance planes, to tone-map with `sky.tonemap`, the voxel seen by each pixel
         (`x | y << 11 | z << 22`, -1 for the sky) and its distance (m). `sky`: a `SkyRenderer` (sun, sky light);
         `light`: the light of a `DayCycle` (night, moon), otherwise the sun of `sky` by day."""
@@ -421,7 +422,7 @@ class VoxelWorld:
             light["ground"] = None
         # Light sent back by the terrain around (mean albedo ≈ 0.25), not by the dark ground of the sky model
         ground = 0.25 * (light["irradiance"] * max(light["dir"][2], 0.0) + math.pi * light["down"]) / math.pi
-        prm = np.zeros(48, dtype=np.float32)
+        prm = np.zeros(64, dtype=np.float32)
         prm[0:3] = self.dims
         prm[3] = self.config.voxel
         prm[32], prm[33] = self.time, EMISSION
@@ -449,10 +450,17 @@ class VoxelWorld:
             if getattr(self, "_no_maps", None) is None:
                 self._no_maps = tuple(upload_f32(np.zeros((1, 1), np.float32), device=self.device) for _ in range(3))
             maps = self._no_maps
-        return vox_render(
+        gi = self.gi if gi is None else (self.gi if gi else None)
+        if gi is not None:
+            gi.params(prm)
+        out = vox_render(
             tpl, self.index, self.mat, self._palette, sky._sky, upload_f32(np.asarray(cam, np.float32), device=self.device),
-            upload_f32(prm, device=self.device), *planes, *maps, far[0], far[1], device=self.device,
+            upload_f32(prm, device=self.device), *planes, *maps, far[0], device=self.device,
         )  # fmt: skip
+        if gi is None:
+            return out[:5]
+        r, g, b = gi.resolve(out, cam, (prm[42], prm[43]))
+        return r, g, b, out[3], out[4]
 
     # ── Far terrain ──
 
@@ -471,9 +479,8 @@ class VoxelWorld:
             prm[17] = cfg.ny / 2 - n * step / 2
             prm[18] = step
             h, bm, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
-            heights = (h.numpy() * vs).astype(np.float32)
-            self._far = far = (upload_f32(heights, device=self.device), upload_i32(bm.numpy().astype(np.int32), device=self.device),
-                               (prm[16] * vs, prm[17] * vs, cell))  # fmt: skip
+            both = np.stack([h.numpy() * vs, bm.numpy()], axis=-1).astype(np.float32)
+            self._far = far = (upload_f32(both, device=self.device), None, (prm[16] * vs, prm[17] * vs, cell))
         return far
 
 

@@ -165,7 +165,7 @@ def vox_render(
     palette: gs.f32["c256", "c8"],
     sky: gs.f32["sr", "sc", "c3"],
     cam: gs.f32["c16"],
-    prm: gs.f32["c48"],
+    prm: gs.f32["c64"],
     lr: gs.f32["lz", "ly", "lx"],
     lg: gs.f32["lz", "ly", "lx"],
     lb: gs.f32["lz", "ly", "lx"],
@@ -173,9 +173,12 @@ def vox_render(
     snow: gs.f32["wy", "wx"],
     wet: gs.f32["wy", "wx"],
     top: gs.f32["wy", "wx"],
-    far_h: gs.f32["fy", "fx"],
-    far_b: gs.i32["fy", "fx"],
-) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"]):
+    far: gs.f32["fy", "fx", "c2"],
+) -> (
+    gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"],
+    gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"],
+    gs.f32["h", "w"],
+):
     """Radiance (RGB) of each pixel, the voxel it sees (`x | y << 11 | z << 22`, or -1) and its distance (m; 1e30
     for the sky: what is drawn later, such as clouds, stops there).
 
@@ -193,7 +196,18 @@ def vox_render(
     (0.5: the centre; temporal reconstruction moves it), 44-45 corner of the far terrain (m), 46 its cell (m; 0: none),
     47 sea level (m).
 
-    Beyond the voxel world, the far terrain (`far_h` heights in m, `far_b` biomes) is ray marched as a height field
+    48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
+    denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
+    of the sun for its soft shadows (radians), 51 longest bounce ray (steps), 52 bounce rays in one pixel of four
+    per frame (1) or in all (0), 53 brightest bounce sample (luminance).
+
+    Outputs: radiance (RGB, with the bounced light already added when 48 is 0, without it otherwise), voxel seen,
+    distance; then the bounced light (the radiance arriving, to multiply by the albedo; noisy, one sample), what it
+    is multiplied by (albedo × occlusion × haze), the face seen (axis × 2 + side, -1: none) for the denoiser, and
+    with 48 the sunlight the face would get unshadowed, as a factor of `mod` × the sun's irradiance, negative when this
+    frame's ray toward a point of the sun's disc is blocked (the denoiser averages the visibility: soft shadows).
+
+    Beyond the voxel world, the far terrain (`far[..., 0]` heights in m, `far[..., 1]` biomes) is ray marched as a height field
     and shaded by biome, with the sea at its level: the world has no edge.
 
     Transparent voxels (glass, ice) let the ray through, tinted, with the reflection of the sky on their first face."""
@@ -290,13 +304,46 @@ def vox_render(
     hz = 0
     lit = 1.0
     far_t = 0.0
+    # Primary hit (kept: the later rays overwrite the walk variables) and the bounce
+    p_m = 0
+    p_x = 0
+    p_y = 0
+    p_z = 0
+    b_found = 0
+    b_m = 0
+    b_nax = 2
+    b_nsg = 1.0
+    b_lit = 1.0
+    b_dx = 0.0
+    b_dy = 0.0
+    b_dz = 1.0
+    b_x = 0.0
+    b_y = 0.0
+    b_z = 0.0
+    gi_on = prm[48] > 0.5
+    # The bounce ray: in one pixel of each 2 × 2 block per frame when `prm[52]` is 1 (the denoiser fills the others)
+    bounce = gi_on
+    if prm[52] > 0.5:
+        bounce = gi_on and ((px & 1) + 2 * (py & 1)) == int(prm[49]) % 4
+    # Random numbers of this pixel and frame
+    hr = gs.u32(px) * gs.u32(1973) + gs.u32(py) * gs.u32(9277) + gs.u32(int(prm[49])) * gs.u32(26699)
+    hr = (hr ^ (hr >> gs.u32(16))) * gs.u32(2246822519)
+    hr = (hr ^ (hr >> gs.u32(13))) * gs.u32(3266489917)
+    hr = hr ^ (hr >> gs.u32(16))
+    rn1 = float(hr & gs.u32(65535)) / 65536.0
+    rn2 = float(hr >> gs.u32(16)) / 65536.0
+    hr = (hr ^ gs.u32(0x9E3779B9)) * gs.u32(2654435761)
+    hr = hr ^ (hr >> gs.u32(15))
+    rn3 = float(hr & gs.u32(65535)) / 65536.0
+    rn4 = float(hr >> gs.u32(16)) / 65536.0
     glass_n = 0
     glass_axis = 2
     tint_r = 1.0
     tint_g = 1.0
     tint_b = 1.0
-    for walk in range(2):
+    for walk in range(4):
         found = 0
+        steps = 768 if walk < 2 else int(prm[51])
         # Entry into the world box
         t0 = 0.0
         t1 = 1e30
@@ -330,7 +377,7 @@ def vox_render(
         ccz = 0
         if t1 > t0:
             for it in range(768):
-                if t >= t1 or found != 0:
+                if t >= t1 or found != 0 or it >= steps:
                     break
                 cx = ccx
                 cy = ccy
@@ -453,16 +500,142 @@ def vox_render(
                 d = dz
             nsg = -1.0 if d > 0.0 else 1.0
             hit_cell = hx | (hy << 11) | (hz << 22)
-            # Shadow ray: from the hit point, slightly off the face, toward the sun
+            p_m = hit_m
+            p_x = hx
+            p_y = hy
+            p_z = hz
+            # Shadow ray: from the hit point, slightly off the face, toward a point of the sun's disc (soft edges once
+            # the frames are averaged)
             ox = ox + dx * hit_t + (nsg * 0.01 if nax == 0 else 0.0)
             oy = oy + dy * hit_t + (nsg * 0.01 if nax == 1 else 0.0)
             oz = oz + dz * hit_t + (nsg * 0.01 if nax == 2 else 0.0)
+            sr = prm[50] * gs.sqrt(rn3)
+            sa = 6.2831853 * rn4
+            # Two directions across the sun
+            ux_ = -prm[5]
+            uy_ = prm[4]
+            un = gs.sqrt(ux_ * ux_ + uy_ * uy_) + 1e-6
+            ux_ = ux_ / un
+            uy_ = uy_ / un
+            vx_ = -prm[6] * uy_
+            vy_ = prm[6] * ux_
+            vz_ = prm[4] * uy_ - prm[5] * ux_
+            dx = prm[4] + (ux_ * gs.cos(sa) + vx_ * gs.sin(sa)) * sr
+            dy = prm[5] + (uy_ * gs.cos(sa) + vy_ * gs.sin(sa)) * sr
+            dz = prm[6] + vz_ * gs.sin(sa) * sr
+        elif walk == 1:
+            if found != 0:
+                lit = 0.0
+            if not bounce:
+                break
+            # Bounce ray: cosine-weighted around the normal of the face, from the primary hit
+            ox = cam[0] / vs + vdx * hit_t + (nsg * 0.01 if nax == 0 else 0.0)
+            oy = cam[1] / vs + vdy * hit_t + (nsg * 0.01 if nax == 1 else 0.0)
+            oz = cam[2] / vs + vdz * hit_t + (nsg * 0.01 if nax == 2 else 0.0)
+            cr_ = gs.sqrt(rn1)
+            ca_ = 6.2831853 * rn2
+            ta_ = cr_ * gs.cos(ca_)
+            tb_ = cr_ * gs.sin(ca_)
+            tn_ = gs.sqrt(gs.max(1.0 - rn1, 0.0)) * nsg
+            dx = tn_ if nax == 0 else ta_
+            dy = tn_ if nax == 1 else (tb_ if nax == 2 else ta_)
+            dz = tn_ if nax == 2 else tb_
+            b_dx = dx
+            b_dy = dy
+            b_dz = dz
+        elif walk == 2:
+            if found == 0:
+                break
+            b_found = 1
+            b_m = hit_m
+            b_nax = last
+            d = dx
+            if b_nax == 1:
+                d = dy
+            elif b_nax == 2:
+                d = dz
+            b_nsg = -1.0 if d > 0.0 else 1.0
+            ox = ox + dx * t + (b_nsg * 0.01 if b_nax == 0 else 0.0)
+            oy = oy + dy * t + (b_nsg * 0.01 if b_nax == 1 else 0.0)
+            oz = oz + dz * t + (b_nsg * 0.01 if b_nax == 2 else 0.0)
+            b_x = ox
+            b_y = oy
+            b_z = oz
             dx = prm[4]
             dy = prm[5]
             dz = prm[6]
-        elif found != 0:
-            lit = 0.0
+        else:
+            if found != 0:
+                b_lit = 0.0
+    gi_r = 0.0
+    gi_g = 0.0
+    gi_b = 0.0
+    mod_r = 0.0
+    mod_g = 0.0
+    mod_b = 0.0
+    face = -1
+    sun_r = 0.0
+    sun_g = 0.0
+    sun_b = 0.0
     if hit_cell >= 0:
+        # Back to the primary hit
+        hx = p_x
+        hy = p_y
+        hz = p_z
+        hit_m = p_m
+        face = nax * 2 + (1 if nsg > 0.0 else 0)
+        if gi_on and not bounce:
+            # No bounce ray here this frame: marked for the denoiser
+            gi_r = -1.0
+        if bounce:
+            # Light arriving along the bounce ray: what its hit sends back (sun, sky), or the sky itself
+            if b_found != 0:
+                bnz = b_nsg if b_nax == 2 else 0.0
+                bcos = gs.max((b_nsg if b_nax == 0 else 0.0) * prm[4] + (b_nsg if b_nax == 1 else 0.0) * prm[5] + bnz * prm[6], 0.0) * b_lit
+                bup = 0.5 + 0.5 * bnz
+                # How open that point is to the sky (light volume, in front of its face): a closed room gets none
+                bopen = 1.0
+                if prm[38] > 0.0:
+                    # Two voxels in front of the face: the cell of the air there, not the one of the wall
+                    bu = int(gs.floor((b_x + (2.0 * b_nsg if b_nax == 0 else 0.0)) * 0.25 - prm[34]))
+                    bv = int(gs.floor((b_y + (2.0 * b_nsg if b_nax == 1 else 0.0)) * 0.25 - prm[35]))
+                    bw = int(gs.floor((b_z + (2.0 * b_nsg if b_nax == 2 else 0.0)) * 0.25 - prm[36]))
+                    if bu >= 0 and bv >= 0 and bw >= 0 and bu < ls.shape[2] and bv < ls.shape[1] and bw < ls.shape[0]:
+                        bopen = gs.min(ls[bw, bv, bu], 1.0)
+                # Its own ambient: a share of the sky (a second bounce, roughly)
+                gi_r = palette[b_m, 0] * (prm[7] * bcos / 3.14159265 + 0.45 * bopen * (prm[10] * bup + prm[13] * (1.0 - bup)))
+                gi_g = palette[b_m, 1] * (prm[8] * bcos / 3.14159265 + 0.45 * bopen * (prm[11] * bup + prm[14] * (1.0 - bup)))
+                gi_b = palette[b_m, 2] * (prm[9] * bcos / 3.14159265 + 0.45 * bopen * (prm[12] * bup + prm[15] * (1.0 - bup)))
+                # Glowing voxels met by the ray light what sees them
+                if palette[b_m, 3] > 0.0:
+                    gtop = gs.max(gs.max(palette[b_m, 0], palette[b_m, 1]), gs.max(palette[b_m, 2], 1e-3))
+                    gi_r += palette[b_m, 3] * prm[33] * palette[b_m, 0] / gtop
+                    gi_g += palette[b_m, 3] * prm[33] * palette[b_m, 1] / gtop
+                    gi_b += palette[b_m, 3] * prm[33] * palette[b_m, 2] / gtop
+            elif b_dz < 0.0:
+                # Out of the world downward: the light of the ground around
+                gi_r = prm[13]
+                gi_g = prm[14]
+                gi_b = prm[15]
+            else:
+                # The sky toward the ray, from the table (as the view rays)
+                gsel = gs.min(gs.sqrt(gs.max(b_dz, 0.0)) * float(sky.shape[0] - 1), float(sky.shape[0]) - 1.001)
+                gsaz = (gs.atan2(b_dy, b_dx) / 6.2831853 + 0.5) * float(sky.shape[1]) - 0.5
+                gsrow = int(gsel)
+                gfr = gsel - float(gsrow)
+                gscol = int(gs.floor(gsaz))
+                gfc = gsaz - float(gscol)
+                gc0 = ((gscol % sky.shape[1]) + sky.shape[1]) % sky.shape[1]
+                gc1 = (gc0 + 1) % sky.shape[1]
+                gi_r = ((sky[gsrow, gc0, 0] * (1.0 - gfc) + sky[gsrow, gc1, 0] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 0] * (1.0 - gfc) + sky[gsrow + 1, gc1, 0] * gfc) * gfr) * prm[18] + prm[19]
+                gi_g = ((sky[gsrow, gc0, 1] * (1.0 - gfc) + sky[gsrow, gc1, 1] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 1] * (1.0 - gfc) + sky[gsrow + 1, gc1, 1] * gfc) * gfr) * prm[18] + prm[20]
+                gi_b = ((sky[gsrow, gc0, 2] * (1.0 - gfc) + sky[gsrow, gc1, 2] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 2] * (1.0 - gfc) + sky[gsrow + 1, gc1, 2] * gfc) * gfr) * prm[18] + prm[21]
+            # Fireflies (a rare ray meeting a sunlit patch or the bright sky) clamped: they would be smeared into blots
+            glum = 0.2126 * gi_r + 0.7152 * gi_g + 0.0722 * gi_b
+            gcap = prm[53] / gs.max(glum, prm[53])
+            gi_r = gi_r * gcap
+            gi_g = gi_g * gcap
+            gi_b = gi_b * gcap
         # Normal of the face
         nx = nsg if nax == 0 else 0.0
         ny = nsg if nax == 1 else 0.0
@@ -551,6 +724,9 @@ def vox_render(
         amb_r = (prm[10] * up + prm[13] * (1.0 - up)) * ao
         amb_g = (prm[11] * up + prm[14] * (1.0 - up)) * ao
         amb_b = (prm[12] * up + prm[15] * (1.0 - up)) * ao
+        glow_r = 0.0
+        glow_g = 0.0
+        glow_b = 0.0
         # Light volume, read in front of the face: glow of lamps and fire, and how open the place is to the sky
         if prm[38] > 0.0:
             lu = (float(hx) + 0.5 + nx * 1.5) * 0.25 - prm[34] - 0.5
@@ -586,9 +762,26 @@ def vox_render(
             gg = gg * (1.0 - wout)
             gb = gb * (1.0 - wout)
             open_sky = 1.0 - prm[38] * (1.0 - gs.min(gsk, 1.0))
-            amb_r = amb_r * open_sky + gr * prm[37]
-            amb_g = amb_g * open_sky + gg * prm[37]
-            amb_b = amb_b * open_sky + gb * prm[37]
+            amb_r = amb_r * open_sky
+            amb_g = amb_g * open_sky
+            amb_b = amb_b * open_sky
+            glow_r = gr * prm[37]
+            glow_g = gg * prm[37]
+            glow_b = gb * prm[37]
+        if gi_on:
+            # The sky and the bounces come from the traced bounce light (denoised apart); the glow stays here
+            amb_r = 0.0
+            amb_g = 0.0
+            amb_b = 0.0
+        amb_r += glow_r
+        amb_g += glow_g
+        amb_b += glow_b
+        if gi_on:
+            # The sunlight is added after its visibility is averaged over frames
+            sun_g = alb_g * prm[8] * gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) / 3.14159265
+            sun_b = alb_b * prm[9] * gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) / 3.14159265
+            sun_r = alb_r * prm[7] * gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) / 3.14159265
+            cosine = 0.0
         col_r = alb_r * (prm[7] * cosine / 3.14159265 + amb_r)
         col_g = alb_g * (prm[8] * cosine / 3.14159265 + amb_g)
         col_b = alb_b * (prm[9] * cosine / 3.14159265 + amb_b)
@@ -609,6 +802,14 @@ def vox_render(
         out_r = col_r * fade + sky_r * (1.0 - fade)
         out_g = col_g * fade + sky_g * (1.0 - fade)
         out_b = col_b * fade + sky_b * (1.0 - fade)
+        if gi_on:
+            ao_gi = 1.0 - 0.06 * float(occ)
+            mod_r = alb_r * ao_gi * fade
+            mod_g = alb_g * ao_gi * fade
+            mod_b = alb_b * ao_gi * fade
+            sun_r = sun_r * fade
+            sun_g = sun_g * fade
+            sun_b = sun_b * fade
     far_hit = 0
     far_d = 0.0
     # Camera over the voxel world (seen from above, the voxels are in front) or beside it (the far terrain may hide them)
@@ -631,13 +832,13 @@ def vox_render(
                 continue
             ffu = (fqx - prm[44]) / fcs - 0.5
             ffv = (fqy - prm[45]) / fcs - 0.5
-            if ffu < 0.0 or ffv < 0.0 or ffu >= float(far_h.shape[1] - 1) or ffv >= float(far_h.shape[0] - 1):
+            if ffu < 0.0 or ffv < 0.0 or ffu >= float(far.shape[1] - 1) or ffv >= float(far.shape[0] - 1):
                 break
             fiu = int(ffu)
             fiv = int(ffv)
             fgu = ffu - float(fiu)
             fgv = ffv - float(fiv)
-            hf = (far_h[fiv, fiu] * (1.0 - fgu) + far_h[fiv, fiu + 1] * fgu) * (1.0 - fgv) + (far_h[fiv + 1, fiu] * (1.0 - fgu) + far_h[fiv + 1, fiu + 1] * fgu) * fgv
+            hf = (far[fiv, fiu, 0] * (1.0 - fgu) + far[fiv, fiu + 1, 0] * fgu) * (1.0 - fgv) + (far[fiv + 1, fiu, 0] * (1.0 - fgu) + far[fiv + 1, fiu + 1, 0] * fgu) * fgv
             ground = gs.max(hf, prm[47])
             if fqz <= ground:
                 # Between the last two steps: a few halvings
@@ -647,11 +848,11 @@ def vox_render(
                     mid = 0.5 * (lo_t + hi_t)
                     fmx = (cam[0] + vdx * mid - prm[44]) / fcs - 0.5
                     fmy = (cam[1] + vdy * mid - prm[45]) / fcs - 0.5
-                    fmu = int(gs.min(gs.max(fmx, 0.0), float(far_h.shape[1] - 2)))
-                    fmv = int(gs.min(gs.max(fmy, 0.0), float(far_h.shape[0] - 2)))
+                    fmu = int(gs.min(gs.max(fmx, 0.0), float(far.shape[1] - 2)))
+                    fmv = int(gs.min(gs.max(fmy, 0.0), float(far.shape[0] - 2)))
                     fmgu = gs.min(gs.max(fmx - float(fmu), 0.0), 1.0)
                     fmgv = gs.min(gs.max(fmy - float(fmv), 0.0), 1.0)
-                    fmh = (far_h[fmv, fmu] * (1.0 - fmgu) + far_h[fmv, fmu + 1] * fmgu) * (1.0 - fmgv) + (far_h[fmv + 1, fmu] * (1.0 - fmgu) + far_h[fmv + 1, fmu + 1] * fmgu) * fmgv
+                    fmh = (far[fmv, fmu, 0] * (1.0 - fmgu) + far[fmv, fmu + 1, 0] * fmgu) * (1.0 - fmgv) + (far[fmv + 1, fmu, 0] * (1.0 - fmgu) + far[fmv + 1, fmu + 1, 0] * fmgu) * fmgv
                     if cam[2] + vdz * mid <= gs.max(fmh, prm[47]):
                         hi_t = mid
                     else:
@@ -671,16 +872,16 @@ def vox_render(
             hit_cell = -1
             fqx = cam[0] + vdx * tm
             fqy = cam[1] + vdy * tm
-            ffu = gs.min(gs.max((fqx - prm[44]) / fcs - 0.5, 0.0), float(far_h.shape[1]) - 2.001)
-            ffv = gs.min(gs.max((fqy - prm[45]) / fcs - 0.5, 0.0), float(far_h.shape[0]) - 2.001)
+            ffu = gs.min(gs.max((fqx - prm[44]) / fcs - 0.5, 0.0), float(far.shape[1]) - 2.001)
+            ffv = gs.min(gs.max((fqy - prm[45]) / fcs - 0.5, 0.0), float(far.shape[0]) - 2.001)
             fiu = int(ffu)
             fiv = int(ffv)
             fgu = ffu - float(fiu)
             fgv = ffv - float(fiv)
-            h00 = far_h[fiv, fiu]
-            h10 = far_h[fiv, fiu + 1]
-            h01 = far_h[fiv + 1, fiu]
-            h11 = far_h[fiv + 1, fiu + 1]
+            h00 = far[fiv, fiu, 0]
+            h10 = far[fiv, fiu + 1, 0]
+            h01 = far[fiv + 1, fiu, 0]
+            h11 = far[fiv + 1, fiu + 1, 0]
             hf = (h00 * (1.0 - fgu) + h10 * fgu) * (1.0 - fgv) + (h01 * (1.0 - fgu) + h11 * fgu) * fgv
             fsx = ((1.0 - fgv) * (h10 - h00) + fgv * (h11 - h01)) / fcs
             fsy = ((1.0 - fgu) * (h01 - h00) + fgu * (h11 - h10)) / fcs
@@ -688,7 +889,7 @@ def vox_render(
             fnx = -fsx / fn
             fny = -fsy / fn
             fnz = 1.0 / fn
-            bio = far_b[fiv + (1 if fgv > 0.5 else 0), fiu + (1 if fgu > 0.5 else 0)]
+            bio = int(far[fiv + (1 if fgv > 0.5 else 0), fiu + (1 if fgu > 0.5 else 0), 1])
             # Albedo by biome, varied in patches (fields, clumps of trees)
             fhq = gs.u32(int(fqx * 0.25)) * gs.u32(73856093) ^ gs.u32(int(fqy * 0.25)) * gs.u32(19349663)
             fhq = (fhq ^ (fhq >> gs.u32(13))) * gs.u32(1274126177)
@@ -753,12 +954,31 @@ def vox_render(
         out_r = out_r * tint_r * (1.0 - gf) + ref_r * gf * 1.6
         out_g = out_g * tint_g * (1.0 - gf) + ref_g * gf * 1.6
         out_b = out_b * tint_b * (1.0 - gf) + ref_b * gf * 1.6
+        mod_r = mod_r * tint_r * (1.0 - gf)
+        mod_g = mod_g * tint_g * (1.0 - gf)
+        mod_b = mod_b * tint_b * (1.0 - gf)
+        sun_r = sun_r * tint_r * (1.0 - gf)
+        sun_g = sun_g * tint_g * (1.0 - gf)
+        sun_b = sun_b * tint_b * (1.0 - gf)
     dist = 1e30
     if hit_cell >= 0:
         dist = hit_t * vs
     elif far_hit != 0:
         dist = far_d
-    return out_r, out_g, out_b, hit_cell, dist
+    if far_hit != 0:
+        # The far terrain is shaded whole
+        mod_r = 0.0
+        mod_g = 0.0
+        mod_b = 0.0
+        sun_r = 0.0
+        sun_g = 0.0
+        sun_b = 0.0
+        face = -1
+    # Sunlight on the face relative to `mod` (× the sun's irradiance), its sign the visibility of this frame's sample
+    sunk = sun_g / gs.max(mod_g, 1e-12) / gs.max(prm[8], 1e-12) if mod_g > 0.0 else 0.0
+    if lit <= 0.0:
+        sunk = -sunk - 1e-9
+    return out_r, out_g, out_b, hit_cell, dist, gi_r, gi_g, gi_b, mod_r, mod_g, mod_b, face, sunk
 
 
 # ───────────────────────── Undo ─────────────────────────
