@@ -200,7 +200,7 @@ def vox_render(
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
     of the sun for its soft shadows (radians), 51 longest bounce ray (steps), 52 bounce rays in one pixel of four
     per frame (1) or in all (0), 53 brightest bounce sample (luminance), 54 sea plane at the sea level (1), 55-58 the
-    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves, 62 tips of the grass bent by the gusts (1).
+    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves, 62 grass and flowers drawn as thin bending blades (1).
 
     Outputs: radiance (RGB, with the bounced light already added when 48 is 0, without it otherwise), voxel seen,
     distance; then the bounced light (the radiance arriving, to multiply by the albedo; noisy, one sample), what it
@@ -352,8 +352,9 @@ def vox_render(
         wsx = 1 if wux > 0.0 else -1
     else:
         wsy = 1 if wuy > 0.0 else -1
-    sway_on = prm[61] > 0.0 and prm[62] > 0.5
-    sway_thr = 1.3 - 1.6 * gs.min(wsp_ / 10.0, 1.0)
+    blades_on = prm[62] > 0.5
+    # How far the tip of a blade leans (cells per unit height²) with the strength of the wind
+    blade_amp = 0.25 + 0.9 * gs.min(wsp_ / 10.0, 1.0)
     for walk in range(4):
         found = 0
         steps = 768 if walk < 2 else int(prm[51])
@@ -381,6 +382,7 @@ def vox_render(
                     eax = a
                 t1 = gs.min(t1, gs.max(ta, tb))
         t = t0
+        walk_t0 = t0
         last = eax
         # Integer cell carried from one step to the next: in f32, recomputing it from t can fall back into the
         # cell just left (far from the origin, a step of 1e-3 along a grazing axis is below the precision)
@@ -461,40 +463,96 @@ def vox_render(
                     for k in range(25):
                         word = mat[v * 128 + ((cz & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
                         m = int((word >> gs.u32((cz & 3) * 8)) & gs.u32(255))
-                        # Wind in the grass (view rays only): where a gust passes, the tips of the blades and the
-                        # flowers lean one voxel downwind (the tip of this column leaves, the upwind one comes in)
-                        if walk == 0 and sway_on and (m == 0 or (m >= 30 and m <= 36)) and cz >= 2:
+                        # Grass and flowers are not cubes: three thin blades per cell (a flower: one stem with its
+                        # head), bending smoothly downwind with height, the gusts running over them. Every walk sees
+                        # them (shadows and bounced light match what the eye sees).
+                        # A ray leaving a blade (shadow, bounce) does not meet the plants of its own cell
+                        if walk > 0 and t - walk_t0 < 1.0 and ((m >= 30 and m <= 36) or m == 46):
+                            m = 0
+                        if blades_on and ((m >= 30 and m <= 36) or m == 46):
+                            te_ = gs.min(gs.min(tmx, tmy), tmz)
+                            # Level of this voxel in its blade: one more if the voxel under it is a plant too
+                            lvl = 0.0
+                            if cz >= 1:
+                                zb_ = cz - 1
+                                vb_ = index[((zb_ >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)]
+                                if vb_ >= 0:
+                                    wb_ = mat[vb_ * 128 + ((zb_ & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
+                                    mb_ = int((wb_ >> gs.u32((zb_ & 3) * 8)) & gs.u32(255))
+                                    if mb_ >= 30 and mb_ <= 36:
+                                        lvl = 1.0
+                            # Height of the whole blade in voxels: one more if the voxel above is a plant too
+                            tall = lvl + 1.0
+                            za_ = cz + 1
+                            va_ = index[((za_ >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)]
+                            if va_ >= 0:
+                                wa_ = mat[va_ * 128 + ((za_ & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
+                                ma_ = int((wa_ >> gs.u32((za_ & 3) * 8)) & gs.u32(255))
+                                if ma_ >= 30 and ma_ <= 36:
+                                    tall = tall + 1.0
                             gx_ = (float(cx) + 0.5) * vs
                             gy_ = (float(cy) + 0.5) * vs
                             along_ = gx_ * wux + gy_ * wuy - prm[32] * (1.5 + 0.6 * wsp_)
                             across_ = -gx_ * wuy + gy_ * wux
-                            gust_ = gs.sin(along_ * 0.9 + gs.sin(across_ * 0.37) * 1.7) + 0.5 * gs.sin(along_ * 2.3 - across_ * 0.8 + prm[32] * 1.3)
-                            if gust_ > sway_thr:
-                                bel = 0
-                                if m != 0:
-                                    zb_ = cz - 1
-                                    vb_ = index[((zb_ >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)]
-                                    if vb_ >= 0:
-                                        wb_ = mat[vb_ * 128 + ((zb_ & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
-                                        bel = int((wb_ >> gs.u32((zb_ & 3) * 8)) & gs.u32(255))
-                                    if bel >= 30 and bel <= 36:
-                                        m = 0
-                                if m == 0:
-                                    gux = cx - wsx
-                                    guy = cy - wsy
-                                    if gux >= 0 and guy >= 0 and gux < bxn * 8 and guy < byn * 8:
-                                        vu_ = index[((cz >> 3) * byn + (guy >> 3)) * bxn + (gux >> 3)]
-                                        if vu_ >= 0:
-                                            wu_ = mat[vu_ * 128 + ((cz & 7) >> 2) * 64 + (guy & 7) * 8 + (gux & 7)]
-                                            mu_ = int((wu_ >> gs.u32((cz & 3) * 8)) & gs.u32(255))
-                                            if mu_ >= 30 and mu_ <= 36:
-                                                zb2 = cz - 1
-                                                vb2 = index[((zb2 >> 3) * byn + (guy >> 3)) * bxn + (gux >> 3)]
-                                                if vb2 >= 0:
-                                                    wb2 = mat[vb2 * 128 + ((zb2 & 7) >> 2) * 64 + (guy & 7) * 8 + (gux & 7)]
-                                                    mb2 = int((wb2 >> gs.u32((zb2 & 3) * 8)) & gs.u32(255))
-                                                    if mb2 >= 30 and mb2 <= 36:
-                                                        m = mu_
+                            gust_ = gs.sin(along_ * 0.9 + gs.sin(across_ * 0.37) * 1.7) * 0.6 + 0.4 * gs.sin(along_ * 2.3 - across_ * 0.8 + prm[32] * 1.3)
+                            # Lean (cells per unit height²): a steady lean with the wind, more in the gusts, a flutter
+                            lean = blade_amp * (0.35 + 0.65 * gs.max(gust_, 0.0))
+                            nb = 1 if (m >= 32 and m <= 35) else 3
+                            if m == 46:
+                                nb = 3
+                                lean = lean * 0.3
+                            if m == 36:
+                                lean = lean * 0.5
+                            hit_b = 0
+                            hit_s = 0.0
+                            bnx = 0.0
+                            bny = 0.0
+                            for ss in range(6):
+                                ts_ = t + (te_ - t) * (float(ss) + 0.5) / 6.0
+                                lx_ = ox + dx * ts_ - float(cx)
+                                ly_ = oy + dy * ts_ - float(cy)
+                                lz_ = oz + dz * ts_ - float(cz)
+                                hrel = gs.min(gs.max((lvl + lz_) / tall, 0.0), 1.0)
+                                for bl in range(3):
+                                    if bl < nb and hit_b == 0:
+                                        hb2 = gs.u32(cx * 3 + bl) * gs.u32(73856093) ^ gs.u32(cy) * gs.u32(19349663) ^ gs.u32(bl * 7919)
+                                        hb2 = (hb2 ^ (hb2 >> gs.u32(13))) * gs.u32(1274126177)
+                                        bx0 = 0.2 + 0.6 * float(hb2 & gs.u32(255)) / 255.0
+                                        by0 = 0.2 + 0.6 * float((hb2 >> gs.u32(8)) & gs.u32(255)) / 255.0
+                                        ph_ = float((hb2 >> gs.u32(16)) & gs.u32(255)) * 0.0245
+                                        flut = 0.08 * gs.sin(prm[32] * (4.0 + 0.5 * float(bl)) + ph_)
+                                        bend = (lean + flut) * hrel * hrel
+                                        cxb = gs.min(gs.max(bx0 + bend * wux, 0.06), 0.94)
+                                        cyb = gs.min(gs.max(by0 + bend * wuy, 0.06), 0.94)
+                                        # A blade tapers to a point at its tip (its own height: a hash per blade)
+                                        tip = 0.7 + 0.3 * float((hb2 >> gs.u32(24)) & gs.u32(255)) / 255.0
+                                        rad = 0.09 * gs.max(1.0 - hrel / tip, 0.0) if m < 32 else 0.06
+                                        if m >= 32 and m <= 35 and lz_ > 0.45:
+                                            rad = 0.28  # the head of the flower
+                                        if m == 36:
+                                            # Fern: broad fronds, narrowing toward their tips
+                                            rad = 0.2 * gs.max(1.0 - hrel / tip, 0.0) + 0.04
+                                        if m == 46:
+                                            # Clover: round leaves at their own heights, no higher than their tops
+                                            rad = 0.24
+                                            if lz_ > 0.35 + 0.55 * float((hb2 >> gs.u32(24)) & gs.u32(255)) / 255.0:
+                                                rad = 0.0
+                                        ex_ = lx_ - cxb
+                                        ey_ = ly_ - cyb
+                                        if ex_ * ex_ + ey_ * ey_ < rad * rad:
+                                            hit_b = 1
+                                            hit_s = ts_
+                                            bnx = ex_
+                                            bny = ey_
+                                if hit_b != 0:
+                                    break
+                            if hit_b != 0:
+                                t = hit_s
+                                last = 0 if gs.abs(bnx) > gs.abs(bny) else 1
+                                if m == 46:
+                                    last = 2  # clover leaves lie flat: lit from above
+                            else:
+                                m = 0
                         if m != 0 and palette[m, 4] > 0.5:
                             # Glass, ice: through, tinted a little at each voxel; the face of entry reflects
                             if walk == 0:
@@ -720,7 +778,9 @@ def vox_render(
                     occ += 1
                 elif vq >= 0:
                     wq = mat[vq * 128 + ((qz & 7) >> 2) * 64 + (qy & 7) * 8 + (qx & 7)]
-                    if ((wq >> gs.u32((qz & 3) * 8)) & gs.u32(255)) != gs.u32(0):
+                    mq = int((wq >> gs.u32((qz & 3) * 8)) & gs.u32(255))
+                    # Thin plants hardly hide the sky
+                    if mq != 0 and not ((mq >= 30 and mq <= 36) or mq == 46):
                         occ += 1
         ao = 1.0 - 0.09 * float(occ)
         cosine = gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) * lit
