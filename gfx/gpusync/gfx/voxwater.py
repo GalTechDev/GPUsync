@@ -44,7 +44,7 @@ class VoxelWater:
         self.ripples, self.caustics, self.foam, self.reflections = 1.0, 0.8, 1.0, 1.0
         # Rain on the layer (m per real second; the weather converts from game time), and how fast a thin film soaks
         # in; `raindrops` (0 to 1) draws the rings of the drops on the surface
-        self.rain, self.infiltration, self.raindrops = 0.0, 0.0, 0.0
+        self.rain, self.infiltration, self.raindrops, self.evaporation = 0.0, 0.0, 0.0, 0.0
         dev, shape = self.device, self.shape
         zero = np.zeros(shape, np.float32)
         if ground is not None:
@@ -132,7 +132,8 @@ class VoxelWater:
         dt = min(dt, 4 * self.max_dt)
         n = max(1, int(math.ceil(dt / self.max_dt - 1e-6)))
         sub = dt / n
-        prm = np.array([sub, 9.81, self.cell, self.damping, 1.0, WET, self.rain, self.infiltration], np.float32)
+        prm = np.zeros(16, np.float32)
+        prm[:10] = (sub, 9.81, self.cell, self.damping, 1.0, WET, self.rain, self.infiltration, self.evaporation, self.world.config.sea_level)
         # Particles: they land (their volume goes into `dv`), then the new ones are put in
         pprm = np.array([dt, self.cell, w.config.voxel, 9.81, 0.4, WET, 0.0, 0.0], np.float32)
         srf = self.surface
@@ -141,10 +142,11 @@ class VoxelWater:
             rows = np.concatenate(self._pending).astype(np.float32)
             self._pending.clear()
             self.state, self.counter = vw_emit(rows, self.pool, out=(self.state, self.counter), device=dev)
+        fprm = prm[:8].copy()
         for k in range(n):
             prm[4] = 1.0 if k == 0 else 0.0
-            self.flux = vw_flux(self.h, self.ground, *self.flux, prm, device=dev)
-            self.h, self.vx, self.vy = vw_depth(self.h, *self.flux, dv, prm, device=dev)
+            self.flux = vw_flux(self.h, self.ground, *self.flux, fprm, device=dev)
+            self.h, self.vx, self.vy = vw_depth(self.h, *self.flux, dv, self.ground, prm, device=dev)
         sprm = np.array([self.cell, (self.frame * 977 + 13) & 0xFFFFFF, 0.35, 40.0, self.pool, WET, 0.0, 0.0], np.float32)
         self.state, self.counter = vw_spawn(self.h, self.ground, *self.flux, sprm, out=(self.state, self.counter), device=dev)
         self.time += dt

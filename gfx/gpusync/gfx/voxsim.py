@@ -204,6 +204,8 @@ class VoxelPhysics:
                         self.activate_bricks(lo, span)
         if changed:
             w.version += 1
+            if w.weather is not None:
+                w.weather.tops_changed()
             if water is not None:
                 water.ground_changed()
         self.frame += 1

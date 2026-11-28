@@ -514,7 +514,8 @@ def vox_render(
         alb_b = palette[hit_m, 2] * jitter
         # Seasons: the leaves of each tree turn their own colour in autumn; grass dries
         if hit_m == 7 and prm[40] > 0.0:
-            ht = gs.u32(hx >> 5) * gs.u32(2654435761) ^ gs.u32(hy >> 5) * gs.u32(2246822519)
+            tree_cell = gs.max(int(3.2 / vs), 1)
+            ht = gs.u32(hx // tree_cell) * gs.u32(2654435761) ^ gs.u32(hy // tree_cell) * gs.u32(2246822519)
             ht = (ht ^ (ht >> gs.u32(15))) * gs.u32(2246822519)
             hue = float((ht >> gs.u32(8)) & gs.u32(255)) / 255.0
             tr = 0.30 if hue < 0.33 else (0.36 if hue < 0.7 else 0.24)
@@ -661,7 +662,8 @@ def vox_render(
             if vdz > 0.0 and fqz > 80.0:
                 break
             prev = tm
-            tm += gs.max((fqz - ground) * 0.5, 0.25 + tm * 0.003)
+            # Not below 1.5 % of the distance plus half a cell: rays near the horizon reach far (the halvings refine)
+            tm += gs.max((fqz - ground) * 0.5, 0.015 * tm + 0.5 * fcs)
         if far_hit != 0 and hit_cell >= 0 and tm > hit_t * vs:
             far_hit = 0
         if far_hit != 0:

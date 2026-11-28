@@ -58,6 +58,7 @@ class VoxelWeather:
         self.time = 0.0
         self.drops = drops
         self.follow_weather = None
+        self.warp = 1.0  # game time runs `warp` times faster than usual (the water layer is stepped in real time)
         shape = (world.config.ny, world.config.nx)
         zero = np.zeros(shape, np.float32)
         self.snow = upload_f32(zero, device=self.device)
@@ -161,12 +162,20 @@ class VoxelWeather:
         wetting = (1.0 / 900.0) if (self.rain > 0.05 and not self.snowing) else 0.0
         drying = (0.2 + 0.8 * sun) / 7200.0
         prm = np.array([game, snowfall, melt, wetting, drying, 0, 0, 0], np.float32)
-        depth = water.h if water is not None else self.snow
+        if water is not None:
+            depth = water.h
+        else:
+            if getattr(self, "_no_water", None) is None:
+                self._no_water = upload_f32(np.zeros((w.config.ny, w.config.nx), np.float32), device=self.device)
+            depth = self._no_water
         self.snow, self.wet = wx_cover(self.snow, self.wet, depth, prm, device=self.device)
         if water is not None:
             liquid = 0.0 if self.snowing else rain_ms
             water.rain = liquid * self.cycle.speed
-            water.infiltration = 6e-3 / 3600.0 * self.cycle.speed
+            water.infiltration = 6e-3 / 3600.0 * self.cycle.speed * self.warp
+            # Lakes give back to the air what the rain brought: 3 mm per game hour in the sun, 1 under clouds
+            water.evaporation = 0.0 if liquid > 0 else (1e-3 + 2e-3 * sun) / 3600.0 * self.cycle.speed * self.warp
+            water.rain *= self.warp
             water.raindrops = min(self.rain / 6.0, 1.0) if liquid > 0 else 0.0
             water.ripples = 1.0 + min(float(np.linalg.norm(self.wind)) / 8.0, 1.5)
 

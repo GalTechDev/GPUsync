@@ -214,6 +214,9 @@ class VoxelWorld:
         self.redo_stack.clear()
         if self.physics is not None:
             self.physics.boxes.clear()
+        self._far = None
+        if self.water is not None or self.weather is not None:
+            self._changed()
 
     @property
     def size(self) -> np.ndarray:

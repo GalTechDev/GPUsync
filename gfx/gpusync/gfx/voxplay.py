@@ -68,7 +68,8 @@ class Inventory:
 
 
 def mining_time(material: int, voxels: int, *, creative: bool = False) -> float:
-    """Seconds of digging for `voxels` of `material` (hardness 1: a cubic decimetre of stone takes about 1.2 s)."""
+    """Seconds of digging for `voxels` of `material` (a ball of 40 cm of stone, about 270 voxels of 10 cm, about
+    0.8 s)."""
     if creative:
         return 0.0
     return 0.006 * MATERIALS[material].hardness * max(voxels, 1) ** 0.8

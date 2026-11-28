@@ -233,7 +233,7 @@ def vox_fill_map(
                         else:
                             m = 3
                             # Ore veins: clusters of 40 cm, rarer and richer with depth
-                            ore = int(4.0 * prm[19])
+                            ore = gs.max(int(4.0 * prm[19]), 1)
                             hv = gs.u32(x // ore) * gs.u32(73856093) ^ gs.u32(y // ore) * gs.u32(19349663) ^ gs.u32(z // ore) * gs.u32(83492791) ^ gs.u32(int(prm[3]))
                             hv = (hv ^ (hv >> gs.u32(13))) * gs.u32(1274126177)
                             hv = hv ^ (hv >> gs.u32(16))
