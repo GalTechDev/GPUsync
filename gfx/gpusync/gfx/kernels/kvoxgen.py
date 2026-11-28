@@ -15,6 +15,7 @@ import gpusync as gs
 
 AIR, GRASS, DIRT, STONE, SAND, SNOW, WOOD, LEAVES, BRICK = 0, 1, 2, 3, 4, 5, 6, 7, 8
 GRAVEL, CLAY, COAL, IRON, GOLD, GRANITE, BASALT, GLASS, LAMP, LAVA, PLANKS, COBBLE, ICE, PINE, DRY_GRASS, MOSS = range(9, 25)
+# Plants (see `voxels.MATERIALS`): 30 tall grass, 31 dry tall grass, 32-35 flowers, 36 fern, 37 bush leaves
 PLAINS, FOREST, DRY, SHORE, MOUNTAIN, TAIGA = range(6)
 
 
@@ -117,7 +118,8 @@ def vox_classify_map(
         lo = gs.min(lo, hg)
         hi = gs.max(hi, hg)
     z0 = float(bz * 8)
-    top = gs.max(hi + 2.0, treetop[by, bx])
+    # Room for the grass (up to about 50 cm) and the props of the column
+    top = gs.max(hi + 2.0 + 5.5 * prm[19], treetop[by, bx])
     if z0 >= top:
         gs.write(index, b, -1)
     else:
@@ -174,12 +176,13 @@ def vox_fill_map(
     height: gs.f32["ny", "nx"],
     biome: gs.i32["ny", "nx"],
     trees: gs.f32["nt", "c8"],
-    treecell: gs.i32["by", "bx", "c4"],
+    treecell: gs.i32["by", "bx", "c8"],
     prm: gs.f32["c32"],
     mat: gs.Out[gs.u32["words"]],
 ):
-    """The 512 voxels of each stored brick. Trees (`trees`: x, y, base z, trunk height, trunk radius, crown radius,
-    crown height, kind 0 broadleaf / 1 conifer, in voxels) are those listed for the brick column in `treecell`."""
+    """The 512 voxels of each stored brick. Props (`trees`: x, y, base z, trunk height, trunk radius, crown radius,
+    crown height, kind 0 broadleaf / 1 conifer / 2 boulder / 3 bush, in voxels) are those listed for the brick column
+    in `treecell`; grass and flowers grow on grass from a hash of the column (no list)."""
     s = gs.index()
     if s < count:
         b = owner[s]
@@ -272,53 +275,122 @@ def vox_fill_map(
                             if cave < prm[12]:
                                 m = 0
                     else:
-                        # Trees of this brick column: trunk, then crown (broadleaf: ellipsoid; conifer: cone)
-                        for t in range(4):
+                        # Props of this brick column: trees (trunk, branches, crown), boulders, bushes
+                        k10 = prm[19]
+                        for t in range(8):
                             ti = treecell[by, bx, t]
                             if ti >= 0 and m == 0:
                                 dx = float(x) + 0.5 - trees[ti, 0]
                                 dy = float(y) + 0.5 - trees[ti, 1]
                                 dz = float(z) + 0.5 - trees[ti, 2]
                                 r2 = dx * dx + dy * dy
-                                # Trunk tapering to 60 % at the top, a little wider at the foot
-                                tr = trees[ti, 4] * (1.0 - 0.4 * gs.min(gs.max(dz / trees[ti, 3], 0.0), 1.0)) + 0.8 * prm[19] * gs.max(1.0 - dz / (4.0 * prm[19]), 0.0)
-                                if dz >= -prm[19] and dz < trees[ti, 3] and r2 < tr * tr:
-                                    m = 6
+                                pk = trees[ti, 7]
+                                hv = gs.u32(x) * gs.u32(2654435761) ^ gs.u32(y) * gs.u32(2246822519) ^ gs.u32(z) * gs.u32(3266489917)
+                                hv = (hv ^ (hv >> gs.u32(15))) * gs.u32(2246822519)
+                                gap = float(hv & gs.u32(255)) / 255.0
+                                # Clumps of 3 × 3 × 3 voxels (at 10 cm): leaves gather in tufts, rock in lumps
+                                cl = gs.max(int(3.0 * k10), 1)
+                                hcl = gs.u32(x // cl + ti * 7) * gs.u32(73856093) ^ gs.u32(y // cl) * gs.u32(19349663) ^ gs.u32(z // cl) * gs.u32(83492791)
+                                hcl = (hcl ^ (hcl >> gs.u32(13))) * gs.u32(1274126177)
+                                clump = float((hcl >> gs.u32(8)) & gs.u32(255)) / 255.0
+                                if pk > 1.5:
+                                    # Boulder (2) or bush (3): a lumpy ellipsoid
+                                    rr = trees[ti, 5]
+                                    hh2 = trees[ti, 6]
+                                    e = r2 / (rr * rr) + (dz - hh2 * 0.35) * (dz - hh2 * 0.35) / (hh2 * hh2 * 0.42)
+                                    if pk < 2.5:
+                                        if e < 0.82 + 0.3 * clump:
+                                            m = 14 if (ti % 3) == 0 else 3
+                                            if dz > hh2 * 0.45 and clump > 0.45:
+                                                m = 24
+                                    elif e < 0.7 + 0.35 * clump and gap > 0.18:
+                                        m = 37
+                                        if gap > 0.985 and e > 0.5:
+                                            m = 32 + ti % 2 * 2
                                 else:
-                                    cr = trees[ti, 5]
-                                    ch = trees[ti, 6]
-                                    zc = dz - (trees[ti, 3] - ch * 0.35)
-                                    hv = gs.u32(x) * gs.u32(2654435761) ^ gs.u32(y) * gs.u32(2246822519) ^ gs.u32(z) * gs.u32(3266489917)
-                                    hv = (hv ^ (hv >> gs.u32(15))) * gs.u32(2246822519)
-                                    gap = float(hv & gs.u32(255)) / 255.0
-                                    if trees[ti, 7] < 0.5:
-                                        # Crown of five masses of foliage around the top of the trunk (offsets from
-                                        # the tree number), each an ellipsoid
-                                        best = 9.0
-                                        for blob in range(5):
-                                            hb = gs.u32(ti * 5 + blob) * gs.u32(2654435761)
-                                            hb = (hb ^ (hb >> gs.u32(15))) * gs.u32(2246822519)
-                                            ang = float(hb & gs.u32(1023)) / 1023.0 * 6.2831853
-                                            off = 0.0 if blob == 0 else 0.45 * cr
-                                            bxo = gs.cos(ang) * off
-                                            byo = gs.sin(ang) * off
-                                            bzo = (0.0 if blob == 0 else -0.15 * ch + float((hb >> gs.u32(10)) & gs.u32(255)) / 255.0 * 0.3 * ch)
-                                            sc = 1.0 if blob == 0 else 0.62
-                                            ex = dx - bxo
-                                            ey = dy - byo
-                                            ez = zc - ch * 0.5 - bzo
-                                            e = (ex * ex + ey * ey) / (cr * cr * sc * sc) + ez * ez / (ch * ch * 0.25 * sc * sc)
-                                            best = gs.min(best, e)
-                                        if best < 1.0 and gap > 0.15 + 0.6 * gs.max(best - 0.55, 0.0):
-                                            m = 7
+                                    # Trunk tapering to 60 % at the top, a little wider at the foot
+                                    tr = trees[ti, 4] * (1.0 - 0.4 * gs.min(gs.max(dz / trees[ti, 3], 0.0), 1.0)) + 0.8 * k10 * gs.max(1.0 - dz / (4.0 * k10), 0.0)
+                                    if dz >= -k10 and dz < trees[ti, 3] and r2 < tr * tr:
+                                        m = 6
                                     else:
-                                        zz = dz - trees[ti, 3] * 0.25
-                                        hc = trees[ti, 3] * 0.85
-                                        if zz > 0.0 and zz < hc:
-                                            rad = cr * (1.0 - zz / hc)
-                                            # Layered branches: wider every 60 cm
-                                            rad = rad * (0.75 + 0.25 * (1.0 - ((zz / (6.0 * prm[19])) - gs.floor(zz / (6.0 * prm[19])))))
-                                            if r2 < rad * rad and gap > 0.12:
-                                                m = 22
+                                        cr = trees[ti, 5]
+                                        ch = trees[ti, 6]
+                                        zc = dz - (trees[ti, 3] - ch * 0.35)
+                                        if pk < 0.5:
+                                            # Crown of five masses of foliage at the ends of branches from the trunk
+                                            best = 9.0
+                                            for blob in range(5):
+                                                hb = gs.u32(ti * 5 + blob) * gs.u32(2654435761)
+                                                hb = (hb ^ (hb >> gs.u32(15))) * gs.u32(2246822519)
+                                                ang = float(hb & gs.u32(1023)) / 1023.0 * 6.2831853
+                                                off = 0.0 if blob == 0 else 0.5 * cr
+                                                bxo = gs.cos(ang) * off
+                                                byo = gs.sin(ang) * off
+                                                bzo = (0.0 if blob == 0 else -0.15 * ch + float((hb >> gs.u32(10)) & gs.u32(255)) / 255.0 * 0.3 * ch)
+                                                sc = 1.0 if blob == 0 else 0.62
+                                                ex = dx - bxo
+                                                ey = dy - byo
+                                                ez = zc - ch * 0.5 - bzo
+                                                e = (ex * ex + ey * ey) / (cr * cr * sc * sc) + ez * ez / (ch * ch * 0.25 * sc * sc)
+                                                best = gs.min(best, e)
+                                                # Branch: from the trunk at 70 % of its height to the centre of the mass
+                                                if blob > 0 and m == 0:
+                                                    ax0 = 0.0
+                                                    ay0 = 0.0
+                                                    az0 = trees[ti, 3] * 0.7
+                                                    ax1 = bxo
+                                                    ay1 = byo
+                                                    az1 = trees[ti, 3] - ch * 0.35 + ch * 0.5 + bzo
+                                                    sx_ = ax1 - ax0
+                                                    sy_ = ay1 - ay0
+                                                    sz_ = az1 - az0
+                                                    sl = sx_ * sx_ + sy_ * sy_ + sz_ * sz_
+                                                    tt = gs.min(gs.max((dx * sx_ + dy * sy_ + (dz - az0) * sz_) / gs.max(sl, 1e-3), 0.0), 1.0)
+                                                    qx_ = dx - sx_ * tt
+                                                    qy_ = dy - sy_ * tt
+                                                    qz_ = dz - az0 - sz_ * tt
+                                                    br = trees[ti, 4] * (0.55 - 0.3 * tt)
+                                                    if qx_ * qx_ + qy_ * qy_ + qz_ * qz_ < br * br:
+                                                        m = 6
+                                            # Leaves in tufts, thinner toward the edge, with holes the light comes through
+                                            if m == 0 and best < 1.0 and clump > 0.22 + 0.55 * gs.max(best - 0.45, 0.0) and gap > 0.12:
+                                                m = 7
+                                        else:
+                                            zz = dz - trees[ti, 3] * 0.25
+                                            hc = trees[ti, 3] * 0.85
+                                            if zz > 0.0 and zz < hc:
+                                                rad = cr * (1.0 - zz / hc)
+                                                # Layered branches: wider every 60 cm
+                                                rad = rad * (0.7 + 0.3 * (1.0 - ((zz / (6.0 * k10)) - gs.floor(zz / (6.0 * k10)))))
+                                                if r2 < rad * rad and gap > 0.12 and clump > 0.15:
+                                                    m = 22
+                        # Grass, flowers and ferns on grass (plains, forest, taiga below the snow), a hash per column
+                        gcol = gs.u32(x) * gs.u32(2246822519) ^ gs.u32(y) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
+                        gcol = (gcol ^ (gcol >> gs.u32(15))) * gs.u32(2654435761)
+                        gcol = gcol ^ (gcol >> gs.u32(13))
+                        if m == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
+                            groll = float(gcol & gs.u32(1023)) / 1023.0
+                            gh = 0.0
+                            # Patches: denser in meadows (value of a coarse hash of 1.6 m cells)
+                            pc = gs.max(int(16.0 * k10), 1)
+                            hp = gs.u32(x // pc) * gs.u32(73856093) ^ gs.u32(y // pc) * gs.u32(19349663) ^ gs.u32(int(prm[3]))
+                            hp = (hp ^ (hp >> gs.u32(13))) * gs.u32(1274126177)
+                            patch = float((hp >> gs.u32(8)) & gs.u32(255)) / 255.0
+                            density = 0.25 + 0.45 * patch
+                            if kind == 1:
+                                density = density * 0.55
+                            if groll < density:
+                                # Mostly short (10-20 cm), tall in the lush patches
+                                hr_ = float((gcol >> gs.u32(10)) & gs.u32(255)) / 255.0
+                                gh = (1.0 + gs.floor(hr_ * hr_ * (1.5 + 2.5 * patch) + 0.3)) * k10
+                            dzg = float(z - top)
+                            if dzg >= 1.0 and dzg <= gh:
+                                m = 31 if kind == 2 else 30
+                                fr = float((gcol >> gs.u32(18)) & gs.u32(1023)) / 1023.0
+                                if fr < 0.035 * patch and dzg > gh - 1.0 and kind != 2:
+                                    # A flower at the tip
+                                    m = 32 + int(gs.floor(fr / (0.035 * patch + 1e-6) * 4.0)) % 4
+                                elif fr > 0.985 and kind == 1:
+                                    m = 36
                     word = word | (gs.u32(m) << gs.u32(k * 8))
                 gs.write(mat, s * 128 + half * 64 + col, word)

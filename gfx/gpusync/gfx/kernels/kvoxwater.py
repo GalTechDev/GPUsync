@@ -10,7 +10,7 @@ the sky and the sun, refraction toward the terrain already rendered, absorption,
 
 import gpusync as gs
 
-# Materials water flows through: air, wood (trunks), leaves, pine needles
+# Materials water flows through: air, wood (trunks), leaves, pine needles, plants (30-36)
 WOOD, LEAVES, PINE = 6, 7, 22
 
 
@@ -44,14 +44,14 @@ def vw_ground(
             z = (z >> 3) * 8 - 1
         elif v <= -2:
             m = -2 - v
-            if m != WOOD and m != LEAVES and m != PINE:
+            if m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
                 found = 1
             else:
                 z = (z >> 3) * 8 - 1
         else:
             word = mat[v * 128 + ((z & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
             m = int((word >> gs.u32((z & 3) * 8)) & gs.u32(255))
-            if m != 0 and m != WOOD and m != LEAVES and m != PINE:
+            if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
                 found = 1
             else:
                 z -= 1
@@ -284,7 +284,7 @@ def vw_particles(
                     elif v >= 0:
                         word = mat[v * 128 + ((zi & 7) >> 2) * 64 + (yi & 7) * 8 + (xi & 7)]
                         m = int((word >> gs.u32((zi & 3) * 8)) & gs.u32(255))
-                    if m != 0 and m != WOOD and m != LEAVES and m != PINE:
+                    if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
                         landed = 1
         if landed == 0 and life <= 0.0:
             landed = 1

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import gpusync.gfx as gfx
-from gpusync.gfx.voxels import VoxelConfig, VoxelWorld, picked
+from gpusync.gfx.voxels import SOLID, VoxelConfig, VoxelWorld, picked
 
 
 @pytest.fixture(scope="module")
@@ -23,7 +23,7 @@ def test_generation_layers_and_storage(world):
     stored; the biomes all come from the column map."""
     for x, y in ((20, 30), (100, 100), (200, 60)):
         col = world.probe((x, y, 0), (128, 1, 1))[:, 0, 0]
-        top = np.flatnonzero(col)
+        top = np.flatnonzero(SOLID[col])
         assert len(top)
         surface = top[top <= world.heightmap[y, x] / 0.1 + 1][-1]
         assert col[surface] in (1, 3, 4, 5, 9, 23) and col[0] == 3

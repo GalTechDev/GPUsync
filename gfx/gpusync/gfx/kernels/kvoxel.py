@@ -682,6 +682,9 @@ def vox_render(
         hv = gs.u32(hx) * gs.u32(73856093) ^ gs.u32(hy) * gs.u32(19349663) ^ gs.u32(hz) * gs.u32(83492791)
         hv = (hv ^ (hv >> gs.u32(13))) * gs.u32(1274126177)
         jitter = 0.92 + 0.16 * float((hv >> gs.u32(8)) & gs.u32(255)) / 255.0
+        if hit_m >= 30 and hit_m <= 31:
+            # Blades of grass: each its own shade, the young ones lighter
+            jitter = 0.65 + 0.75 * float((hv >> gs.u32(8)) & gs.u32(255)) / 255.0
         alb_r = palette[hit_m, 0] * jitter
         alb_g = palette[hit_m, 1] * jitter
         alb_b = palette[hit_m, 2] * jitter

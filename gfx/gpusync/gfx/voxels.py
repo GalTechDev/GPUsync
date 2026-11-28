@@ -39,6 +39,7 @@ class Material:
     span: int = 20
     burns: str = ""
     ashes: str = ""
+    passable: bool = False  # walked through, water and particles pass (plants)
 
     @property
     def flammable(self) -> bool:
@@ -82,7 +83,20 @@ MATERIALS: list[Material] = [
     Material("burning leaves", (0.12, 0.05, 0.01), emission=2.2, density=150.0, hardness=0.05, span=45),
     Material("burning grass", (0.12, 0.06, 0.02), emission=1.4, density=1200.0, hardness=0.3, span=6, ashes="ash"),
 ]
+# Plants: walked through, let water and light through (a little), burn
+MATERIALS += [
+    Material("tall grass", (0.10, 0.20, 0.05), texture=(1.6, 0.5), density=300.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("dry tall grass", (0.30, 0.27, 0.12), texture=(1.2, 0.4), density=300.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("red flower", (0.55, 0.05, 0.04), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("yellow flower", (0.70, 0.55, 0.04), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("white flower", (0.75, 0.75, 0.72), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("blue flower", (0.15, 0.20, 0.60), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("fern", (0.05, 0.16, 0.04), texture=(0.4, 0.4), density=200.0, hardness=0.05, span=6, burns="burning leaves", passable=True),
+    Material("bush leaves", (0.05, 0.12, 0.04), texture=(0.4, 0.45), density=200.0, hardness=0.1, span=10, burns="burning leaves"),
+]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
+# Voxels that stop a body (not air, not plants)
+SOLID = np.array([i > 0 and not MATERIALS[i].passable for i in range(len(MATERIALS))] + [True] * (256 - len(MATERIALS)))
 
 
 @dataclass
@@ -151,22 +165,24 @@ class VoxelWorld:
         return prm
 
     def _trees(self, height: np.ndarray, biome: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Trees on a jittered grid of 5 m, by biome: broadleaf in forests and plains, conifers in the taiga and the
-        mountains. Returns the tree table and, per brick column, the trees that reach it and the top of the tallest."""
+        """Props: trees on a jittered grid of 5 m by biome (broadleaf in forests and plains, conifers in the taiga and
+        the mountains), then boulders and bushes on a grid of 2.5 m. Returns the table and, per brick column, the props
+        that reach it (8 at most) and the top of the tallest."""
         cfg, vs = self.config, self.config.voxel
         rng = np.random.default_rng(cfg.seed * 7 + 3)
-        cell = int(round(5.0 / vs))
-        k = 0.1 / vs  # tree sizes below are given in voxels of 10 cm
-        chance = {0: 0.08, 1: 0.9, 2: 0.03, 3: 0.0, 4: 0.05, 5: 0.6}
+        k = 0.1 / vs  # sizes below are given in voxels of 10 cm
+        sea = cfg.sea_level / vs
         rows = []
         if cfg.trees:
+            cell = int(round(5.0 / vs))
+            chance = {0: 0.08, 1: 0.9, 2: 0.03, 3: 0.0, 4: 0.05, 5: 0.6}
             for cy in range(0, cfg.ny - cell + 1, cell):
                 for cx in range(0, cfg.nx - cell + 1, cell):
                     x = cx + rng.uniform(0.2, 0.8) * cell
                     y = cy + rng.uniform(0.2, 0.8) * cell
                     i, j = int(x), int(y)
                     kind = int(biome[j, i])
-                    if rng.random() >= chance[kind] or height[j, i] < cfg.sea_level / vs + 3.0 * k:
+                    if rng.random() >= chance[kind] or height[j, i] < sea + 3.0 * k:
                         continue
                     base = math.floor(height[j, i]) + 1.0
                     conifer = kind in (4, 5)
@@ -178,17 +194,43 @@ class VoxelWorld:
                     if top >= cfg.nz - 2:
                         continue
                     rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
+            # Boulders (mountains, taiga, plains, shore) and bushes (forest edges, plains, dry land)
+            cell = int(round(2.5 / vs))
+            boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08}
+            bush = {0: 0.10, 1: 0.18, 2: 0.10, 3: 0.0, 4: 0.02, 5: 0.06}
+            for cy in range(0, cfg.ny - cell + 1, cell):
+                for cx in range(0, cfg.nx - cell + 1, cell):
+                    x = cx + rng.uniform(0.15, 0.85) * cell
+                    y = cy + rng.uniform(0.15, 0.85) * cell
+                    i, j = int(x), int(y)
+                    kind = int(biome[j, i])
+                    roll = rng.random()
+                    if roll < boulder[kind]:
+                        r = rng.uniform(3.0, 9.0) * k * (1.6 if kind == 4 else 1.0)
+                        h = r * rng.uniform(0.9, 1.6)
+                        base = math.floor(height[j, i]) - 0.25 * h
+                        rows.append((x, y, base, 0.0, 0.0, r, h, 2.0))
+                    elif roll < boulder[kind] + bush[kind] and height[j, i] > sea + 2.0 * k:
+                        r = rng.uniform(3.0, 7.0) * k
+                        h = r * rng.uniform(1.0, 1.5)
+                        rows.append((x, y, math.floor(height[j, i]) + 0.5, 0.0, 0.0, r, h, 3.0))
         trees = np.array(rows, dtype=np.float32).reshape(-1, 8)
         bx, by = self.dims[0], self.dims[1]
-        cells = np.full((by, bx, 4), -1, dtype=np.int32)
+        cells = np.full((by, bx, 8), -1, dtype=np.int32)
         fill = np.zeros((by, bx), dtype=np.int32)
         treetop = np.zeros((by, bx), dtype=np.float32)
-        for t, (x, y, base, trunk, radius, crown, crown_h, kind) in enumerate(rows):
+        # Trees first (they matter most when a column is full)
+        order = sorted(range(len(rows)), key=lambda t: rows[t][7] > 1.5)
+        for t in order:
+            x, y, base, trunk, radius, crown, crown_h, kind = rows[t]
             reach = max(crown, radius) + k
-            top = base + trunk + (crown_h * 0.65 if kind < 0.5 else 0.0) + 2.0 * k
+            if kind > 1.5:
+                top = base + crown_h * 1.2 + k
+            else:
+                top = base + trunk + (crown_h * 0.65 if kind < 0.5 else 0.0) + 2.0 * k
             for j in range(max(int((y - reach) // 8), 0), min(int((y + reach) // 8), by - 1) + 1):
                 for i in range(max(int((x - reach) // 8), 0), min(int((x + reach) // 8), bx - 1) + 1):
-                    if fill[j, i] < 4:
+                    if fill[j, i] < 8:
                         cells[j, i, fill[j, i]] = t
                         fill[j, i] += 1
                         treetop[j, i] = max(treetop[j, i], top)
@@ -203,7 +245,7 @@ class VoxelWorld:
         h, bm = height.numpy(), biome.numpy()
         self.heightmap, self.biome = h * cfg.voxel, bm
         trees, cells, treetop = self._trees(h, bm)
-        self.tree_count = int((trees[:, 3] > 0).sum())
+        self.tree_count = int(((trees[:, 3] > 0) & (trees[:, 7] < 1.5)).sum())
         self.index, counter, owner = vox_classify_map(
             np.zeros(self.bricks, np.int32), height, treetop, prm,
             out=(np.full(self.bricks, -1, np.int32), np.zeros(1, np.int32), np.zeros(self.bricks, np.int32)), device=dev,
@@ -231,11 +273,12 @@ class VoxelWorld:
         return self.bricks * 4 + self.capacity * 512
 
     def height(self, x: float, y: float) -> float:
-        """Height of the ground (m) at `(x, y)`: the highest solid voxel of the column, read on the GPU."""
+        """Height of the ground (m) at `(x, y)`: the top of the highest solid voxel of the column (plants are not
+        ground), read on the GPU."""
         vs = self.config.voxel
         i, j = int(x / vs), int(y / vs)
         col = self.probe((i, j, 0), (self.config.nz, 1, 1))[:, 0, 0]
-        solid = np.flatnonzero(col)
+        solid = np.flatnonzero(SOLID[col])
         return float((solid[-1] + 1) * vs) if len(solid) else 0.0
 
     # ── Editing ──
@@ -495,7 +538,7 @@ def rules(voxel: float = 0.1) -> np.ndarray:
         r[i, 1] = int(round(m.span * 0.1 / voxel))
         r[i, 2] = MATERIAL_INDEX[m.burns] if m.burns else 0
         r[i, 3] = MATERIAL_INDEX[m.ashes] if m.ashes else 0
-        r[i, 4] = 0 if ("leaves" in m.name or "needles" in m.name) else 1
+        r[i, 4] = 0 if ("leaves" in m.name or "needles" in m.name or m.passable) else 1
     return r
 
 
@@ -506,7 +549,7 @@ def palette() -> np.ndarray:
     p[:, 5] = 1.0
     for i, m in enumerate(MATERIALS):
         p[i, :3], p[i, 3], p[i, 4] = m.albedo, m.emission, float(m.transparent)
-        p[i, 5] = 0.0 if i == 0 else 0.1 if m.transparent else 0.6 if "leaves" in m.name or "needles" in m.name else 1.0
+        p[i, 5] = 0.0 if i == 0 else 0.1 if m.transparent else 0.12 if m.passable else 0.6 if "leaves" in m.name or "needles" in m.name else 1.0
         p[i, 6], p[i, 7] = (max(m.texture[0], 1e-3), m.texture[1])
     return p
 
