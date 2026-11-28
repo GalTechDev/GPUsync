@@ -130,7 +130,7 @@ def vox_render(
     palette: gs.f32["c256", "c4"],
     sky: gs.f32["sr", "sc", "c3"],
     cam: gs.f32["c16"],
-    prm: gs.f32["c32"],
+    prm: gs.f32["c48"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"]):
     """Radiance (RGB) of each pixel, the voxel it sees (`x | y << 11 | z << 22`, or -1) and its distance (m; 1e30
     for the sky: what is drawn later, such as clouds, stops there).
@@ -140,7 +140,8 @@ def vox_render(
     ambient occlusion from the voxels around the face, aerial perspective. `prm`: 0-2 brick counts, 3 voxel size (m),
     4-6 direction toward the main light (sun, or moon at night), 7-9 its irradiance, 10-12 sky radiance from above,
     13-15 from the ground, 16 distance of the haze (m), 17 radiance of the sun disc / its irradiance, 18 scale of the sky table (daylight),
-    19-21 night-sky radiance, 22 night (stars), 23-25 direction of the sun, 26-28 its irradiance, 29-31 moon."""
+    19-21 night-sky radiance, 22 night (stars), 23-25 direction of the sun, 26-28 its irradiance, 29-31 moon, 32 time (s),
+    33 radiance of an emission of 1 (materials that glow: lamps, lava, fire; flickering from an emission of 1)."""
     py, px = gs.index()
     hh = tpl.shape[0]
     ww = tpl.shape[1]
@@ -444,6 +445,15 @@ def vox_render(
         col_r = alb_r * (prm[7] * cosine / 3.14159265 + amb_r)
         col_g = alb_g * (prm[8] * cosine / 3.14159265 + amb_g)
         col_b = alb_b * (prm[9] * cosine / 3.14159265 + amb_b)
+        glow = palette[hit_m, 3]
+        if glow > 0.0:
+            if glow >= 1.0:
+                # Flames: each voxel flickers at its own pace
+                ph = float((hv >> gs.u32(4)) & gs.u32(1023)) * 0.0061
+                glow = glow * (0.72 + 0.18 * gs.sin(prm[32] * 11.0 + ph) + 0.10 * gs.sin(prm[32] * 23.0 + ph * 2.3))
+            col_r += glow * prm[33] * palette[hit_m, 0] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
+            col_g += glow * prm[33] * palette[hit_m, 1] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
+            col_b += glow * prm[33] * palette[hit_m, 2] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
         fade = gs.exp(-hit_t * vs / prm[16])
         out_r = col_r * fade + sky_r * (1.0 - fade)
         out_g = col_g * fade + sky_g * (1.0 - fade)

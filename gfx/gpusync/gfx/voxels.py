@@ -23,8 +23,10 @@ from .procedural import sky_light
 
 @dataclass(frozen=True)
 class Material:
-    """A material: linear albedo, light emitted (radiance relative to the sun's irradiance), physical properties for
-    the simulations (`density` in kg/m³, `hardness` 0 = removed at once, `granular`: falls and slides like sand)."""
+    """A material: linear albedo, light emitted (radiance relative to a white surface in full sun), physical properties
+    for the simulations (`density` in kg/m³, `hardness` 0 = removed at once, `granular`: falls and slides like sand,
+    `span`: how far it holds out sideways from a support, in voxels; `burns`: the material it becomes when it catches
+    fire, `ashes`: what it leaves when burnt out, "" = air)."""
 
     name: str
     albedo: tuple[float, float, float]
@@ -33,36 +35,51 @@ class Material:
     hardness: float = 1.0
     granular: bool = False
     transparent: bool = False
-    flammable: bool = False
+    span: int = 20
+    burns: str = ""
+    ashes: str = ""
+
+    @property
+    def flammable(self) -> bool:
+        return bool(self.burns)
+
+    @property
+    def burning(self) -> bool:
+        return self.name.startswith("burning")
 
 
 # Material number = index (0 is air); 256 at most (one byte per voxel)
 MATERIALS: list[Material] = [
     Material("air", (0.0, 0.0, 0.0), density=1.2, hardness=0.0),
-    Material("grass", (0.09, 0.17, 0.05), density=1400.0, hardness=0.4),
-    Material("dirt", (0.20, 0.14, 0.09), density=1500.0, hardness=0.4),
-    Material("stone", (0.36, 0.36, 0.38), density=2600.0, hardness=1.5),
+    Material("grass", (0.09, 0.17, 0.05), density=1400.0, hardness=0.4, span=6),
+    Material("dirt", (0.20, 0.14, 0.09), density=1500.0, hardness=0.4, span=6),
+    Material("stone", (0.36, 0.36, 0.38), density=2600.0, hardness=1.5, span=30),
     Material("sand", (0.46, 0.40, 0.29), density=1600.0, hardness=0.3, granular=True),
     Material("snow", (0.82, 0.85, 0.90), density=300.0, hardness=0.1, granular=True),
-    Material("wood", (0.13, 0.09, 0.06), density=700.0, hardness=0.8, flammable=True),
-    Material("leaves", (0.06, 0.14, 0.04), density=200.0, hardness=0.1, flammable=True),
-    Material("brick", (0.50, 0.19, 0.14), density=1900.0, hardness=1.2),
+    Material("wood", (0.13, 0.09, 0.06), density=700.0, hardness=0.8, span=60, burns="burning wood", ashes="charcoal"),
+    Material("leaves", (0.06, 0.14, 0.04), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
+    Material("brick", (0.50, 0.19, 0.14), density=1900.0, hardness=1.2, span=30),
     Material("gravel", (0.42, 0.40, 0.37), density=1800.0, hardness=0.4, granular=True),
-    Material("clay", (0.52, 0.44, 0.38), density=1800.0, hardness=0.5),
-    Material("coal ore", (0.16, 0.16, 0.17), density=2200.0, hardness=1.6),
-    Material("iron ore", (0.47, 0.36, 0.30), density=3500.0, hardness=1.8),
-    Material("gold ore", (0.68, 0.55, 0.22), density=4000.0, hardness=1.8),
-    Material("granite", (0.48, 0.42, 0.40), density=2700.0, hardness=2.0),
-    Material("basalt", (0.18, 0.18, 0.19), density=2900.0, hardness=2.0),
-    Material("glass", (0.85, 0.90, 0.92), density=2500.0, hardness=0.3, transparent=True),
-    Material("lamp", (0.95, 0.85, 0.60), emission=0.8, density=2000.0, hardness=0.3),
-    Material("lava", (0.80, 0.25, 0.05), emission=2.0, density=3100.0, hardness=0.0),
-    Material("planks", (0.48, 0.34, 0.20), density=600.0, hardness=0.6, flammable=True),
-    Material("cobblestone", (0.33, 0.33, 0.34), density=2400.0, hardness=1.3),
-    Material("ice", (0.70, 0.80, 0.90), density=917.0, hardness=0.6, transparent=True),
-    Material("pine needles", (0.04, 0.10, 0.05), density=200.0, hardness=0.1, flammable=True),
-    Material("dry grass", (0.26, 0.24, 0.10), density=1400.0, hardness=0.4, flammable=True),
-    Material("moss", (0.15, 0.30, 0.10), density=1200.0, hardness=0.3),
+    Material("clay", (0.52, 0.44, 0.38), density=1800.0, hardness=0.5, span=8),
+    Material("coal ore", (0.16, 0.16, 0.17), density=2200.0, hardness=1.6, span=30),
+    Material("iron ore", (0.47, 0.36, 0.30), density=3500.0, hardness=1.8, span=30),
+    Material("gold ore", (0.68, 0.55, 0.22), density=4000.0, hardness=1.8, span=30),
+    Material("granite", (0.48, 0.42, 0.40), density=2700.0, hardness=2.0, span=40),
+    Material("basalt", (0.18, 0.18, 0.19), density=2900.0, hardness=2.0, span=40),
+    Material("glass", (0.85, 0.90, 0.92), density=2500.0, hardness=0.3, transparent=True, span=15),
+    Material("lamp", (0.95, 0.85, 0.60), emission=0.8, density=2000.0, hardness=0.3, span=10),
+    Material("lava", (0.80, 0.25, 0.05), emission=2.0, density=3100.0, hardness=0.0, span=4),
+    Material("planks", (0.48, 0.34, 0.20), density=600.0, hardness=0.6, span=40, burns="burning wood", ashes="charcoal"),
+    Material("cobblestone", (0.33, 0.33, 0.34), density=2400.0, hardness=1.3, span=30),
+    Material("ice", (0.70, 0.80, 0.90), density=917.0, hardness=0.6, transparent=True, span=15),
+    Material("pine needles", (0.04, 0.10, 0.05), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
+    Material("dry grass", (0.26, 0.24, 0.10), density=1400.0, hardness=0.4, span=6, burns="burning grass", ashes="ash"),
+    Material("moss", (0.15, 0.30, 0.10), density=1200.0, hardness=0.3, span=6),
+    Material("ash", (0.20, 0.19, 0.18), density=500.0, hardness=0.05, granular=True),
+    Material("charcoal", (0.035, 0.03, 0.03), density=400.0, hardness=0.3, span=15),
+    Material("burning wood", (0.10, 0.03, 0.01), emission=1.6, density=600.0, hardness=0.3, span=40, ashes="charcoal"),
+    Material("burning leaves", (0.12, 0.05, 0.01), emission=2.2, density=150.0, hardness=0.05, span=45),
+    Material("burning grass", (0.12, 0.06, 0.02), emission=1.4, density=1200.0, hardness=0.3, span=6, ashes="ash"),
 ]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
 
@@ -92,6 +109,9 @@ class VoxelConfig:
     headroom: float = 0.5  # extra stored bricks for edits, as a share of the generated ones
 
 
+EMISSION = 6.0  # radiance of an emission of 1: a white surface in the noon sun (irradiance ≈ 19)
+
+
 class VoxelWorld:
     """A voxel world on the GPU: `generate`, `edit_sphere`, `probe`, `render`, `save` / `load`, `undo`."""
 
@@ -107,6 +127,9 @@ class VoxelWorld:
         self._palette = upload_f32(palette(), device=device)
         self.undo_stack: list = []
         self.redo_stack: list = []
+        self.water = None  # a `VoxelWater` riding on this world (told of every edit)
+        self.physics = None  # a `VoxelPhysics` (sand, collapses, fire), told of every edit
+        self.time = 0.0  # seconds of play, for what flickers
         if generate:
             self.generate()
 
@@ -233,7 +256,14 @@ class VoxelWorld:
         words = int(span[0] * 8 * span[1] * 8 * span[2] * 2)
         centre4 = np.array([*c, r], dtype=np.float32)
         self.mat = vox_edit_sphere(np.zeros(words, np.int32), self.index, lo, span, self.dims, centre4, int(material), out=self.mat, device=dev)
+        self._changed(lo, span)
         return self.stored - before
+
+    def _changed(self, lo=None, span=None) -> None:
+        if self.water is not None:
+            self.water.ground_changed()
+        if self.physics is not None and lo is not None:
+            self.physics.activate_bricks(lo, span)
 
     # ── Undo, save ──
 
@@ -256,6 +286,7 @@ class VoxelWorld:
         lo, span, saved, words = src.pop()
         self._snapshot(lo, span, dst)
         self.index, self.mat = vox_restore(saved, words, lo, span, self.dims, out=(self.index, self.mat), device=self.device)
+        self._changed(lo, span)
         return True
 
     def undo(self) -> bool:
@@ -270,9 +301,13 @@ class VoxelWorld:
         import json
         from dataclasses import asdict
 
+        extra = {}
+        if self.water is not None:
+            extra["water"] = self.water.h.numpy().astype(np.float32)
+            extra["water_ground"] = np.round(self.water.ground.numpy() / self.config.voxel).astype(np.int16)
         np.savez_compressed(
             path, config=json.dumps(asdict(self.config)), index=self.index.numpy(), mat=self.mat.numpy()[: self.stored * 128],
-            stored=self.stored, heightmap=self.heightmap.astype(np.float32), biome=self.biome.astype(np.int8),
+            stored=self.stored, heightmap=self.heightmap.astype(np.float32), biome=self.biome.astype(np.int8), **extra,
         )  # fmt: skip
 
     @classmethod
@@ -290,6 +325,12 @@ class VoxelWorld:
             w._counter = upload_i32(np.array([w.stored], np.int32), device=device)
             w.heightmap, w.biome = d["heightmap"].astype(np.float64), d["biome"].astype(np.int32)
             w.tree_count = 0
+            water = d["water"].astype(np.float32) if "water" in d else None
+            ground = d["water_ground"].astype(np.float32) * w.config.voxel if "water_ground" in d else None
+        if water is not None:
+            from .voxwater import VoxelWater
+
+            VoxelWater(w, depth=water, ground=ground)
         return w
 
     # ── Queries ──
@@ -312,9 +353,10 @@ class VoxelWorld:
             light["ground"] = None
         # Light sent back by the terrain around (mean albedo ≈ 0.25), not by the dark ground of the sky model
         ground = 0.25 * (light["irradiance"] * max(light["dir"][2], 0.0) + math.pi * light["down"]) / math.pi
-        prm = np.zeros(32, dtype=np.float32)
+        prm = np.zeros(48, dtype=np.float32)
         prm[0:3] = self.dims
         prm[3] = self.config.voxel
+        prm[32], prm[33] = self.time, EMISSION
         prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], light["down"], ground
         prm[16], prm[17], prm[18] = haze, 3000.0, light["sky_scale"]
         prm[19:22], prm[22] = light["night_sky"], light["night"]
@@ -326,6 +368,18 @@ class VoxelWorld:
             tpl, self.index, self.mat, self._palette, sky._sky, upload_f32(np.asarray(cam, np.float32), device=self.device),
             upload_f32(prm, device=self.device), device=self.device,
         )  # fmt: skip
+
+
+def rules() -> np.ndarray:
+    """`(256, 4)` int32: kind (0 air, 1 solid, 2 granular, 3 burning), span, material when it catches fire (0: never),
+    material left when burnt out (0: air) — the table of `kernels/kvoxsim.py`."""
+    r = np.zeros((256, 4), dtype=np.int32)
+    for i, m in enumerate(MATERIALS[1:], start=1):
+        r[i, 0] = 3 if m.burning else 2 if m.granular else 1
+        r[i, 1] = m.span
+        r[i, 2] = MATERIAL_INDEX[m.burns] if m.burns else 0
+        r[i, 3] = MATERIAL_INDEX[m.ashes] if m.ashes else 0
+    return r
 
 
 def palette() -> np.ndarray:

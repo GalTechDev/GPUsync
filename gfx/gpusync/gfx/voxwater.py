@@ -1,0 +1,182 @@
+"""Water of a voxel world: a layer that flows over the terrain, spray, and a smooth optical surface (not voxels).
+
+    water = VoxelWater(world)            # lakes filled up to the sea level of the world
+    water.step(dt)                       # flows (a few sub-steps), particles
+    water.pour(origin, direction, dt)    # a stream of water (adds water where it lands)
+    r, g, b, dist = water.render(world_image, dist, sky, cam, light)
+
+The layer is a depth per column of voxels on the GPU (`kernels/kvoxwater.py`); edits of the terrain update the ground
+under it (`world.edit_sphere` calls `ground_changed`), so a dug trench fills from the lake next to it."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from .kernels.k3d import upload_f32, upload_i32
+from .kernels.kvoxwater import vw_depth, vw_emit, vw_flux, vw_ground, vw_particles, vw_probe, vw_render, vw_spawn, vw_splat, vw_surface, vw_tiles
+from .procedural import sky_light
+
+TILE = 16
+WET = 0.004  # depth (m) below which a cell counts as dry
+
+
+class VoxelWater:
+    """Shallow water over a `VoxelWorld`, one cell per column of voxels."""
+
+    def __init__(self, world, *, particles: int = 1 << 15, fill: bool = True, depth: np.ndarray | None = None,
+                 ground: np.ndarray | None = None) -> None:
+        self.world, self.device = world, world.device
+        cfg = world.config
+        self.cell = cfg.voxel
+        self.shape = (cfg.ny, cfg.nx)
+        if particles & (particles - 1):
+            raise ValueError("VoxelWater: the particle pool must be a power of two")
+        self.pool = particles
+        self.time = 0.0
+        self.frame = 0
+        self.damping = 0.9995
+        self.max_dt = 1.0 / 120.0
+        # Optics: extinction (1/m) of a clear lake, a little green; albedo of the water body
+        self.extinction = np.array([0.42, 0.10, 0.075])
+        self.colour = np.array([0.010, 0.045, 0.050])
+        self.ripples, self.caustics, self.foam = 1.0, 0.8, 1.0
+        dev, shape = self.device, self.shape
+        zero = np.zeros(shape, np.float32)
+        if ground is not None:
+            self.ground = upload_f32(np.asarray(ground, np.float32), device=dev)
+        else:
+            self.ground = vw_ground(zero, world.index, world.mat, world.dims, zero, zero, self._ground_prm(full=True), device=dev)
+        if depth is None:
+            g = self.ground.numpy()
+            depth = np.maximum(cfg.sea_level - g, 0.0).astype(np.float32) if fill else zero
+            self.ground = upload_f32(g, device=dev)
+        self.h = upload_f32(np.asarray(depth, np.float32), device=dev)
+        self.flux = tuple(upload_f32(zero, device=dev) for _ in range(4))
+        self.vx = self.vy = upload_f32(zero, device=dev)
+        self.state = upload_f32(np.zeros((particles, 8), np.float32), device=dev)
+        self.counter = upload_i32(np.zeros(1, np.int32), device=dev)
+        self._pending: list[np.ndarray] = []
+        self._surface = None
+        world.water = self
+
+    def _ground_prm(self, full: bool) -> np.ndarray:
+        return np.array([self.cell, 1.0 if full else 0.0, 2.0, 0.0], np.float32)
+
+    # ── Terrain ──
+
+    def ground_changed(self) -> None:
+        """The voxels changed: recompute the ground under the water (the water stays, and flows into new holes)."""
+        w = self.world
+        self.ground = vw_ground(self.ground, w.index, w.mat, w.dims, self.ground, self.h, self._ground_prm(full=False), device=self.device)
+        self._surface = None
+
+    @property
+    def volume(self) -> float:
+        """Water in the layer (m³; reads the GPU)."""
+        return float(self.h.numpy().astype(np.float64).sum() * self.cell * self.cell)
+
+    # ── Sources ──
+
+    def pour(self, origin, direction, dt: float, *, rate: float = 0.05, speed: float = 4.0) -> None:
+        """A stream of water from `origin` along `direction` for `dt` s: `rate` m³/s, carried by particles."""
+        rng = np.random.default_rng(self.frame * 31 + 7)
+        n = max(int(dt * 900), 1)
+        d = np.asarray(direction, np.float64)
+        d = d / (np.linalg.norm(d) + 1e-9)
+        rows = np.zeros((n, 8), np.float32)
+        rows[:, 0:3] = np.asarray(origin) + d * rng.uniform(0.0, speed * dt, (n, 1))
+        rows[:, 3:6] = d * speed + rng.normal(0.0, 0.25, (n, 3))
+        rows[:, 6] = 4.0
+        rows[:, 7] = rate * dt / n
+        self._pending.append(rows)
+
+    def splash(self, position, strength: float = 1.0, *, count: int = 120) -> None:
+        """Spray thrown up around `position` (a body falling into the water), without volume."""
+        rng = np.random.default_rng(self.frame * 17 + 3)
+        a = rng.uniform(0.0, 2.0 * math.pi, count)
+        s = rng.uniform(0.3, 1.0, count) * strength
+        rows = np.zeros((count, 8), np.float32)
+        rows[:, 0] = position[0] + 0.25 * np.cos(a)
+        rows[:, 1] = position[1] + 0.25 * np.sin(a)
+        rows[:, 2] = position[2] + 0.02
+        rows[:, 3] = 1.2 * s * np.cos(a)
+        rows[:, 4] = 1.2 * s * np.sin(a)
+        rows[:, 5] = rng.uniform(1.5, 3.5, count) * strength
+        rows[:, 6] = 2.0
+        self._pending.append(rows)
+
+    def depth_at(self, x: float, y: float) -> tuple[float, float]:
+        """`(depth, surface level)` (m) at `(x, y)`, read on the GPU (for the player), one call late."""
+        i = min(max(int(x / self.cell), 0), self.shape[1] - 1)
+        j = min(max(int(y / self.cell), 0), self.shape[0] - 1)
+        # Read one frame late: waiting for this frame's result would stall the GPU pipeline
+        fresh = vw_probe(np.zeros(2, np.float32), self.h, self.ground, np.array([i, j], np.int32), device=self.device)
+        last, self._probe = getattr(self, "_probe", None), fresh
+        h, g = (last if last is not None else fresh).numpy()
+        return float(h), float(g + h)
+
+    # ── Simulation ──
+
+    def step(self, dt: float) -> None:
+        """Advances the water by `dt` s (sub-steps of at most `max_dt`)."""
+        dev, w = self.device, self.world
+        # A long frame (a hitch) is simulated in slow motion rather than with unstable steps
+        dt = min(dt, 4 * self.max_dt)
+        n = max(1, int(math.ceil(dt / self.max_dt - 1e-6)))
+        sub = dt / n
+        prm = np.array([sub, 9.81, self.cell, self.damping, 1.0, WET, 0.0, 0.0], np.float32)
+        # Particles: they land (their volume goes into `dv`), then the new ones are put in
+        pprm = np.array([dt, self.cell, w.config.voxel, 9.81, 0.4, WET, 0.0, 0.0], np.float32)
+        srf = self.surface
+        self.state, dv = vw_particles(self.state, self.h, self.ground, srf, w.index, w.mat, w.dims, pprm, device=dev)
+        if self._pending:
+            rows = np.concatenate(self._pending).astype(np.float32)
+            self._pending.clear()
+            self.state, self.counter = vw_emit(rows, self.pool, out=(self.state, self.counter), device=dev)
+        for k in range(n):
+            prm[4] = 1.0 if k == 0 else 0.0
+            self.flux = vw_flux(self.h, self.ground, *self.flux, prm, device=dev)
+            self.h, self.vx, self.vy = vw_depth(self.h, *self.flux, dv, prm, device=dev)
+        sprm = np.array([self.cell, (self.frame * 977 + 13) & 0xFFFFFF, 0.35, 40.0, self.pool, WET, 0.0, 0.0], np.float32)
+        self.state, self.counter = vw_spawn(self.h, self.ground, *self.flux, sprm, out=(self.state, self.counter), device=dev)
+        self.time += dt
+        self.frame += 1
+        self._surface = None
+
+    @property
+    def surface(self):
+        if self._surface is None:
+            prm = np.array([0, 0, 0, 0, 0, WET, 0, 0], np.float32)
+            srf = vw_surface(self.h, self.ground, prm, device=self.device)
+            ty, tx = -(-self.shape[0] // TILE), -(-self.shape[1] // TILE)
+            tiles = vw_tiles(np.zeros((ty, tx), np.float32), srf, TILE, device=self.device)
+            self._surface = (srf, tiles)
+        return self._surface[0]
+
+    # ── Rendering ──
+
+    def render(self, image, dist, sky, cam: np.ndarray, light: dict | None = None, *, haze: float = 3000.0) -> tuple:
+        """`(r, g, b, distance)`: the image of the terrain with the water and its spray over it."""
+        dev = self.device
+        r, g, b = image
+        if light is None:
+            sun, e_sun, down, _ = sky_light(sky)
+            light = {"dir": sun, "irradiance": e_sun, "down": down, "sky_scale": 1.0, "night_sky": np.zeros(3)}
+        self.surface
+        srf, tiles = self._surface
+        cam_gpu = upload_f32(np.asarray(cam, np.float32), device=dev)
+        hh, ww = dist.shape
+        # Spray drawn at half resolution (soft blobs; half the memory to clear each frame, a quarter)
+        half = getattr(self, "_half", None)
+        if half is None or half.shape != (hh // 2, ww // 2):
+            self._half = half = np.zeros((hh // 2, ww // 2), np.float32)
+        zb, cover = vw_splat(self.state, half, cam_gpu, np.array([0.035, 0, 0, 0], np.float32), device=dev)
+        prm = np.zeros(48, np.float32)
+        prm[0], prm[1], prm[2], prm[3] = self.cell, TILE, WET, self.time % 3600.0
+        prm[4:7], prm[7:10], prm[10:13] = light["dir"], light["irradiance"], light["down"]
+        prm[13], prm[14], prm[15:18] = haze, light["sky_scale"], light["night_sky"]
+        prm[18:21], prm[21:24] = self.extinction, self.colour
+        prm[24], prm[25], prm[26], prm[27], prm[28] = self.ripples, 400.0, self.caustics, self.foam, 1.0
+        return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, sky._sky, cam_gpu, upload_f32(prm, device=dev), device=dev)

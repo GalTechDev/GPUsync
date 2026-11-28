@@ -1,0 +1,881 @@
+"""Water of a voxel world, on the GPU: a shallow-water layer over the terrain, spray particles, and the optics of a
+smooth surface.
+
+The water is a depth `h` per column of voxels (`ny × nx`, one cell per voxel column) resting on the ground `g` (top
+of the highest voxel that stops water; trunks and foliage let it through). It flows by the virtual pipe model
+(O'Brien & Hodgins 1995, Mei et al. 2007): each cell keeps four outflows, driven by the difference of water level with
+its neighbours. Falls over a ledge and poured water are particles (`vw_particles`), which give their volume back to
+the layer where they land. The surface is drawn smooth (bilinear between cells), with ripples, Fresnel reflection of
+the sky and the sun, refraction toward the terrain already rendered, absorption, caustics and foam."""
+
+import gpusync as gs
+
+# Materials water flows through: air, wood (trunks), leaves, pine needles
+WOOD, LEAVES, PINE = 6, 7, 22
+
+
+@gs.kernel
+def vw_ground(
+    tpl: gs.f32["ny", "nx"],
+    index: gs.i32["nb"],
+    mat: gs.u32["words"],
+    dims: gs.i32["c3"],
+    ground: gs.f32["ny", "nx"],
+    depth: gs.f32["ny", "nx"],
+    prm: gs.f32["c4"],
+) -> gs.f32["ny", "nx"]:
+    """Ground under the water (m): top of the highest voxel that stops water, below a reference height. `prm`: 0 voxel
+    size (m), 1 full (1: from the top of the world, at generation; 0: from the water level or the former ground, plus
+    2 metres of margin: a bridge over a lake is not its bottom)."""
+    j, i = gs.index()
+    vs = prm[0]
+    nzv = dims[2] * 8
+    top = nzv
+    if prm[1] < 0.5:
+        top = gs.min(int((ground[j, i] + depth[j, i] + prm[2]) / vs) + 1, nzv)
+    z = top - 1
+    found = 0
+    for it in range(600):
+        if z < 0 or found != 0:
+            break
+        b = ((z >> 3) * dims[1] + (j >> 3)) * dims[0] + (i >> 3)
+        v = index[b]
+        if v == -1:
+            z = (z >> 3) * 8 - 1
+        elif v <= -2:
+            m = -2 - v
+            if m != WOOD and m != LEAVES and m != PINE:
+                found = 1
+            else:
+                z = (z >> 3) * 8 - 1
+        else:
+            word = mat[v * 128 + ((z & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
+            m = int((word >> gs.u32((z & 3) * 8)) & gs.u32(255))
+            if m != 0 and m != WOOD and m != LEAVES and m != PINE:
+                found = 1
+            else:
+                z -= 1
+    return float(z + 1) * vs if found != 0 else 0.0
+
+
+@gs.kernel
+def vw_flux(
+    h: gs.f32["ny", "nx"],
+    g: gs.f32["ny", "nx"],
+    fl: gs.f32["ny", "nx"],
+    fr: gs.f32["ny", "nx"],
+    fd: gs.f32["ny", "nx"],
+    fu: gs.f32["ny", "nx"],
+    prm: gs.f32["c8"],
+) -> (gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"]):
+    """Outflows (m³/s) toward x-1, x+1, y-1, y+1: accelerated by the difference of level, scaled down so that a cell
+    never gives more than it holds. Walls at the edges of the world. `prm`: 0 time step, 1 gravity, 2 cell size,
+    3 damping per step."""
+    j, i = gs.index()
+    ny = h.shape[0]
+    nx = h.shape[1]
+    dt = prm[0]
+    l = prm[2]
+    k = dt * prm[1] * l
+    s = g[j, i] + h[j, i]
+    a = 0.0
+    b = 0.0
+    c = 0.0
+    d = 0.0
+    if i > 0:
+        a = gs.max(fl[j, i] * prm[3] + k * (s - g[j, i - 1] - h[j, i - 1]), 0.0)
+    if i < nx - 1:
+        b = gs.max(fr[j, i] * prm[3] + k * (s - g[j, i + 1] - h[j, i + 1]), 0.0)
+    if j > 0:
+        c = gs.max(fd[j, i] * prm[3] + k * (s - g[j - 1, i] - h[j - 1, i]), 0.0)
+    if j < ny - 1:
+        d = gs.max(fu[j, i] * prm[3] + k * (s - g[j + 1, i] - h[j + 1, i]), 0.0)
+    total = (a + b + c + d) * dt
+    scale = 1.0
+    if total > 0.0:
+        scale = gs.min(h[j, i] * l * l / total, 1.0)
+    return a * scale, b * scale, c * scale, d * scale
+
+
+@gs.kernel
+def vw_depth(
+    h: gs.f32["ny", "nx"],
+    fl: gs.f32["ny", "nx"],
+    fr: gs.f32["ny", "nx"],
+    fd: gs.f32["ny", "nx"],
+    fu: gs.f32["ny", "nx"],
+    dv: gs.f32["ny", "nx"],
+    prm: gs.f32["c8"],
+) -> (gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"]):
+    """New depth (inflows − outflows, plus the volume `dv` × `prm[4]` brought by particles) and the velocity of the
+    water (m/s, x and y). `prm`: 0 time step, 2 cell size, 4 share of `dv` to add."""
+    j, i = gs.index()
+    ny = h.shape[0]
+    nx = h.shape[1]
+    dt = prm[0]
+    l = prm[2]
+    inflow = 0.0
+    from_left = 0.0
+    from_right = 0.0
+    from_down = 0.0
+    from_up = 0.0
+    if i > 0:
+        from_left = fr[j, i - 1]
+    if i < nx - 1:
+        from_right = fl[j, i + 1]
+    if j > 0:
+        from_down = fu[j - 1, i]
+    if j < ny - 1:
+        from_up = fd[j + 1, i]
+    inflow = from_left + from_right + from_down + from_up
+    outflow = fl[j, i] + fr[j, i] + fd[j, i] + fu[j, i]
+    old = h[j, i]
+    nh = gs.max(old + dt * (inflow - outflow) / (l * l) + dv[j, i] * prm[4] / (l * l), 0.0)
+    mean = gs.max(0.5 * (old + nh), 0.02)
+    vx = 0.5 * (from_left - fl[j, i] + fr[j, i] - from_right) / (l * mean)
+    vy = 0.5 * (from_down - fd[j, i] + fu[j, i] - from_up) / (l * mean)
+    vx = gs.min(gs.max(vx, -6.0), 6.0)
+    vy = gs.min(gs.max(vy, -6.0), 6.0)
+    return nh, vx, vy
+
+
+@gs.kernel
+def vw_surface(h: gs.f32["ny", "nx"], g: gs.f32["ny", "nx"], prm: gs.f32["c8"]) -> gs.f32["ny", "nx"]:
+    """Level of the surface to draw (m): ground + depth where there is water (more than `prm[5]`); a dry cell next to
+    the water takes the highest level of its wet neighbours (the shore is then cut by the terrain, not by the grid);
+    -1e4 elsewhere."""
+    j, i = gs.index()
+    ny = h.shape[0]
+    nx = h.shape[1]
+    wet = prm[5]
+    s = -1e4
+    if h[j, i] > wet:
+        s = g[j, i] + h[j, i]
+    else:
+        for k in range(8):
+            oi = -1
+            oj = -1
+            if k == 1:
+                oi = 0
+            elif k == 2:
+                oi = 1
+            elif k == 3:
+                oj = 0
+            elif k == 4:
+                oi = 1
+                oj = 0
+            elif k == 5:
+                oj = 1
+            elif k == 6:
+                oi = 0
+                oj = 1
+            elif k == 7:
+                oi = 1
+                oj = 1
+            qi = i + oi
+            qj = j + oj
+            if qi >= 0 and qj >= 0 and qi < nx and qj < ny:
+                if h[qj, qi] > wet:
+                    s = gs.max(s, g[qj, qi] + h[qj, qi])
+        if s > -1e3:
+            # Never above the cell's own ground when that is lower (a pit beside the lake: no hanging lip)
+            s = gs.min(s, g[j, i])
+    return s
+
+
+@gs.kernel
+def vw_tiles(tpl: gs.f32["ty", "tx"], srf: gs.f32["ny", "nx"], size: gs.i32) -> gs.f32["ty", "tx"]:
+    """Highest surface of each tile of `size` × `size` cells, one more cell around (the surface between two cells
+    belongs to both): rays skip the tiles they pass over."""
+    j, i = gs.index()
+    ny = srf.shape[0]
+    nx = srf.shape[1]
+    top = -1e4
+    for b in range(18):
+        y = gs.min(gs.max(j * size + b - 1, 0), ny - 1)
+        for a in range(18):
+            x = gs.min(gs.max(i * size + a - 1, 0), nx - 1)
+            top = gs.max(top, srf[y, x])
+    return top
+
+
+@gs.kernel(grid=("n",))
+def vw_particles(
+    state: gs.f32["n", "c8"],
+    h: gs.f32["ny", "nx"],
+    g: gs.f32["ny", "nx"],
+    srf: gs.f32["ny", "nx"],
+    index: gs.i32["nb"],
+    mat: gs.u32["words"],
+    dims: gs.i32["c3"],
+    prm: gs.f32["c8"],
+    new: gs.Out[gs.f32["n", "c8"]],
+    dv: gs.Out[gs.f32["ny", "nx"]],
+):
+    """One step of the water particles (x, y, z, vx, vy, vz, life, volume): gravity, air drag; a particle that meets
+    the water or the ground gives its volume to the cell above which it was. `prm`: 0 time step, 1 cell size, 2 voxel
+    size, 3 gravity, 4 drag (1/s), 5 wet depth."""
+    p = gs.index()
+    life = state[p, 6]
+    if life > 0.0:
+        dt = prm[0]
+        l = prm[1]
+        vs = prm[2]
+        ny = h.shape[0]
+        nx = h.shape[1]
+        x = state[p, 0]
+        y = state[p, 1]
+        z = state[p, 2]
+        drag = gs.max(1.0 - prm[4] * dt, 0.0)
+        vx = state[p, 3] * drag
+        vy = state[p, 4] * drag
+        vz = (state[p, 5] - prm[3] * dt) * drag
+        oi = gs.min(gs.max(int(x / l), 0), nx - 1)
+        oj = gs.min(gs.max(int(y / l), 0), ny - 1)
+        x += vx * dt
+        y += vy * dt
+        z += vz * dt
+        life -= dt
+        landed = 0
+        ci = int(gs.floor(x / l))
+        cj = int(gs.floor(y / l))
+        if ci < 0 or cj < 0 or ci >= nx or cj >= ny:
+            landed = 1
+        else:
+            if h[cj, ci] > prm[5] and z < srf[cj, ci]:
+                landed = 1
+                oi = ci
+                oj = cj
+            elif z < g[cj, ci]:
+                landed = 1
+            else:
+                xi = int(gs.floor(x / vs))
+                yi = int(gs.floor(y / vs))
+                zi = int(gs.floor(z / vs))
+                if zi >= 0 and zi < dims[2] * 8:
+                    v = index[((zi >> 3) * dims[1] + (yi >> 3)) * dims[0] + (xi >> 3)]
+                    m = 0
+                    if v <= -2:
+                        m = -2 - v
+                    elif v >= 0:
+                        word = mat[v * 128 + ((zi & 7) >> 2) * 64 + (yi & 7) * 8 + (xi & 7)]
+                        m = int((word >> gs.u32((zi & 3) * 8)) & gs.u32(255))
+                    if m != 0 and m != WOOD and m != LEAVES and m != PINE:
+                        landed = 1
+        if landed == 0 and life <= 0.0:
+            landed = 1
+        if landed == 1 and state[p, 7] > 0.0:
+            gs.atomic_add(dv, (oj, oi), state[p, 7])
+        if landed != 0:
+            life = 0.0
+        gs.write(new, (p, 0), x)
+        gs.write(new, (p, 1), y)
+        gs.write(new, (p, 2), z)
+        gs.write(new, (p, 3), vx)
+        gs.write(new, (p, 4), vy)
+        gs.write(new, (p, 5), vz)
+        gs.write(new, (p, 6), life)
+        gs.write(new, (p, 7), state[p, 7])
+    else:
+        gs.write(new, (p, 6), 0.0)
+
+
+@gs.kernel(grid=("ny", "nx"))
+def vw_spawn(
+    h: gs.f32["ny", "nx"],
+    g: gs.f32["ny", "nx"],
+    fl: gs.f32["ny", "nx"],
+    fr: gs.f32["ny", "nx"],
+    fd: gs.f32["ny", "nx"],
+    fu: gs.f32["ny", "nx"],
+    prm: gs.f32["c8"],
+    new: gs.Out[gs.f32["np", "c8"]],
+    counter: gs.Out[gs.i32[1]],
+):
+    """Spray where water pours over a ledge (outflow toward a neighbour more than `prm[2]` lower): particles without
+    volume (the layer still carries the water), thrown with the flow. `prm`: 0 cell size, 1 frame seed, 2 least drop
+    (m), 3 particles per m³/s, 4 pool size, 5 wet depth."""
+    j, i = gs.index()
+    ny = h.shape[0]
+    nx = h.shape[1]
+    if h[j, i] > prm[5]:
+        l = prm[0]
+        for k in range(4):
+            f = fl[j, i]
+            oi = -1
+            oj = 0
+            if k == 1:
+                f = fr[j, i]
+                oi = 1
+            elif k == 2:
+                f = fd[j, i]
+                oi = 0
+                oj = -1
+            elif k == 3:
+                f = fu[j, i]
+                oi = 0
+                oj = 1
+            qi = i + oi
+            qj = j + oj
+            if f > 1e-5 and qi >= 0 and qj >= 0 and qi < nx and qj < ny:
+                drop = g[j, i] + h[j, i] - g[qj, qi] - h[qj, qi]
+                if drop > prm[2]:
+                    hs = gs.u32(i * 7919 + k) * gs.u32(2654435761) ^ gs.u32(j) * gs.u32(2246822519) ^ gs.u32(int(prm[1]))
+                    hs = (hs ^ (hs >> gs.u32(15))) * gs.u32(2246822519)
+                    hs = hs ^ (hs >> gs.u32(13))
+                    chance = float(hs & gs.u32(65535)) / 65536.0
+                    if chance < gs.min(f * prm[3], 0.6):
+                        ticket = gs.atomic_add(counter, 0, 1)
+                        slot = ticket & (int(prm[4]) - 1)
+                        r1 = float((hs >> gs.u32(16)) & gs.u32(255)) / 255.0 - 0.5
+                        r2 = float((hs >> gs.u32(24)) & gs.u32(255)) / 255.0 - 0.5
+                        speed = f / (l * gs.max(h[j, i], 0.02))
+                        speed = gs.min(gs.max(speed, 0.3), 4.0)
+                        gs.write(new, (slot, 0), (float(i) + 0.5 + 0.5 * float(oi) + r1 * float(1 - gs.abs(oi))) * l)
+                        gs.write(new, (slot, 1), (float(j) + 0.5 + 0.5 * float(oj) + r2 * float(1 - gs.abs(oj))) * l)
+                        gs.write(new, (slot, 2), g[j, i] + h[j, i] - 0.01)
+                        gs.write(new, (slot, 3), float(oi) * speed + r2 * 0.4)
+                        gs.write(new, (slot, 4), float(oj) * speed + r1 * 0.4)
+                        gs.write(new, (slot, 5), 0.3 * r1)
+                        gs.write(new, (slot, 6), 3.0)
+                        gs.write(new, (slot, 7), 0.0)
+
+
+@gs.kernel(grid=("m",))
+def vw_emit(rows: gs.f32["m", "c8"], pool: gs.i32, new: gs.Out[gs.f32["np", "c8"]], counter: gs.Out[gs.i32[1]]):
+    """Particles made on the CPU (poured water, splashes), put into the ring of the pool."""
+    r = gs.index()
+    ticket = gs.atomic_add(counter, 0, 1)
+    slot = ticket & (pool - 1)
+    for c in range(8):
+        gs.write(new, (slot, c), rows[r, c])
+
+
+@gs.kernel(grid=("n",))
+def vw_splat(
+    state: gs.f32["n", "c8"],
+    tpl: gs.f32["h", "w"],
+    cam: gs.f32["c16"],
+    prm: gs.f32["c4"],
+    zb: gs.Out[gs.u32["h", "w"], 4294967295],
+    cover: gs.Out[gs.f32["h", "w"]],
+):
+    """Particles drawn as small soft discs: nearest distance (mm) and coverage per pixel. `prm`: 0 size of a drop
+    cluster (m)."""
+    p = gs.index()
+    if state[p, 6] > 0.0:
+        hh = tpl.shape[0]
+        ww = tpl.shape[1]
+        rx = state[p, 0] - cam[0]
+        ry = state[p, 1] - cam[1]
+        rz = state[p, 2] - cam[2]
+        zf = rx * cam[3] + ry * cam[4] + rz * cam[5]
+        if zf > 0.1:
+            sx = (rx * cam[6] + ry * cam[7] + rz * cam[8]) / zf
+            sy = (rx * cam[9] + ry * cam[10] + rz * cam[11]) / zf
+            aspect = float(ww) / float(hh)
+            fx = (sx / (aspect * cam[12]) + 1.0) * 0.5 * float(ww)
+            fy = (1.0 - sy / cam[12]) * 0.5 * float(hh)
+            rad = prm[0] / (zf * cam[12]) * 0.5 * float(hh)
+            rad = gs.min(gs.max(rad, 0.7), 3.0)
+            dist = gs.sqrt(rx * rx + ry * ry + rz * rz)
+            mm = gs.u32(int(dist * 1000.0))
+            fade = gs.min(state[p, 6] * 2.0, 1.0)
+            for b in range(7):
+                y = int(fy) + b - 3
+                for a in range(7):
+                    x = int(fx) + a - 3
+                    if x >= 0 and y >= 0 and x < ww and y < hh:
+                        ex = float(x) + 0.5 - fx
+                        ey = float(y) + 0.5 - fy
+                        d2 = (ex * ex + ey * ey) / (rad * rad)
+                        if d2 < 1.0:
+                            gs.atomic_min(zb, (y, x), mm)
+                            gs.atomic_add(cover, (y, x), (1.0 - d2) * fade)
+
+
+@gs.kernel
+def vw_render(
+    r: gs.f32["h", "w"],
+    g: gs.f32["h", "w"],
+    b: gs.f32["h", "w"],
+    dist: gs.f32["h", "w"],
+    srf: gs.f32["ny", "nx"],
+    tiles: gs.f32["ty", "tx"],
+    depth: gs.f32["ny", "nx"],
+    velx: gs.f32["ny", "nx"],
+    vely: gs.f32["ny", "nx"],
+    zb: gs.u32["zh", "zw"],
+    cover: gs.f32["zh", "zw"],
+    sky: gs.f32["sr", "sc", "c3"],
+    cam: gs.f32["c16"],
+    prm: gs.f32["c48"],
+) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"]):
+    """The image with the water: radiance (RGB) and distance (m) of what each pixel sees first.
+
+    The view ray marches the surface (tiles skipped when the ray passes above them, then cell by cell) to its first
+    crossing, from above, or from below when the camera is under water. At the crossing: normal of the smooth surface
+    and of the ripples, Fresnel reflection of the sky and of the sun, refraction toward the terrain image (offset by
+    the normal), absorption and scattering by the water on the way, caustics on the bottom, foam on the shallows and
+    the fast water; spray on top. `prm`: 0 cell size (m), 1 tile size (cells), 2 wet depth, 3 time (s), 4-6 direction of
+    the main light, 7-9 its irradiance, 10-12 sky radiance from above, 13 haze distance, 14 scale of the sky table,
+    15-17 night sky, 18-20 extinction of the water (1/m, RGB), 21-23 albedo of the water body (scattering), 24 ripple
+    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1)."""
+    py, px = gs.index()
+    hh = r.shape[0]
+    ww = r.shape[1]
+    ny = srf.shape[0]
+    nx = srf.shape[1]
+    ntx = tiles.shape[1]
+    nty = tiles.shape[0]
+    l = prm[0]
+    tl = prm[1] * l
+    out_r = r[py, px]
+    out_g = g[py, px]
+    out_b = b[py, px]
+    scene = dist[py, px]
+    out_d = scene
+    ax = ((float(px) + 0.5) / float(ww) * 2.0 - 1.0) * float(ww) / float(hh) * cam[12]
+    ay = (1.0 - (float(py) + 0.5) / float(hh) * 2.0) * cam[12]
+    dx = cam[3] + cam[6] * ax + cam[9] * ay
+    dy = cam[4] + cam[7] * ax + cam[10] * ay
+    dz = cam[5] + cam[8] * ax + cam[11] * ay
+    dn = gs.sqrt(dx * dx + dy * dy + dz * dz)
+    dx = dx / dn
+    dy = dy / dn
+    dz = dz / dn
+    ox = cam[0]
+    oy = cam[1]
+    oz = cam[2]
+    # Camera under water?
+    under = 0
+    ci0 = int(gs.floor(ox / l))
+    cj0 = int(gs.floor(oy / l))
+    if ci0 >= 0 and cj0 >= 0 and ci0 < nx and cj0 < ny:
+        if depth[cj0, ci0] > prm[2]:
+            # Level of the drawn (bilinear) surface above the eye, as the march sees it
+            cu = gs.min(gs.max(ox / l - 0.5, 0.0), float(nx) - 1.001)
+            cv = gs.min(gs.max(oy / l - 0.5, 0.0), float(ny) - 1.001)
+            cu0 = int(cu)
+            cv0 = int(cv)
+            cfu = cu - float(cu0)
+            cfv = cv - float(cv0)
+            level = srf[cj0, ci0]
+            if srf[cv0, cu0] > -1e3 and srf[cv0, cu0 + 1] > -1e3 and srf[cv0 + 1, cu0] > -1e3 and srf[cv0 + 1, cu0 + 1] > -1e3:
+                level = (srf[cv0, cu0] * (1.0 - cfu) + srf[cv0, cu0 + 1] * cfu) * (1.0 - cfv) + (srf[cv0 + 1, cu0] * (1.0 - cfu) + srf[cv0 + 1, cu0 + 1] * cfu) * cfv
+            if oz < level:
+                under = 1
+    # Part of the ray over the grid of the water
+    t0 = 0.0
+    t1 = gs.min(scene, prm[25])
+    if under != 0:
+        t1 = gs.min(t1, 80.0)  # nothing is seen farther under water (blue transmission 0.25 %)
+    for a in range(2):
+        o = ox
+        d = dx
+        size = float(nx) * l
+        if a == 1:
+            o = oy
+            d = dy
+            size = float(ny) * l
+        if gs.abs(d) < 1e-7:
+            if o < 0.0 or o > size:
+                t1 = -1.0
+        else:
+            ta = (0.0 - o) / d
+            tb = (size - o) / d
+            t0 = gs.max(t0, gs.min(ta, tb))
+            t1 = gs.min(t1, gs.max(ta, tb))
+    hit = 0
+    tw = 1e30
+    gsx = 0.0
+    gsy = 0.0
+    edge = 0.0
+    if t1 > t0:
+        t = t0
+        for it in range(200):
+            if t >= t1 or hit != 0:
+                break
+            xm = ox + dx * (t + 1e-4)
+            ym = oy + dy * (t + 1e-4)
+            tx = gs.min(gs.max(int(gs.floor(xm / tl)), 0), ntx - 1)
+            ty = gs.min(gs.max(int(gs.floor(ym / tl)), 0), nty - 1)
+            ex = 1e30
+            ey = 1e30
+            if gs.abs(dx) > 1e-7:
+                ex = (float(tx + (1 if dx > 0.0 else 0)) * tl - ox) / dx
+            if gs.abs(dy) > 1e-7:
+                ey = (float(ty + (1 if dy > 0.0 else 0)) * tl - oy) / dy
+            te = gs.min(gs.min(ex, ey), t1)
+            te = gs.max(te, t + 1e-4)
+            zlow = gs.min(oz + dz * t, oz + dz * te)
+            if zlow <= tiles[ty, tx] or under != 0:
+                # Cell by cell: level of the ray minus level of the surface, sampled at each crossing of a cell edge
+                ta = t
+                fprev = 0.0
+                tprev = t
+                first = 1
+                for k in range(48):
+                    px_ = ox + dx * ta
+                    py_ = oy + dy * ta
+                    u = gs.min(gs.max(px_ / l - 0.5, 0.0), float(nx) - 1.001)
+                    v = gs.min(gs.max(py_ / l - 0.5, 0.0), float(ny) - 1.001)
+                    iu = int(u)
+                    iv = int(v)
+                    fu = u - float(iu)
+                    fv = v - float(iv)
+                    s00 = srf[iv, iu]
+                    s10 = srf[iv, iu + 1]
+                    s01 = srf[iv + 1, iu]
+                    s11 = srf[iv + 1, iu + 1]
+                    # Missing corners (no water) take the mean of the others: the patch stays continuous
+                    nval = 0.0
+                    sval = 0.0
+                    if s00 > -1e3:
+                        nval += 1.0
+                        sval += s00
+                    if s10 > -1e3:
+                        nval += 1.0
+                        sval += s10
+                    if s01 > -1e3:
+                        nval += 1.0
+                        sval += s01
+                    if s11 > -1e3:
+                        nval += 1.0
+                        sval += s11
+                    f = 1e9
+                    if nval > 0.0:
+                        mean = sval / nval
+                        s00 = s00 if s00 > -1e3 else mean
+                        s10 = s10 if s10 > -1e3 else mean
+                        s01 = s01 if s01 > -1e3 else mean
+                        s11 = s11 if s11 > -1e3 else mean
+                        sv = (s00 * (1.0 - fu) + s10 * fu) * (1.0 - fv) + (s01 * (1.0 - fu) + s11 * fu) * fv
+                        f = oz + dz * ta - sv
+                        gsx = ((1.0 - fv) * (s10 - s00) + fv * (s11 - s01)) / l
+                        gsy = ((1.0 - fu) * (s01 - s00) + fu * (s11 - s10)) / l
+                        edge = 4.0 - nval
+                    if first == 0:
+                        cross = 0
+                        if under == 0 and fprev > 0.0 and f <= 0.0:
+                            cross = 1
+                        if under != 0 and fprev < 0.0 and f >= 0.0:
+                            cross = 1
+                        if cross != 0:
+                            denom = fprev - f
+                            tw = ta
+                            if gs.abs(denom) > 1e-9:
+                                tw = tprev + (ta - tprev) * fprev / denom
+                            hit = 1
+                            break
+                    first = 0
+                    fprev = f
+                    tprev = ta
+                    if ta >= te:
+                        break
+                    # Next edge of a cell
+                    cx = ox + dx * (ta + 1e-4)
+                    cy = oy + dy * (ta + 1e-4)
+                    qx = 1e30
+                    qy = 1e30
+                    if gs.abs(dx) > 1e-7:
+                        qx = ((gs.floor(cx / l + 0.5) + (0.5 if dx > 0.0 else -0.5)) * l - ox) / dx
+                    if gs.abs(dy) > 1e-7:
+                        qy = ((gs.floor(cy / l + 0.5) + (0.5 if dy > 0.0 else -0.5)) * l - oy) / dy
+                    ta = gs.min(gs.max(gs.min(qx, qy), ta + 1e-4), te)
+            t = te
+    # Sky along the view (haze) and along the reflection, from the table
+    sky_vr = 0.0
+    sky_vg = 0.0
+    sky_vb = 0.0
+    sky_rr = 0.0
+    sky_rg = 0.0
+    sky_rb = 0.0
+    if hit != 0 or under != 0:
+        nrm_x = 0.0
+        nrm_y = 0.0
+        nrm_z = 1.0
+        hx = ox + dx * tw
+        hy = oy + dy * tw
+        hz = oz + dz * tw
+        bu = gs.min(gs.max(hx / l - 0.5, 0.0), float(nx) - 1.001)
+        bv = gs.min(gs.max(hy / l - 0.5, 0.0), float(ny) - 1.001)
+        bu0 = int(bu)
+        bv0 = int(bv)
+        bfu = bu - float(bu0)
+        bfv = bv - float(bv0)
+        wdepth = (depth[bv0, bu0] * (1.0 - bfu) + depth[bv0, bu0 + 1] * bfu) * (1.0 - bfv) + (depth[bv0 + 1, bu0] * (1.0 - bfu) + depth[bv0 + 1, bu0 + 1] * bfu) * bfv
+        wvx = (velx[bv0, bu0] * (1.0 - bfu) + velx[bv0, bu0 + 1] * bfu) * (1.0 - bfv) + (velx[bv0 + 1, bu0] * (1.0 - bfu) + velx[bv0 + 1, bu0 + 1] * bfu) * bfv
+        wvy = (vely[bv0, bu0] * (1.0 - bfu) + vely[bv0, bu0 + 1] * bfu) * (1.0 - bfv) + (vely[bv0 + 1, bu0] * (1.0 - bfu) + vely[bv0 + 1, bu0 + 1] * bfu) * bfv
+        # Flow map: two layers carried by the current over a cycle of 1.5 s, each restarting while the other is
+        # at full weight (the pattern moves with the water without stretching forever)
+        cyc = prm[3] / 1.5
+        pha = cyc - gs.floor(cyc)
+        phb = pha + 0.5 - gs.floor(pha + 0.5)
+        wla = 1.0 - gs.abs(2.0 * pha - 1.0)
+        pix = tw * 2.0 * cam[12] / float(hh)
+        speed = gs.sqrt(wvx * wvx + wvy * wvy)
+        if hit != 0:
+            # Ripples: four trains of short waves (gravity-capillary: celerity √(g / k)), carried by the current,
+            # stronger on fast water, fading with distance (no shimmer of the far lake)
+            rgx = 0.0
+            rgy = 0.0
+            for wv in range(10):
+                layer = wv // 5
+                lag = pha * 1.5 if layer == 0 else phb * 1.5
+                wgt = wla if layer == 0 else 1.0 - wla
+                kx = 9.0
+                ky = 3.0
+                if wv % 5 == 1:
+                    kx = -5.2
+                    ky = 11.4
+                elif wv % 5 == 2:
+                    kx = 17.0
+                    ky = -13.0
+                elif wv % 5 == 3:
+                    kx = -24.0
+                    ky = -19.0
+                elif wv % 5 == 4:
+                    kx = 4.1
+                    ky = -2.3
+                kk = gs.sqrt(kx * kx + ky * ky)
+                omega = gs.sqrt(9.81 * kk)
+                phase = kx * (hx - wvx * lag) + ky * (hy - wvy * lag) - omega * prm[3] + float(layer) * 1.7
+                # Fades out when a wave gets shorter than four pixels (no shimmer far away)
+                amp = 0.012 / kk * (1.0 + 2.5 * gs.min(speed, 2.0)) * wgt * gs.min(gs.max(6.2831853 / kk / (4.0 * pix), 0.0), 1.0)
+                rgx += amp * kx * gs.cos(phase)
+                rgy += amp * ky * gs.cos(phase)
+            fade = prm[24] * gs.min(wdepth / 0.05, 1.0)
+            nrm_x = -(gsx + rgx * fade)
+            nrm_y = -(gsy + rgy * fade)
+            nn = gs.sqrt(nrm_x * nrm_x + nrm_y * nrm_y + 1.0)
+            nrm_x = nrm_x / nn
+            nrm_y = nrm_y / nn
+            nrm_z = 1.0 / nn
+        cosv = -(dx * nrm_x + dy * nrm_y + dz * nrm_z)
+        if under != 0:
+            cosv = gs.abs(cosv)
+        cosv = gs.min(gs.max(cosv, 0.0), 1.0)
+        rx = dx + 2.0 * cosv * nrm_x
+        ry = dy + 2.0 * cosv * nrm_y
+        rz = gs.max(dz + 2.0 * cosv * nrm_z, 0.02)
+        window = 0.0
+        if under != 0:
+            # From below: the ray leaves into the air bent away from the normal (sin θa = 1.333 sin θw)
+            sin_a = 1.333 * gs.sqrt(gs.max(1.0 - cosv * cosv, 0.0))
+            if sin_a < 1.0:
+                cos_a = gs.sqrt(1.0 - sin_a * sin_a)
+                rx = (dx - cosv * nrm_x) * 1.333 + cos_a * nrm_x
+                ry = (dy - cosv * nrm_y) * 1.333 + cos_a * nrm_y
+                rz = gs.max((dz - cosv * nrm_z) * 1.333 + cos_a * nrm_z, 0.02)
+                # Transmission (1 − Fresnel), falling to nothing at the edge of the window
+                window = (1.0 - gs.pow(1.0 - cos_a, 5.0)) * gs.min((1.0 - sin_a) * 8.0, 1.0)
+        for q in range(2):
+            sx = dx
+            sy = dy
+            sz = gs.max(dz, 0.0)
+            if q == 1:
+                sx = rx
+                sy = ry
+                sz = rz
+            sn = gs.sqrt(sx * sx + sy * sy + sz * sz)
+            sel = gs.min(gs.sqrt(gs.max(sz / sn, 0.0)) * float(sky.shape[0] - 1), float(sky.shape[0]) - 1.001)
+            saz = (gs.atan2(sy, sx) / 6.2831853 + 0.5) * float(sky.shape[1]) - 0.5
+            srow = int(sel)
+            frw = sel - float(srow)
+            scol = int(gs.floor(saz))
+            fc = saz - float(scol)
+            c0 = ((scol % sky.shape[1]) + sky.shape[1]) % sky.shape[1]
+            c1 = (c0 + 1) % sky.shape[1]
+            cr = (sky[srow, c0, 0] * (1.0 - fc) + sky[srow, c1, 0] * fc) * (1.0 - frw) + (sky[srow + 1, c0, 0] * (1.0 - fc) + sky[srow + 1, c1, 0] * fc) * frw
+            cg = (sky[srow, c0, 1] * (1.0 - fc) + sky[srow, c1, 1] * fc) * (1.0 - frw) + (sky[srow + 1, c0, 1] * (1.0 - fc) + sky[srow + 1, c1, 1] * fc) * frw
+            cb = (sky[srow, c0, 2] * (1.0 - fc) + sky[srow, c1, 2] * fc) * (1.0 - frw) + (sky[srow + 1, c0, 2] * (1.0 - fc) + sky[srow + 1, c1, 2] * fc) * frw
+            if q == 0:
+                sky_vr = cr * prm[14] + prm[15]
+                sky_vg = cg * prm[14] + prm[16]
+                sky_vb = cb * prm[14] + prm[17]
+            else:
+                sky_rr = cr * prm[14] + prm[15]
+                sky_rg = cg * prm[14] + prm[16]
+                sky_rb = cb * prm[14] + prm[17]
+        # Light inside the water body: sun and sky scattered by the water (its own colour, seen in the depths)
+        lz = gs.max(prm[6], 0.0)
+        e_r = prm[7] * lz + 3.14159265 * prm[10]
+        e_g = prm[8] * lz + 3.14159265 * prm[11]
+        e_b = prm[9] * lz + 3.14159265 * prm[12]
+        deep_r = prm[21] * e_r / 3.14159265
+        deep_g = prm[22] * e_g / 3.14159265
+        deep_b = prm[23] * e_b / 3.14159265
+        if hit != 0 and under == 0:
+            # Fresnel (Schlick, water: F0 = 0.02)
+            fres = 0.02 + 0.98 * gs.pow(1.0 - cosv, 5.0)
+            # Refraction: the terrain image looked up beside the pixel, along the slope of the surface
+            push = gs.min(gs.max(scene - tw, 0.0), 1.5) * 0.25 * 0.5 * float(hh) / (gs.max(tw, 0.5) * cam[12])
+            # Bent toward the inside: against the tilt of the surface (zero on calm water)
+            ox_ = -(nrm_x * cam[6] + nrm_y * cam[7]) * push
+            oy_ = (nrm_x * cam[9] + nrm_y * cam[10]) * push
+            qxp = gs.min(gs.max(px + int(gs.min(gs.max(ox_, -40.0), 40.0)), 0), ww - 1)
+            qyp = gs.min(gs.max(py + int(gs.min(gs.max(oy_, -40.0), 40.0)), 0), hh - 1)
+            bottom = dist[qyp, qxp]
+            if bottom < tw + 0.02 or oz + dz * bottom > hz:
+                qxp = px
+                qyp = py
+                bottom = scene
+            path = gs.min(bottom - tw, 60.0)
+            if bottom > 1e29:
+                path = 60.0
+            # A wet bottom is darker (water fills the pores: less light scattered back)
+            under_r = r[qyp, qxp] * 0.7
+            under_g = g[qyp, qxp] * 0.7
+            under_b = b[qyp, qxp] * 0.72
+            # The light that lit the bottom came down through the water too
+            if bottom < 1e29:
+                wd0 = gs.max(hz - (oz + dz * bottom), 0.0) / gs.max(prm[6], 0.2)
+                under_r = under_r * gs.exp(-prm[18] * wd0)
+                under_g = under_g * gs.exp(-prm[19] * wd0)
+                under_b = under_b * gs.exp(-prm[20] * wd0)
+            # Caustics on the lit bottom: the light focused by the waves (iterated warp, a classic of real time)
+            if prm[26] > 0.0 and bottom < 1e29:
+                bx = ox + dx * bottom
+                by = oy + dy * bottom
+                wd = gs.max(hz - (oz + dz * bottom), 0.0)
+                # The pattern repeats every 1.1 m (its argument wraps on 2π, as the original)
+                cpx = 6.2831853 * (bx * 0.9 - gs.floor(bx * 0.9)) - 250.0
+                cpy = 6.2831853 * (by * 0.9 - gs.floor(by * 0.9)) - 250.0
+                ix_ = cpx
+                iy_ = cpy
+                cacc = 1.0
+                for n in range(4):
+                    tt = prm[3] * 0.6 * (1.0 - 3.5 / float(n + 1))
+                    nix = cpx + gs.cos(tt - ix_) + gs.sin(tt + iy_)
+                    niy = cpy + gs.sin(tt - iy_) + gs.cos(tt + ix_)
+                    ix_ = nix
+                    iy_ = niy
+                    qa = cpx / (gs.sin(ix_ + tt) / 0.005)
+                    qb = cpy / (gs.cos(iy_ + tt) / 0.005)
+                    cacc += 1.0 / gs.max(gs.sqrt(qa * qa + qb * qb), 1e-4)
+                cacc = cacc / 4.0
+                cl = gs.min(gs.pow(gs.abs(1.17 - gs.pow(cacc, 1.4)), 8.0), 2.0)
+                strength = prm[26] * gs.min(wd / 0.15, 1.0) * gs.exp(-wd / 3.0) * gs.min(lz * 3.0, 1.0)
+                gain = 1.0 + strength * (cl * 2.2 - 0.45)
+                under_r = under_r * gs.max(gain, 0.2)
+                under_g = under_g * gs.max(gain, 0.2)
+                under_b = under_b * gs.max(gain, 0.2)
+            tr_r = gs.exp(-prm[18] * path)
+            tr_g = gs.exp(-prm[19] * path)
+            tr_b = gs.exp(-prm[20] * path)
+            body_r = under_r * tr_r + deep_r * (1.0 - tr_r)
+            body_g = under_g * tr_g + deep_g * (1.0 - tr_g)
+            body_b = under_b * tr_b + deep_b * (1.0 - tr_b)
+            # Sun on the waves: normalised Blinn-Phong lobe, roughened by the ripples (its glint feeds the bloom)
+            lhx = prm[4] - dx
+            lhy = prm[5] - dy
+            lhz = prm[6] - dz
+            lhn = gs.sqrt(lhx * lhx + lhy * lhy + lhz * lhz)
+            ndh = gs.max((lhx * nrm_x + lhy * nrm_y + lhz * nrm_z) / lhn, 0.0)
+            ndl = gs.max(prm[4] * nrm_x + prm[5] * nrm_y + prm[6] * nrm_z, 0.0)
+            shine = 900.0 / (1.0 + tw / 30.0)
+            glint = (shine + 8.0) / 25.13274 * gs.pow(ndh, shine) * ndl * 0.25
+            col_r = body_r * (1.0 - fres) + (sky_rr + prm[7] * glint) * fres
+            col_g = body_g * (1.0 - fres) + (sky_rg + prm[8] * glint) * fres
+            col_b = body_b * (1.0 - fres) + (sky_rb + prm[9] * glint) * fres
+            # Foam on the shallows of the shore and on fast water, broken up by a moving noise
+            if prm[27] > 0.0:
+                nsum = 0.0
+                fxp = 0.0
+                fyp = 0.0
+                amp_n = 0.0
+                for o2 in range(6):
+                    if o2 % 3 == 0:
+                        lag2 = pha * 1.5 if o2 == 0 else phb * 1.5
+                        fxp = (hx - wvx * lag2) * 6.0 + float(o2) * 3.1
+                        fyp = (hy - wvy * lag2) * 6.0 - float(o2) * 1.3
+                        amp_n = 0.5 * (wla if o2 == 0 else 1.0 - wla)
+                    gxi = int(gs.floor(fxp))
+                    gyi = int(gs.floor(fyp))
+                    gfx_ = fxp - float(gxi)
+                    gfy_ = fyp - float(gyi)
+                    gfx_ = gfx_ * gfx_ * (3.0 - 2.0 * gfx_)
+                    gfy_ = gfy_ * gfy_ * (3.0 - 2.0 * gfy_)
+                    n00 = 0.0
+                    n10 = 0.0
+                    n01 = 0.0
+                    n11 = 0.0
+                    for cc in range(4):
+                        hq = gs.u32(gxi + cc % 2) * gs.u32(73856093) ^ gs.u32(gyi + cc // 2) * gs.u32(19349663) ^ gs.u32((o2 % 3) * 101)
+                        hq = (hq ^ (hq >> gs.u32(13))) * gs.u32(1274126177)
+                        val = float((hq >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                        if cc == 0:
+                            n00 = val
+                        elif cc == 1:
+                            n10 = val
+                        elif cc == 2:
+                            n01 = val
+                        else:
+                            n11 = val
+                    nsum += amp_n * ((n00 * (1.0 - gfx_) + n10 * gfx_) * (1.0 - gfy_) + (n01 * (1.0 - gfx_) + n11 * gfx_) * gfy_)
+                    fxp = fxp * 2.03 + 1.7
+                    fyp = fyp * 2.03 - 0.9
+                    amp_n = amp_n * 0.5
+                # Shore: the cells next to dry ground (missing corners of the surface patch), where waves break
+                shore = gs.min(edge, 1.0) * gs.min(gs.max(1.0 - wdepth / 0.12, 0.0), 1.0)
+                rush = gs.min(gs.max((speed - 1.2) / 2.0, 0.0), 1.0)
+                foam = gs.min(gs.max((gs.max(shore, rush) * 1.2 - (1.0 - nsum) * 1.2), 0.0), 1.0) * 0.8 * prm[27]
+                light_r = (prm[7] * ndl + 3.14159265 * prm[10]) * 0.75 / 3.14159265
+                light_g = (prm[8] * ndl + 3.14159265 * prm[11]) * 0.75 / 3.14159265
+                light_b = (prm[9] * ndl + 3.14159265 * prm[12]) * 0.75 / 3.14159265
+                col_r = col_r * (1.0 - foam) + light_r * foam
+                col_g = col_g * (1.0 - foam) + light_g * foam
+                col_b = col_b * (1.0 - foam) + light_b * foam
+            haze = gs.exp(-tw / prm[13])
+            out_r = col_r * haze + sky_vr * (1.0 - haze)
+            out_g = col_g * haze + sky_vg * (1.0 - haze)
+            out_b = col_b * haze + sky_vb * (1.0 - haze)
+            out_d = tw
+        else:
+            # Under water: the scene fades into the colour of the water; the surface seen from below shows the sky
+            # inside Snell's window (48.6°), the mirrored depths outside it
+            far = scene
+            if hit != 0:
+                far = tw
+            path = gs.min(far, 80.0)
+            tr_r = gs.exp(-prm[18] * path)
+            tr_g = gs.exp(-prm[19] * path)
+            tr_b = gs.exp(-prm[20] * path)
+            lvl = srf[gs.min(gs.max(cj0, 0), ny - 1), gs.min(gs.max(ci0, 0), nx - 1)]
+            wd1 = gs.max(lvl - (oz + dz * far), 0.0) / gs.max(prm[6], 0.2)
+            src_r = out_r * gs.exp(-prm[18] * wd1)
+            src_g = out_g * gs.exp(-prm[19] * wd1)
+            src_b = out_b * gs.exp(-prm[20] * wd1)
+            if hit != 0:
+                src_r = sky_rr * window + deep_r * (1.0 - window)
+                src_g = sky_rg * window + deep_g * (1.0 - window)
+                src_b = sky_rb * window + deep_b * (1.0 - window)
+                out_d = tw
+            out_r = src_r * tr_r + deep_r * (1.0 - tr_r)
+            out_g = src_g * tr_g + deep_g * (1.0 - tr_g)
+            out_b = src_b * tr_b + deep_b * (1.0 - tr_b)
+    # Spray in front of everything else
+    if prm[28] > 0.0:
+        zy = gs.min(py * zb.shape[0] // hh, zb.shape[0] - 1)
+        zx = gs.min(px * zb.shape[1] // ww, zb.shape[1] - 1)
+        zs = float(zb[zy, zx]) * 0.001
+        if zb[zy, zx] != gs.u32(4294967295) and zs < out_d:
+            alpha = gs.min(cover[zy, zx] * 0.55, 0.85)
+            lz2 = gs.max(prm[6], 0.0)
+            sp_r = (prm[7] * lz2 * 0.6 + 3.14159265 * prm[10]) * 0.6 / 3.14159265
+            sp_g = (prm[8] * lz2 * 0.6 + 3.14159265 * prm[11]) * 0.6 / 3.14159265
+            sp_b = (prm[9] * lz2 * 0.6 + 3.14159265 * prm[12]) * 0.6 / 3.14159265
+            out_r = out_r * (1.0 - alpha) + sp_r * alpha
+            out_g = out_g * (1.0 - alpha) + sp_g * alpha
+            out_b = out_b * (1.0 - alpha) + sp_b * alpha
+    return out_r, out_g, out_b, out_d
+
+
+@gs.kernel
+def vw_probe(tpl: gs.f32["c2"], h: gs.f32["ny", "nx"], g: gs.f32["ny", "nx"], cell: gs.i32["c2"]) -> gs.f32["c2"]:
+    """Depth and ground (m) of one cell: what the player stands in."""
+    k = gs.index()
+    i = gs.min(gs.max(cell[0], 0), h.shape[1] - 1)
+    j = gs.min(gs.max(cell[1], 0), h.shape[0] - 1)
+    return h[j, i] if k == 0 else g[j, i]
