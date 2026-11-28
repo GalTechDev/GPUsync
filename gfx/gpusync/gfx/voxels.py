@@ -138,6 +138,8 @@ MATERIALS += [
         ("snout", (0.42, 0.24, 0.24), (0.0, 0.0)),
     )
 ]
+# The outline of the build tool where it will act (drawn as free objects, glowing)
+MATERIALS += [Material("ghost", (0.40, 0.44, 0.50), emission=0.06, density=1.0, hardness=0.0)]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
 # Voxels that stop a body (not air, not plants)
 SOLID = np.array([i > 0 and not MATERIALS[i].passable for i in range(len(MATERIALS))] + [True] * (256 - len(MATERIALS)))
