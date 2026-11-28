@@ -120,28 +120,62 @@ class VoxelConfig:
 
     nx: int = 1024
     ny: int = 1024
-    nz: int = 256
+    nz: int = 384
     voxel: float = 0.1
-    seed: int = 5  # a world with a lake, plains, a forest and wooded mountains
-    sea_level: float = 7.0
-    base_height: float = 8.5
-    hills: float = 3.5  # amplitude of the hills
-    mountains: float = 9.0  # extra height of the ridged mountains
-    scale: float = 40.0  # horizontal size of the hills
-    continents: float = 180.0  # size of the large highs and lows
-    moisture_scale: float = 60.0  # size of the forests and dry areas
-    snow_line: float = 18.0
+    seed: int = 5
+    sea_level: float = 10.0
+    base_height: float = 12.0  # height of the land away from the coast
+    hills: float = 4.0  # amplitude of the hills
+    mountains: float = 20.0  # extra height of the mountain ranges
+    scale: float = 45.0  # horizontal size of the hills
+    continents: float = 700.0  # size of the land and the seas
+    moisture_scale: float = 260.0  # size of the forests and dry areas
+    snow_line: float = 28.0
+    climate: float = 550.0  # size of the warm and cold regions (deserts, taiga, tundra)
+    river_size: float = 380.0  # size of the network of rivers (0: none)
     dirt_depth: float = 0.6
     caves: float = 0.012  # threshold of the cave noise (larger: more caves)
     cave_scale: float = 6.0
     cave_depth: float = 1.5  # no cave closer to the surface
     trees: bool = True
     old_trees: bool = False  # the former lollipop trees instead of the grown ones (voxtrees.py)
-    erosion: int = 48  # batches of 4096 raindrops eroding the terrain (0: none)
-    rivers: int = 2  # streams carved from a spring on high ground down to the sea
-    origin: tuple = (0.0, 0.0)  # where its corner sits (m), for a world around another one
-    ramp: tuple | None = None  # (span, centre x, centre y) of the slope across the land (m); None: this world's
+    erosion: int = 0  # batches of 4096 raindrops eroding the terrain (0: none; the noise is eroded already)
+    rivers: int = 0  # streams traced from a spring down to the sea over this world's map (0: the rivers of the noise)
+    origin: tuple | None = None  # where its corner sits in the endless land (m); None: on the nearest dry land
+    ramp: tuple | None = None  # unused (the land has no slope across a world any more: it is endless)
     headroom: float = 0.5  # extra stored bricks for edits, as a share of the generated ones
+
+
+def find_land(cfg: VoxelConfig, *, device: str | None = None) -> tuple:
+    """Corner (m) of a world of `cfg`'s size on the land nearest to the middle of the endless land: inland (the ground
+    of its whole footprint at the height of the land or above), plains or forest under it, no river, no desert."""
+    vs = cfg.voxel
+    step = 4.0  # m between the samples of the search
+    n = 1024
+    prm = np.zeros(32, dtype=np.float32)
+    prm[3:12] = (cfg.seed, cfg.sea_level / vs, cfg.base_height / vs, cfg.hills / vs, cfg.mountains / vs, cfg.scale / vs,
+                 cfg.continents / vs, cfg.moisture_scale / vs, cfg.snow_line / vs)  # fmt: skip
+    prm[19] = 0.1 / vs
+    prm[20], prm[21] = cfg.river_size / vs, cfg.climate / vs
+    prm[16] = prm[17] = -n * step / 2 / vs
+    prm[18] = step / vs
+    h, b, _, _ = (a.numpy() for a in vox_columns(np.zeros((n, n), np.float32), prm, device=device))
+    inland = cfg.sea_level + (cfg.base_height - cfg.sea_level) * 0.9
+    good = (h * vs >= inland) & np.isin(b, (0, 1))
+    # The whole footprint good: a box sum over the integral image
+    fx, fy = max(int(np.ceil(cfg.nx * vs / step)), 1), max(int(np.ceil(cfg.ny * vs / step)), 1)
+    c = np.pad(good.astype(np.int32).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    box = c[fy:, fx:] - c[:-fy, fx:] - c[fy:, :-fx] + c[:-fy, :-fx]
+    jj, ii = np.nonzero(box == fx * fy)
+    half = np.array([cfg.nx, cfg.ny]) * vs / 2
+    if len(jj) == 0:
+        return (-half[0], -half[1])
+    # Corners of the footprints: the one nearest the middle
+    k = int(np.argmin((ii + fx / 2 - n / 2) ** 2 + (jj + fy / 2 - n / 2) ** 2))
+    x0, y0 = (ii[k] - n / 2) * step, (jj[k] - n / 2) * step
+    # Whole bricks: the world's bricks fall on the grid of bricks of the land
+    snap = 8 * vs
+    return (float(np.ceil(x0 / snap) * snap), float(np.ceil(y0 / snap) * snap))
 
 
 EMISSION = 6.0  # radiance of an emission of 1: a white surface in the noon sun (irradiance ≈ 19)
@@ -151,7 +185,12 @@ class VoxelWorld:
     """A voxel world on the GPU: `generate`, `edit_sphere`, `probe`, `render`, `save` / `load`, `undo`."""
 
     def __init__(self, config: VoxelConfig | None = None, *, device: str | None = None, generate: bool = True) -> None:
-        self.config = cfg = config or VoxelConfig()
+        cfg = config or VoxelConfig()
+        if cfg.origin is None:
+            from dataclasses import replace
+
+            cfg = replace(cfg, origin=find_land(cfg, device=device))
+        self.config = cfg
         if cfg.nx % 8 or cfg.ny % 8 or cfg.nz % 8:
             raise ValueError("VoxelWorld: nx, ny and nz must be multiples of 8")
         if cfg.nx > 2048 or cfg.ny > 2048 or cfg.nz > 512:
@@ -188,16 +227,21 @@ class VoxelWorld:
                      cfg.continents / vs, cfg.moisture_scale / vs, cfg.snow_line / vs)  # fmt: skip
         prm[12:16] = (cfg.caves, cfg.cave_scale / vs, cfg.cave_depth / vs, cfg.dirt_depth / vs)
         prm[19] = 0.1 / vs
-        # Where this world sits (its corner, m) and the slope it shares with the world it belongs to
+        # Where this world sits (its corner, m): the noise is a function of the position in the endless land
         prm[16], prm[17] = cfg.origin[0] / vs, cfg.origin[1] / vs
-        span, cx, cy = cfg.ramp if cfg.ramp else (cfg.nx * vs, cfg.nx * vs / 2, cfg.ny * vs / 2)
-        prm[20], prm[21], prm[22] = span / vs, cx / vs, cy / vs
+        prm[20], prm[21] = cfg.river_size / vs, cfg.climate / vs
         return prm
 
-    def _trees(self, height: np.ndarray, biome: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _origin_vox(self) -> tuple:
+        """The world's corner in the endless land (voxels, whole)."""
+        vs = self.config.voxel
+        return int(round(self.config.origin[0] / vs)), int(round(self.config.origin[1] / vs))
+
+    def _trees(self, height: np.ndarray, biome: np.ndarray, pad: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Props: trees on a jittered grid of 5 m by biome (broadleaf in forests and plains, conifers in the taiga and
         the mountains), then boulders and bushes on a grid of 2.5 m. Returns the table and, per brick column, the props
-        that reach it (8 at most) and the top of the tallest."""
+        that reach it (8 at most) and the top of the tallest. `height`, `biome`: maps of the world with a margin of
+        `pad` voxels around it (props standing just outside reach in)."""
         cfg, vs = self.config, self.config.voxel
         rng = np.random.default_rng(cfg.seed * 7 + 3)
         k = 0.1 / vs  # sizes below are given in voxels of 10 cm
@@ -210,9 +254,9 @@ class VoxelWorld:
                 for cx in range(0, cfg.nx - cell + 1, cell):
                     x = cx + rng.uniform(0.2, 0.8) * cell
                     y = cy + rng.uniform(0.2, 0.8) * cell
-                    i, j = int(x), int(y)
+                    i, j = int(x) + pad, int(y) + pad
                     kind = int(biome[j, i])
-                    if rng.random() >= chance[kind] or height[j, i] < sea + 3.0 * k:
+                    if rng.random() >= chance.get(kind, 0.0) or height[j, i] < sea + 3.0 * k:
                         continue
                     base = math.floor(height[j, i]) + 1.0
                     conifer = kind in (4, 5)
@@ -225,26 +269,32 @@ class VoxelWorld:
                         continue
                     rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
         if cfg.trees:
-            # Boulders (mountains, taiga, plains, shore) and bushes (forest edges, plains, dry land)
-            cell = int(round(2.5 / vs))
-            boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08, 6: 0.15}
-            bush = {0: 0.10, 1: 0.18, 2: 0.10, 3: 0.0, 4: 0.02, 5: 0.06, 6: 0.0}
-            for cy in range(0, cfg.ny - cell + 1, cell):
-                for cx in range(0, cfg.nx - cell + 1, cell):
-                    x = cx + rng.uniform(0.15, 0.85) * cell
-                    y = cy + rng.uniform(0.15, 0.85) * cell
-                    i, j = int(x), int(y)
-                    kind = int(biome[j, i])
-                    roll = rng.random()
-                    if roll < boulder[kind]:
-                        r = rng.uniform(3.0, 9.0) * k * (1.6 if kind == 4 else 1.0)
-                        h = r * rng.uniform(0.9, 1.6)
-                        base = math.floor(height[j, i]) - 0.25 * h
-                        rows.append((x, y, base, 0.0, 0.0, r, h, 2.0))
-                    elif roll < boulder[kind] + bush[kind] and height[j, i] > sea + 2.0 * k:
-                        r = rng.uniform(3.0, 7.0) * k
-                        h = r * rng.uniform(1.0, 1.5)
-                        rows.append((x, y, math.floor(height[j, i]) + 0.5, 0.0, 0.0, r, h, 3.0))
+            # Boulders (mountains, taiga, plains, shore, tundra) and bushes (forest edges, plains, dry land). Each cell
+            # of the grid of the endless land draws its own (the same whichever world generates it)
+            from .voxtrees import cell_rng, cells_over
+
+            cell = 2.5 / vs
+            boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08, 6: 0.15, 7: 0.02, 8: 0.08}
+            bush = {0: 0.10, 1: 0.18, 2: 0.10, 3: 0.0, 4: 0.02, 5: 0.06, 6: 0.0, 7: 0.01, 8: 0.02}
+            for gi, gj, ox_, oy_ in cells_over(self._origin_vox(), (cfg.nx, cfg.ny), cell, margin=pad):
+                crng = cell_rng(cfg.seed, 11, gi, gj)
+                x = (gi + crng.uniform(0.15, 0.85)) * cell - ox_
+                y = (gj + crng.uniform(0.15, 0.85)) * cell - oy_
+                if not (-pad <= x < cfg.nx + pad and -pad <= y < cfg.ny + pad):
+                    continue
+                i, j = int(math.floor(x)) + pad, int(math.floor(y)) + pad
+                kind = int(biome[j, i])
+                rng = crng
+                roll = rng.random()
+                if roll < boulder[kind]:
+                    r = rng.uniform(3.0, 9.0) * k * (1.6 if kind == 4 else 1.0)
+                    h = r * rng.uniform(0.9, 1.6)
+                    base = math.floor(height[j, i]) - 0.25 * h
+                    rows.append((x, y, base, 0.0, 0.0, r, h, 2.0))
+                elif roll < boulder[kind] + bush[kind] and height[j, i] > sea + 2.0 * k:
+                    r = rng.uniform(3.0, 7.0) * k
+                    h = r * rng.uniform(1.0, 1.5)
+                    rows.append((x, y, math.floor(height[j, i]) + 0.5, 0.0, 0.0, r, h, 3.0))
         trees = np.array(rows, dtype=np.float32).reshape(-1, 8)
         bx, by = self.dims[0], self.dims[1]
         cells = np.full((by, bx, 8), -1, dtype=np.int32)
@@ -404,12 +454,13 @@ class VoxelWorld:
     def generate(self) -> None:
         """Builds the world: map of the columns, trees, brick classification and slots, then the stored bricks."""
         dev, prm, cfg = self.device, self._gen_params(), self.config
-        height, biome, moisture = vox_columns(np.zeros((cfg.ny, cfg.nx), np.float32), prm, device=dev)
+        height, biome, moisture, water = vox_columns(np.zeros((cfg.ny, cfg.nx), np.float32), prm, device=dev)
         h, bm = height.numpy(), biome.numpy()
         self.flow = np.zeros_like(h)
         if cfg.erosion > 0:
             h, self.flow = self._erode(h)
-        self.river_level, self.springs = np.zeros_like(h), []
+        # Rivers of the noise: the surface of their water (m; 0: none)
+        self.river_level, self.springs = water.numpy() * cfg.voxel, []
         if cfg.rivers > 0:
             h, self.river_level, self.springs = self._rivers(h, cfg.rivers)
         if cfg.erosion > 0 or cfg.rivers > 0:
@@ -419,13 +470,27 @@ class VoxelWorld:
             bm = np.where(self.river_level > 0, 6, bm).astype(np.int32)
             biome = upload_i32(bm, device=dev)
         self.heightmap, self.biome = h * cfg.voxel, bm
-        trees, cells, treetop = self._trees(h, bm)
+        # The land around, 8 m wide: trees and boulders standing just outside reach in (pieces of the endless land
+        # made apart join without a seam)
+        pad = int(round(8.0 / cfg.voxel))
+        pprm = prm.copy()
+        pprm[16] -= pad
+        pprm[17] -= pad
+        hp_, bmp_, _, _ = vox_columns(np.zeros((cfg.ny + 2 * pad, cfg.nx + 2 * pad), np.float32), pprm, device=dev)
+        hp, bmp = hp_.numpy(), bmp_.numpy()
+        hp[pad:-pad, pad:-pad], bmp[pad:-pad, pad:-pad] = h, bm
+        trees, cells, treetop = self._trees(hp, bmp, pad)
         self.tree_count = int(((trees[:, 3] > 0) & (trees[:, 7] < 1.5)).sum())
         segs = tufts = None
         if cfg.trees and not cfg.old_trees:
             from .voxtrees import forest
 
-            segs, tufts, trunks = forest(h, bm, cfg.voxel, cfg.seed, material=MATERIAL_INDEX)
+            ox_, oy_ = self._origin_vox()
+            segs, tufts, trunks = forest(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad))
+            # Back into this world's frame (trees of the margin reach in; what falls outside is not drawn)
+            segs[:, [0, 1, 3, 4]] -= pad
+            tufts[:, [0, 1]] -= pad
+            trunks = [(x - pad * cfg.voxel, y - pad * cfg.voxel, nm) for x, y, nm in trunks]
             self.tree_count = len(trunks)
             # Room for them: the top of the tallest primitive over each brick column it reaches
             bx_n, by_n = self.dims[0], self.dims[1]
@@ -775,7 +840,7 @@ class VoxelWorld:
             prm[16] += cfg.nx / 2 - n * step / 2
             prm[17] += cfg.ny / 2 - n * step / 2
             prm[18] = step
-            h, bm, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
+            h, bm, _, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
             both = np.stack([h.numpy() * vs, bm.numpy()], axis=-1).astype(np.float32)
             # Its corner in the frame of this world (its own voxels start at 0)
             self._far = far = (upload_f32(both, device=self.device), None,

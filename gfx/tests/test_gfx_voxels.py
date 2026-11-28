@@ -9,7 +9,7 @@ from gpusync.gfx.voxels import SOLID, VoxelConfig, VoxelWorld, picked
 
 @pytest.fixture(scope="module")
 def world():
-    return VoxelWorld(VoxelConfig(nx=256, ny=256, nz=128, sea_level=3.0, base_height=5.0, hills=2.0, mountains=3.0, snow_line=11.0))
+    return VoxelWorld(VoxelConfig(nx=256, ny=256, nz=256, sea_level=3.0, base_height=5.0, hills=2.0, mountains=3.0, snow_line=11.0))
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +61,8 @@ def test_every_ray_looking_down_hits_the_ground(world, sky):
     rng = np.random.default_rng(3)
     for _ in range(25):
         eye = np.array([rng.uniform(7, 18), rng.uniform(7, 18), 0.0])
-        eye[2] = world.height(*eye[:2]) + rng.uniform(0.3, 3.0)
+        # Above the ground (not the treetops: from 13 m up, rays at the edge of the view would leave this small world)
+        eye[2] = float(world.heightmap[int(eye[1] / 0.1), int(eye[0] / 0.1)]) + rng.uniform(0.3, 3.0)
         cam = sky.camera(eye, rng.uniform(0, 360), rng.uniform(-89, -70), 60.0)
         r, g, b, cell, dist = world.render(sky, cam, 96, 64)
         cells = cell.numpy()
@@ -70,13 +71,19 @@ def test_every_ray_looking_down_hits_the_ground(world, sky):
     assert picked(-1) is None
 
 
-def test_erosion_keeps_the_land_and_rivers_reach_the_sea():
-    flat = VoxelWorld(VoxelConfig(erosion=0, rivers=0))
-    world = VoxelWorld(VoxelConfig())
-    a, b = flat.heightmap, world.heightmap
-    assert abs(float(b.mean() - a.mean())) < 0.15, "erosion moves material, it does not remove it"
-    assert len(world.springs) >= 1
-    sea = world.config.sea_level
-    # Every stream channel has some of its cells at the sea
-    level = world.river_level
-    assert (level > 0).any() and level[level > 0].min() < sea + 0.5
+def test_endless_land_is_the_same_wherever_generated_and_has_rivers():
+    from dataclasses import replace
+
+    cfg = VoxelConfig(nx=256, ny=256, nz=384, origin=(-1300.0, 2100.0))
+    world = VoxelWorld(cfg)
+    # The same piece of land, generated as part of a world placed 12.8 m further: same ground, same trees
+    other = VoxelWorld(replace(cfg, origin=(-1300.0 + 12.8, 2100.0)))
+    a = world.probe((128, 0, 0), (384, 256, 128))
+    b = other.probe((0, 0, 0), (384, 256, 128))
+    assert (a == b).mean() > 0.999
+    # Rivers: somewhere in a large land, a channel whose water lies above its bed and below its banks
+    big = VoxelWorld(VoxelConfig(nx=1024, ny=1024, nz=384, trees=False, origin=(20.0, -235.0)))  # a river there
+    level = big.river_level
+    assert (level > 0).any()
+    wet = level > 0
+    assert (level[wet] > big.heightmap[wet]).mean() > 0.9

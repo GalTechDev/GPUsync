@@ -62,6 +62,7 @@ MIX = {
     3: (("pine", 0.7), ("birch", 0.3)),
     4: (("spruce", 0.6), ("pine", 0.3), ("dead", 0.1)),
     5: (("spruce", 0.55), ("pine", 0.25), ("birch", 0.2)),
+    8: (("spruce", 0.5), ("dead", 0.5)),
 }
 
 
@@ -227,39 +228,55 @@ def remains(base: np.ndarray, rng: np.random.Generator, material: dict) -> tuple
     return segs, tufts
 
 
+def cell_rng(seed: int, salt: int, i: int, j: int) -> np.random.Generator:
+    """Random numbers of one cell of a grid over the endless land: the same whichever world draws them."""
+    return np.random.default_rng([seed & 0xFFFFFFFF, salt, i & 0xFFFFFFFF, j & 0xFFFFFFFF])
+
+
+def cells_over(origin: tuple, size: tuple, cell: float, margin: float = 0.0):
+    """Cells `(i, j, ox, oy)` of a grid of `cell` voxels over the land that may hold a point within `margin` voxels
+    of a world of `size` voxels whose corner is `origin` (voxels); `ox, oy`: that corner, to bring points home."""
+    ox, oy = origin
+    for gj in range(int(math.floor((oy - margin) / cell)), int(math.floor((oy + size[1] + margin) / cell)) + 1):
+        for gi in range(int(math.floor((ox - margin) / cell)), int(math.floor((ox + size[0] + margin) / cell)) + 1):
+            yield gi, gj, ox, oy
+
+
 def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, spacing: float = 4.2,
-           chance: dict | None = None, material: dict) -> tuple:  # fmt: skip
-    """Trees over a map of the ground (voxels) by biome, on a jittered grid of `spacing` m: `(segments, tufts)` as
-    float32 arrays in voxels, and the list of trunk positions."""
-    rng = np.random.default_rng(seed * 7 + 3)
-    chance = chance or {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.12, 5: 0.45, 6: 0.0}
+           chance: dict | None = None, material: dict, origin: tuple = (0, 0)) -> tuple:  # fmt: skip
+    """Trees over a map of the ground (voxels) by biome, on a jittered grid of `spacing` m over the endless land (each
+    cell draws its own tree: the same whichever world grows it; `origin`: the map's corner, voxels): `(segments,
+    tufts)` as float32 arrays in voxels, and the list of trunk positions."""
+    chance = chance or {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.12, 5: 0.45, 6: 0.0, 7: 0.0, 8: 0.03}
     ny, nx = height_vox.shape
     cell = spacing / voxel
     segs, tufts, trunks = [], [], []
-    for cy in np.arange(0.0, ny - cell, cell):
-        for cx in np.arange(0.0, nx - cell, cell):
-            x = cx + rng.uniform(0.15, 0.85) * cell
-            y = cy + rng.uniform(0.15, 0.85) * cell
-            i, j = int(x), int(y)
-            kind = int(biome[j, i])
-            ground = (math.floor(height_vox[j, i]) + 1) * voxel
-            if rng.random() >= chance.get(kind, 0.0):
-                # No tree here: in a forest, sometimes what an old one left (a log, a stump) or mushrooms
-                if kind in (1, 5) and rng.random() < 0.35:
-                    s, t = remains(np.array([x * voxel, y * voxel, ground]), rng, material)
-                    segs += s
-                    tufts += t
-                continue
-            mix = MIX.get(kind, MIX[0])
-            names, weights = zip(*mix)
-            name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
-            base = np.array([x * voxel, y * voxel, (math.floor(height_vox[j, i]) + 1) * voxel])
-            # Young and old trees
-            scale = rng.uniform(0.65, 1.15)
-            s, t = grow(SPECIES[name], base, rng, material, scale)
-            segs += s
-            tufts += t
-            trunks.append((base[0], base[1], name))
+    for gi, gj, ox, oy in cells_over(origin, (nx, ny), cell):
+        rng = cell_rng(seed, 7, gi, gj)
+        x = (gi + rng.uniform(0.15, 0.85)) * cell - ox
+        y = (gj + rng.uniform(0.15, 0.85)) * cell - oy
+        if not (0 <= x < nx and 0 <= y < ny):
+            continue
+        i, j = int(x), int(y)
+        kind = int(biome[j, i])
+        ground = (math.floor(height_vox[j, i]) + 1) * voxel
+        if rng.random() >= chance.get(kind, 0.0):
+            # No tree here: in a forest, sometimes what an old one left (a log, a stump) or mushrooms
+            if kind in (1, 5) and rng.random() < 0.35:
+                s, t = remains(np.array([x * voxel, y * voxel, ground]), rng, material)
+                segs += s
+                tufts += t
+            continue
+        mix = MIX.get(kind, MIX[0])
+        names, weights = zip(*mix)
+        name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
+        base = np.array([x * voxel, y * voxel, (math.floor(height_vox[j, i]) + 1) * voxel])
+        # Young and old trees
+        scale = rng.uniform(0.65, 1.15)
+        s, t = grow(SPECIES[name], base, rng, material, scale)
+        segs += s
+        tufts += t
+        trunks.append((base[0], base[1], name))
     to_vox = 1.0 / voxel
     S = np.array(segs, np.float32).reshape(-1, 9)
     S[:, :8] *= to_vox

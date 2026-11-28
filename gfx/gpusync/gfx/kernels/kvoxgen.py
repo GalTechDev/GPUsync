@@ -21,78 +21,159 @@ PLAINS, FOREST, DRY, SHORE, MOUNTAIN, TAIGA = range(6)
 
 
 @gs.kernel
-def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "nx"], gs.i32["ny", "nx"], gs.f32["ny", "nx"]):
-    """Height of the ground (voxels, float), biome and moisture (0 to 1) of each column."""
+def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "nx"], gs.i32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"]):
+    """Height of the ground (voxels, float), biome, moisture (0 to 1) and the surface of a river (voxels; 0: none) of
+    each column. A pure function of the position (`prm[16:18]`: the world's corner in voxels; `prm[18]`: step, the far
+    terrain samples the same noise more coarsely): any piece of an endless world comes out the same, whenever made.
+
+    Continents (land and sea over hundreds of metres), hills and mountain ranges in fBm whose octaves fade where the
+    slope is steep (the shapes erosion leaves: smooth valleys, sharp ridges, without simulating rain), valleys of
+    rivers along the zero line of a warped noise, dunes in deserts. Biomes from the climate: temperature (cooler with
+    altitude) and moisture. 0 plains, 1 forest, 2 dry land, 3 shore, 4 mountain, 5 taiga, 6 river bed, 7 desert,
+    8 tundra. `prm`: 3 seed, 4 sea level, 5 height of the land, 6 hills, 7 mountains, 8 size of the hills, 9 of the
+    continents, 10 of the moisture, 11 snow line, 19 voxels per 10 cm, 20 size of the river network (0: no river),
+    21 size of the climate (all in voxels)."""
     j, i = gs.index()
-    # Column (voxels): `prm[16:18]` offset and `prm[18]` step (the far terrain samples the same noise more coarsely)
     step = prm[18] if prm[18] > 0.0 else 1.0
     x = prm[16] + (float(i) + 0.5) * step
     y = prm[17] + (float(j) + 0.5) * step
-    # Four fBm fields: 0 continents, 1 hills, 2 mountains (ridged), 3 moisture
-    val = gs.local(gs.f32, 4)
+    k10 = prm[19]
+    # Fields, in this order: 0-1 warp of the domain, then 2 continents, 3 hills (eroded), 4 mountains (ridged,
+    # eroded), 5 where the ranges rise, 6 moisture, 7 temperature, 8 rivers, 9 dunes
+    val = gs.local(gs.f32, 10)
     corner = gs.local(gs.f32, 4)
-    for f in range(4):
+    climate = prm[21] if prm[21] > 0.0 else prm[9]
+    rivsz = prm[20] if prm[20] > 0.0 else prm[9]
+    for f in range(10):
         scale = prm[8]
-        octaves = 5
-        if f == 0:
-            scale = prm[9]
-            octaves = 3
+        octaves = 2
+        if f < 2:
+            scale = prm[8] * 2.5
         elif f == 2:
-            scale = prm[8] * 1.6
+            scale = prm[9]
+            octaves = 4
         elif f == 3:
+            octaves = 6
+        elif f == 4:
+            scale = prm[8] * 2.2
+            octaves = 6
+        elif f == 5:
+            scale = prm[9] * 0.55
+        elif f == 6:
             scale = prm[10]
             octaves = 3
-        hgt = 0.0
+        elif f == 7:
+            scale = climate
+            octaves = 3
+        elif f == 8:
+            scale = rivsz
+            octaves = 3
+        elif f == 9:
+            scale = 70.0 * k10
+            octaves = 3
+        px = x
+        py = y
+        if f >= 2:
+            # Warped: no straight edges, coasts and rivers meander
+            px = x + (val[0] - 0.5) * prm[8] * 1.6
+            py = y + (val[1] - 0.5) * prm[8] * 1.6
+            if f == 8:
+                px = x + (val[0] - 0.5) * rivsz * 0.35
+                py = y + (val[1] - 0.5) * rivsz * 0.35
+        acc = 0.0
         amp = 1.0
         freq = 1.0 / scale
         norm = 0.0
-        for o in range(5):
+        gdx = 0.0
+        gdy = 0.0
+        for o in range(6):
             if o < octaves:
-                u = x * freq + float(f) * 17.3
-                v = y * freq - float(f) * 9.1
+                u = px * freq + float(f) * 17.3 + float(o) * 3.71
+                v = py * freq - float(f) * 9.1 - float(o) * 5.13
                 iu = int(gs.floor(u))
                 iv = int(gs.floor(v))
                 fu = u - float(iu)
                 fv = v - float(iv)
-                fu = fu * fu * (3.0 - 2.0 * fu)
-                fv = fv * fv * (3.0 - 2.0 * fv)
+                su = fu * fu * (3.0 - 2.0 * fu)
+                sv = fv * fv * (3.0 - 2.0 * fv)
+                du = 6.0 * fu * (1.0 - fu)
+                dv = 6.0 * fv * (1.0 - fv)
                 for c in range(4):
                     hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + c // 2) * gs.u32(668265263) + gs.u32(int(prm[3]) * 31 + f * 101 + o * 7919)
                     hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
                     hh = hh ^ (hh >> gs.u32(16))
                     corner[c] = float(hh & gs.u32(65535)) / 65535.0
-                n = (corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv
-                if f == 2:
-                    n = 1.0 - gs.abs(n * 2.0 - 1.0)  # ridges
-                    n = n * n
-                hgt += amp * n
+                ka = corner[1] - corner[0]
+                kb = corner[2] - corner[0]
+                kc = corner[0] - corner[1] - corner[2] + corner[3]
+                n = corner[0] + ka * su + kb * sv + kc * su * sv
+                if f == 3 or f == 4:
+                    # Erosion-like: an octave counts less where the slope so far is steep
+                    gdx += amp * du * (ka + kc * sv)
+                    gdy += amp * dv * (kb + kc * su)
+                    damp = 1.0 / (1.0 + 1.4 * (gdx * gdx + gdy * gdy))
+                    if f == 4:
+                        n = 1.0 - gs.abs(n * 2.0 - 1.0)
+                        n = n * n
+                    acc += amp * n * damp
+                else:
+                    acc += amp * n
                 norm += amp
-                amp *= 0.5
-                freq *= 2.0
-        val[f] = hgt / norm
-    # A slope across the world in a direction drawn from the seed: every world has a low side (lake, beach) and a
-    # high side (mountains); the noise of the continents comes on top. fBm of value noise stays near 0.5: stretched.
-    hd = gs.u32(int(prm[3])) * gs.u32(2654435761)
-    hd = (hd ^ (hd >> gs.u32(15))) * gs.u32(2246822519)
-    tilt = float(hd & gs.u32(65535)) / 65535.0 * 6.2831853
-    ramp = ((x - prm[21]) / prm[20] * gs.cos(tilt) + (y - prm[22]) / prm[20] * gs.sin(tilt)) * 2.0
-    continent = gs.min(gs.max(0.8 * ramp + (val[0] - 0.5) * 2.5, -1.0), 1.0)
-    hills = gs.min(gs.max((val[1] - 0.5) * 3.0, -1.0), 1.0)
-    mountain_mask = gs.min(gs.max((continent - 0.25) * 2.5, 0.0), 1.0)
-    height = prm[5] + continent * prm[6] * 1.2 + hills * prm[6] * 0.6 + mountain_mask * val[2] * prm[7]
-    moisture = gs.min(gs.max((val[3] - 0.5) * 2.5 + 0.5, 0.0), 1.0)
+                amp *= 0.5 if f != 4 else 0.47
+                freq *= 2.03
+        val[f] = acc / norm
+    sea = prm[4]
+    # Land and sea: fBm of value noise stays near 0.5, stretched
+    cont = gs.min(gs.max((val[2] - 0.44) * 3.2, -1.0), 1.0)
+    land = gs.min(gs.max((cont + 0.08) / 0.3, 0.0), 1.0)
+    land = land * land * (3.0 - 2.0 * land)
+    base = sea - 70.0 * k10 * gs.max(-cont, 0.0) + (prm[5] - sea) * land + gs.max(cont, 0.0) * prm[6] * 0.8
+    hills = (val[3] - 0.45) * 2.0 * prm[6] * (0.35 + 0.65 * land)
+    ranges = gs.min(gs.max((val[5] - 0.5) * 4.0, 0.0), 1.0) * gs.min(gs.max(cont * 2.5, 0.0), 1.0)
+    ranges = ranges * ranges * (3.0 - 2.0 * ranges)
+    height = base + hills + val[4] * prm[7] * ranges
+    # Climate: cooler up high
+    temp = gs.min(gs.max((val[7] - 0.5) * 2.6 + 0.5, 0.0), 1.0) - gs.max(height - sea, 0.0) / gs.max(prm[11] - sea, 1.0) * 0.22
+    moisture = gs.min(gs.max((val[6] - 0.5) * 2.6 + 0.5, 0.0), 1.0)
+    # Deserts: dunes
+    desert = gs.min(gs.max((temp - 0.56) * 8.0, 0.0), 1.0) * gs.min(gs.max((0.42 - moisture) * 8.0, 0.0), 1.0) * land
+    height += (val[9] - 0.5) * 2.0 * 9.0 * k10 * desert
+    # Rivers: a valley along the zero line of the river noise, its bed a little below the smooth land around (it
+    # follows the slope of the land, not the bumps of the hills); not in the sea, fading in the ranges
+    water = 0.0
+    riv = 0
+    if prm[20] > 0.0 and land > 0.3:
+        rd = gs.abs(val[8] * 2.0 - 1.0)
+        wid = 0.022
+        bed = gs.min(base - 6.0 * k10, height - 3.0 * k10)
+        bed = gs.max(bed, sea + 2.0 * k10)
+        valley = gs.min(gs.max((rd - wid) / (wid * 7.0), 0.0), 1.0)
+        valley = valley * valley * (3.0 - 2.0 * valley)
+        reach = land * (1.0 - ranges * 0.8)
+        carved = bed + (height - bed) * valley
+        height = height + (gs.min(carved, height) - height) * reach
+        # Water where the channel is cut down to its bed (in the ranges, where it is not, a dry gully)
+        if rd < wid * 1.15 and height < bed + 3.0 * k10:
+            water = bed + 5.0 * k10
+            riv = 1
     biome = 0
-    if height < prm[4] + 4.0 * prm[19]:
+    if riv != 0:
+        biome = 6
+    elif height < sea + 4.0 * k10:
         biome = 3
-    elif mountain_mask > 0.35 and height > prm[11] - 25.0 * prm[19]:
+    elif ranges > 0.35 and height > sea + (prm[11] - sea) * 0.5:
         biome = 4
-    elif mountain_mask > 0.2:
+    elif temp < 0.07:
+        biome = 8
+    elif temp < 0.24:
         biome = 5
-    elif moisture > 0.56:
-        biome = 1
+    elif desert > 0.5:
+        biome = 7
     elif moisture < 0.36:
         biome = 2
-    return height, biome, moisture
+    elif moisture > 0.6:
+        biome = 1
+    return height, biome, moisture, water
 
 
 @gs.kernel(grid="bricks")
@@ -131,12 +212,12 @@ def vox_classify_map(
             if z0 + 8.0 < lo - prm[14] and z0 > 2.0:
                 corner = gs.local(gs.f32, 8)
                 for q in range(9):
-                    px = float(bx * 8) + (8.0 if (q & 1) != 0 else 0.0)
-                    py = float(by * 8) + (8.0 if (q & 2) != 0 else 0.0)
+                    px = float(bx * 8 + int(prm[16])) + (8.0 if (q & 1) != 0 else 0.0)
+                    py = float(by * 8 + int(prm[17])) + (8.0 if (q & 2) != 0 else 0.0)
                     pz = z0 + (8.0 if (q & 4) != 0 else 0.0)
                     if q == 8:
-                        px = float(bx * 8) + 4.0
-                        py = float(by * 8) + 4.0
+                        px = float(bx * 8 + int(prm[16])) + 4.0
+                        py = float(by * 8 + int(prm[17])) + 4.0
                         pz = z0 + 4.0
                     cave = 0.0
                     for f in range(2):
@@ -198,6 +279,9 @@ def vox_fill_map(
             ly = col // 8
             x = bx * 8 + lx
             y = by * 8 + ly
+            # Position in the endless land (hashes and noise): the same voxels whichever world holds them
+            wx = x + int(prm[16])
+            wy = y + int(prm[17])
             hg = height[y, x]
             top = int(gs.floor(hg))
             kind = biome[y, x]
@@ -221,7 +305,7 @@ def vox_fill_map(
                             m = 1
                             if kind == 1 or kind == 5:
                                 # Forest floor: leaf litter, moss and grass in patches
-                                hf = gs.u32(x // gs.max(int(6.0 * prm[19]), 1)) * gs.u32(73856093) ^ gs.u32(y // gs.max(int(6.0 * prm[19]), 1)) * gs.u32(19349663) ^ gs.u32(int(prm[3]) + 77)
+                                hf = gs.u32(wx // gs.max(int(6.0 * prm[19]), 1)) * gs.u32(73856093) ^ gs.u32(wy // gs.max(int(6.0 * prm[19]), 1)) * gs.u32(19349663) ^ gs.u32(int(prm[3]) + 77)
                                 hf = (hf ^ (hf >> gs.u32(13))) * gs.u32(1274126177)
                                 pick = float((hf >> gs.u32(8)) & gs.u32(255)) / 255.0
                                 if pick < 0.4:
@@ -232,7 +316,7 @@ def vox_fill_map(
                                     m = 22
                             if kind == 6:
                                 # River bed: pebbles, sand in the slow parts
-                                m = 9 if ((x * 7 + y * 13) // gs.max(int(4.0 * prm[19]), 1)) % 5 != 0 else 4
+                                m = 9 if ((wx * 7 + wy * 13) // gs.max(int(4.0 * prm[19]), 1)) % 5 != 0 else 4
                             elif cliff != 0:
                                 m = 3 if (z // gs.max(int(3.0 * prm[19]), 1)) % 4 != 0 else 14
                             elif kind == 2:
@@ -249,6 +333,15 @@ def vox_fill_map(
                                 m = 1
                                 if float(z) > prm[11] - 10.0 * prm[19]:
                                     m = 5
+                            elif kind == 7:
+                                m = 4
+                            elif kind == 8:
+                                # Tundra: snow, dry grass where the wind bares it
+                                m = 5
+                                hs8 = gs.u32(wx // gs.max(int(5.0 * prm[19]), 1)) * gs.u32(2246822519) ^ gs.u32(wy // gs.max(int(5.0 * prm[19]), 1)) * gs.u32(3266489917)
+                                hs8 = (hs8 ^ (hs8 >> gs.u32(13))) * gs.u32(1274126177)
+                                if float((hs8 >> gs.u32(8)) & gs.u32(255)) / 255.0 < 0.22:
+                                    m = 23
                         elif depth <= dirt:
                             m = 2
                             if cliff != 0:
@@ -261,11 +354,13 @@ def vox_fill_map(
                                     m = 10
                             elif kind == 4:
                                 m = 3
+                            elif kind == 7:
+                                m = 4
                         else:
                             m = 3
                             # Ore veins: clusters of 40 cm, rarer and richer with depth
                             ore = gs.max(int(4.0 * prm[19]), 1)
-                            hv = gs.u32(x // ore) * gs.u32(73856093) ^ gs.u32(y // ore) * gs.u32(19349663) ^ gs.u32(z // ore) * gs.u32(83492791) ^ gs.u32(int(prm[3]))
+                            hv = gs.u32(wx // ore) * gs.u32(73856093) ^ gs.u32(wy // ore) * gs.u32(19349663) ^ gs.u32(z // ore) * gs.u32(83492791) ^ gs.u32(int(prm[3]))
                             hv = (hv ^ (hv >> gs.u32(13))) * gs.u32(1274126177)
                             hv = hv ^ (hv >> gs.u32(16))
                             roll = int(hv % gs.u32(1000))
@@ -281,8 +376,8 @@ def vox_fill_map(
                         if depth > int(prm[14]) and z > 2:
                             cave = 0.0
                             for f in range(2):
-                                u = float(x) / prm[13] + float(f) * 31.7
-                                v = float(y) / prm[13] - float(f) * 12.9
+                                u = float(wx) / prm[13] + float(f) * 31.7
+                                v = float(wy) / prm[13] - float(f) * 12.9
                                 w = float(z) / (prm[13] * 0.6) + float(f) * 5.3
                                 iu = int(gs.floor(u))
                                 iv = int(gs.floor(v))
@@ -313,12 +408,12 @@ def vox_fill_map(
                                 dz = float(z) + 0.5 - trees[ti, 2]
                                 r2 = dx * dx + dy * dy
                                 pk = trees[ti, 7]
-                                hv = gs.u32(x) * gs.u32(2654435761) ^ gs.u32(y) * gs.u32(2246822519) ^ gs.u32(z) * gs.u32(3266489917)
+                                hv = gs.u32(wx) * gs.u32(2654435761) ^ gs.u32(wy) * gs.u32(2246822519) ^ gs.u32(z) * gs.u32(3266489917)
                                 hv = (hv ^ (hv >> gs.u32(15))) * gs.u32(2246822519)
                                 gap = float(hv & gs.u32(255)) / 255.0
                                 # Clumps of 3 × 3 × 3 voxels (at 10 cm): leaves gather in tufts, rock in lumps
                                 cl = gs.max(int(3.0 * k10), 1)
-                                hcl = gs.u32(x // cl + ti * 7) * gs.u32(73856093) ^ gs.u32(y // cl) * gs.u32(19349663) ^ gs.u32(z // cl) * gs.u32(83492791)
+                                hcl = gs.u32(wx // cl + int(trees[ti, 0]) * 7) * gs.u32(73856093) ^ gs.u32(wy // cl) * gs.u32(19349663) ^ gs.u32(z // cl) * gs.u32(83492791)
                                 hcl = (hcl ^ (hcl >> gs.u32(13))) * gs.u32(1274126177)
                                 clump = float((hcl >> gs.u32(8)) & gs.u32(255)) / 255.0
                                 if pk > 1.5:
@@ -328,13 +423,13 @@ def vox_fill_map(
                                     e = r2 / (rr * rr) + (dz - hh2 * 0.35) * (dz - hh2 * 0.35) / (hh2 * hh2 * 0.42)
                                     if pk < 2.5:
                                         if e < 0.82 + 0.3 * clump:
-                                            m = 14 if (ti % 3) == 0 else 3
+                                            m = 14 if (int(trees[ti, 0] + trees[ti, 1]) % 3) == 0 else 3
                                             if dz > hh2 * 0.45 and clump > 0.45:
                                                 m = 24
                                     elif e < 0.7 + 0.35 * clump and gap > 0.18:
                                         m = 37
                                         if gap > 0.985 and e > 0.5:
-                                            m = 32 + ti % 2 * 2
+                                            m = 32 + int(trees[ti, 1]) % 2 * 2
                                 else:
                                     # Trunk tapering to 60 % at the top, a little wider at the foot
                                     tr = trees[ti, 4] * (1.0 - 0.4 * gs.min(gs.max(dz / trees[ti, 3], 0.0), 1.0)) + 0.8 * k10 * gs.max(1.0 - dz / (4.0 * k10), 0.0)
@@ -395,7 +490,7 @@ def vox_fill_map(
                         # Ground cover on grass and forest floors (below the snow): a low carpet of clover, blades of
                         # grass taller in lush places, meadows of flowers in patches of one colour, ferns in forests.
                         # Smooth fields from value noise (3 m: lushness, 5 m: blooming), a hash per column.
-                        gcol = gs.u32(x) * gs.u32(2246822519) ^ gs.u32(y) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
+                        gcol = gs.u32(wx) * gs.u32(2246822519) ^ gs.u32(wy) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
                         gcol = (gcol ^ (gcol >> gs.u32(15))) * gs.u32(2654435761)
                         gcol = gcol ^ (gcol >> gs.u32(13))
                         if m == 0 and cliff == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
@@ -404,8 +499,8 @@ def vox_fill_map(
                             hue = 0
                             for fld in range(2):
                                 csz = 30.0 * k10 if fld == 0 else 50.0 * k10
-                                fx = float(x) / csz
-                                fy = float(y) / csz
+                                fx = float(wx) / csz
+                                fy = float(wy) / csz
                                 ix_ = int(gs.floor(fx))
                                 iy_ = int(gs.floor(fy))
                                 ux = fx - float(ix_)

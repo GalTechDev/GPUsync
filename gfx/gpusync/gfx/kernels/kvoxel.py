@@ -1186,7 +1186,7 @@ def vox_render(
                 fr = 0.36
                 fg = 0.36
                 fb = 0.38
-                if hf > 18.0:
+                if hf > 26.0:
                     fr = 0.8
                     fg = 0.82
                     fb = 0.86
@@ -1194,6 +1194,14 @@ def vox_render(
                 fr = 0.04
                 fg = 0.09
                 fb = 0.045
+            elif bio == 7:
+                fr = 0.55
+                fg = 0.45
+                fb = 0.29
+            elif bio == 8:
+                fr = 0.72
+                fg = 0.75
+                fb = 0.80
             fr = fr * fvar
             fg = fg * fvar
             fb = fb * fvar

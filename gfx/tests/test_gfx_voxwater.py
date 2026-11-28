@@ -6,7 +6,8 @@ import pytest
 from gpusync.gfx.voxels import VoxelConfig, VoxelWorld
 from gpusync.gfx.voxwater import VoxelWater
 
-CFG = VoxelConfig(nx=256, ny=256, nz=128, sea_level=4.0, base_height=5.0, hills=2.0, mountains=3.0, snow_line=11.0, seed=3, rivers=0)
+CFG = VoxelConfig(nx=256, ny=256, nz=192, sea_level=4.0, base_height=5.0, hills=2.0, mountains=3.0, snow_line=11.0, seed=3, rivers=0,
+                  river_size=0.0, origin=(-72.0, 376.0))  # a shore: lakes and land (the endless land at that spot)
 
 
 @pytest.fixture(scope="module")
