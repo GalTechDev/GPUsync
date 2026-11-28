@@ -145,6 +145,7 @@ class VoxelWorld:
         prm[3:12] = (cfg.seed, cfg.sea_level / vs, cfg.base_height / vs, cfg.hills / vs, cfg.mountains / vs, cfg.scale / vs,
                      cfg.continents / vs, cfg.moisture_scale / vs, cfg.snow_line / vs)  # fmt: skip
         prm[12:16] = (cfg.caves, cfg.cave_scale / vs, cfg.cave_depth / vs, cfg.dirt_depth / vs)
+        prm[19] = 0.1 / vs
         return prm
 
     def _trees(self, height: np.ndarray, biome: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -153,6 +154,7 @@ class VoxelWorld:
         cfg, vs = self.config, self.config.voxel
         rng = np.random.default_rng(cfg.seed * 7 + 3)
         cell = int(round(5.0 / vs))
+        k = 0.1 / vs  # tree sizes below are given in voxels of 10 cm
         chance = {0: 0.08, 1: 0.9, 2: 0.03, 3: 0.0, 4: 0.05, 5: 0.6}
         rows = []
         if cfg.trees:
@@ -162,15 +164,15 @@ class VoxelWorld:
                     y = cy + rng.uniform(0.2, 0.8) * cell
                     i, j = int(x), int(y)
                     kind = int(biome[j, i])
-                    if rng.random() >= chance[kind] or height[j, i] < cfg.sea_level / vs + 3.0:
+                    if rng.random() >= chance[kind] or height[j, i] < cfg.sea_level / vs + 3.0 * k:
                         continue
                     base = math.floor(height[j, i]) + 1.0
                     conifer = kind in (4, 5)
                     if conifer:
-                        trunk, radius, crown, crown_h = rng.uniform(55, 95), rng.uniform(1.4, 1.9), rng.uniform(14, 22), 0.0
+                        trunk, radius, crown, crown_h = rng.uniform(55, 95) * k, rng.uniform(1.4, 1.9) * k, rng.uniform(14, 22) * k, 0.0
                     else:
-                        trunk, radius, crown, crown_h = rng.uniform(35, 60), rng.uniform(1.5, 2.3), rng.uniform(17, 28), rng.uniform(26, 40)
-                    top = base + trunk + crown_h * 0.65 + 2
+                        trunk, radius, crown, crown_h = rng.uniform(35, 60) * k, rng.uniform(1.5, 2.3) * k, rng.uniform(17, 28) * k, rng.uniform(26, 40) * k
+                    top = base + trunk + crown_h * 0.65 + 2 * k
                     if top >= cfg.nz - 2:
                         continue
                     rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
@@ -180,8 +182,8 @@ class VoxelWorld:
         fill = np.zeros((by, bx), dtype=np.int32)
         treetop = np.zeros((by, bx), dtype=np.float32)
         for t, (x, y, base, trunk, radius, crown, crown_h, kind) in enumerate(rows):
-            reach = max(crown, radius) + 1.0
-            top = base + trunk + (crown_h * 0.65 if kind < 0.5 else 0.0) + 2.0
+            reach = max(crown, radius) + k
+            top = base + trunk + (crown_h * 0.65 if kind < 0.5 else 0.0) + 2.0 * k
             for j in range(max(int((y - reach) // 8), 0), min(int((y + reach) // 8), by - 1) + 1):
                 for i in range(max(int((x - reach) // 8), 0), min(int((x + reach) // 8), bx - 1) + 1):
                     if fill[j, i] < 4:
@@ -472,13 +474,14 @@ class VoxelWorld:
         return far
 
 
-def rules() -> np.ndarray:
+def rules(voxel: float = 0.1) -> np.ndarray:
     """`(256, 8)` int32: kind (0 air, 1 solid, 2 granular, 3 burning), span, material when it catches fire (0: never),
-    material left when burnt out (0: air), rank (0: foliage, 1: the rest) — the table of `kernels/kvoxsim.py`."""
+    material left when burnt out (0: air), rank (0: foliage, 1: the rest) — the table of `kernels/kvoxsim.py`. The
+    spans are given for voxels of 10 cm and scaled to `voxel` (m)."""
     r = np.zeros((256, 8), dtype=np.int32)
     for i, m in enumerate(MATERIALS[1:], start=1):
         r[i, 0] = 3 if m.burning else 2 if m.granular else 1
-        r[i, 1] = m.span
+        r[i, 1] = int(round(m.span * 0.1 / voxel))
         r[i, 2] = MATERIAL_INDEX[m.burns] if m.burns else 0
         r[i, 3] = MATERIAL_INDEX[m.ashes] if m.ashes else 0
         r[i, 4] = 0 if ("leaves" in m.name or "needles" in m.name) else 1

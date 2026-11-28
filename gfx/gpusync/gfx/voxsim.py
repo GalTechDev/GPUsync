@@ -19,9 +19,9 @@ from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill
 from .kernels.kvoxsim import vs_fall, vs_fire, vs_ignite, vs_snapshot, vs_support
 from .voxels import MATERIAL_INDEX, rules
 
-# Margins of a box around an edit, in bricks of 8 voxels: sideways, below, above (a tree cut at its foot is 9 m tall)
-MARGIN = (4, 3, 12)
-MAX_BRICKS = 24 * 24 * 24  # a larger box is cut (memory, and time per frame)
+# Margins of a box around an edit (m): sideways, below, above (a tree cut at its foot is 9 m tall); the largest box (m³)
+MARGIN_M = (3.2, 2.4, 9.6)
+MAX_VOLUME = 19.2**3
 
 
 class _Box:
@@ -51,7 +51,7 @@ class VoxelPhysics:
 
     def __init__(self, world, *, iterations: int = 4, passes: int = 1, max_boxes: int = 6) -> None:
         self.world, self.device = world, world.device
-        self.rules = upload_i32(rules(), device=self.device)
+        self.rules = upload_i32(rules(world.config.voxel), device=self.device)
         self.iterations, self.passes, self.max_boxes = iterations, passes, max_boxes
         self.boxes: list[_Box] = []
         self.frame = 0
@@ -66,6 +66,9 @@ class VoxelPhysics:
         """Wakes the area around bricks `lo` … `lo + span` (an edit): merged with the boxes it overlaps while the
         union stays small enough, otherwise a box of its own."""
         dims = self.world.dims
+        brick = 8 * self.world.config.voxel
+        MARGIN = tuple(int(np.ceil(m / brick)) for m in MARGIN_M)
+        MAX_BRICKS = int(MAX_VOLUME / brick**3)
         lo, span = np.asarray(lo), np.asarray(span)
         lo2 = np.maximum(lo - np.array([MARGIN[0], MARGIN[0], MARGIN[1]]), 0)
         hi2 = np.minimum(lo + span + np.array([MARGIN[0], MARGIN[0], MARGIN[2]]), dims)

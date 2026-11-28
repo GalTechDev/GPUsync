@@ -8,7 +8,8 @@
 `prm` (f32[32]): 0-2 brick counts, 3 seed, 4 sea level (voxels), 5 base height, 6 hill amplitude, 7 mountain
 amplitude, 8 horizontal scale of the hills (voxels), 9 scale of the continents, 10 scale of the moisture,
 11 snow line, 12 cave threshold, 13 scale of the caves, 14 minimum depth of the caves, 15 dirt depth, 16-17 offset of
-the columns and 18 their step (voxels; `vox_columns` only, 0: the world itself)."""
+the columns and 18 their step (voxels; `vox_columns` only, 0: the world itself), 19 voxels per 10 cm (the sizes of
+details: shore, ore clusters, trunks, are given at 10 cm)."""
 
 import gpusync as gs
 
@@ -79,9 +80,9 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
     height = prm[5] + continent * prm[6] * 1.2 + hills * prm[6] * 0.6 + mountain_mask * val[2] * prm[7]
     moisture = gs.min(gs.max((val[3] - 0.5) * 2.5 + 0.5, 0.0), 1.0)
     biome = 0
-    if height < prm[4] + 4.0:
+    if height < prm[4] + 4.0 * prm[19]:
         biome = 3
-    elif mountain_mask > 0.35 and height > prm[11] - 25.0:
+    elif mountain_mask > 0.35 and height > prm[11] - 25.0 * prm[19]:
         biome = 4
     elif mountain_mask > 0.2:
         biome = 5
@@ -211,7 +212,7 @@ def vox_fill_map(
                                 m = 23
                             elif kind == 3:
                                 m = 4
-                                if float(z) < prm[4] - 6.0:
+                                if float(z) < prm[4] - 6.0 * prm[19]:
                                     m = 9
                             elif kind == 4:
                                 m = 3
@@ -219,28 +220,29 @@ def vox_fill_map(
                                     m = 5
                             elif kind == 5:
                                 m = 1
-                                if float(z) > prm[11] - 10.0:
+                                if float(z) > prm[11] - 10.0 * prm[19]:
                                     m = 5
                         elif depth <= dirt:
                             m = 2
                             if kind == 3:
                                 m = 4
-                                if depth > 3 and float(z) < prm[4] - 6.0:
+                                if float(depth) > 3.0 * prm[19] and float(z) < prm[4] - 6.0 * prm[19]:
                                     m = 10
                             elif kind == 4:
                                 m = 3
                         else:
                             m = 3
                             # Ore veins: clusters of 40 cm, rarer and richer with depth
-                            hv = gs.u32(x >> 2) * gs.u32(73856093) ^ gs.u32(y >> 2) * gs.u32(19349663) ^ gs.u32(z >> 2) * gs.u32(83492791) ^ gs.u32(int(prm[3]))
+                            ore = int(4.0 * prm[19])
+                            hv = gs.u32(x // ore) * gs.u32(73856093) ^ gs.u32(y // ore) * gs.u32(19349663) ^ gs.u32(z // ore) * gs.u32(83492791) ^ gs.u32(int(prm[3]))
                             hv = (hv ^ (hv >> gs.u32(13))) * gs.u32(1274126177)
                             hv = hv ^ (hv >> gs.u32(16))
                             roll = int(hv % gs.u32(1000))
                             if roll < 6:
                                 m = 11
-                            elif roll < 9 and depth > 30:
+                            elif roll < 9 and float(depth) > 30.0 * prm[19]:
                                 m = 12
-                            elif roll < 10 and depth > 60:
+                            elif roll < 10 and float(depth) > 60.0 * prm[19]:
                                 m = 13
                             elif roll > 960:
                                 m = 14
@@ -279,8 +281,8 @@ def vox_fill_map(
                                 dz = float(z) + 0.5 - trees[ti, 2]
                                 r2 = dx * dx + dy * dy
                                 # Trunk tapering to 60 % at the top, a little wider at the foot
-                                tr = trees[ti, 4] * (1.0 - 0.4 * gs.min(gs.max(dz / trees[ti, 3], 0.0), 1.0)) + 0.8 * gs.max(1.0 - dz / 4.0, 0.0)
-                                if dz >= -1.0 and dz < trees[ti, 3] and r2 < tr * tr:
+                                tr = trees[ti, 4] * (1.0 - 0.4 * gs.min(gs.max(dz / trees[ti, 3], 0.0), 1.0)) + 0.8 * prm[19] * gs.max(1.0 - dz / (4.0 * prm[19]), 0.0)
+                                if dz >= -prm[19] and dz < trees[ti, 3] and r2 < tr * tr:
                                     m = 6
                                 else:
                                     cr = trees[ti, 5]
@@ -315,7 +317,7 @@ def vox_fill_map(
                                         if zz > 0.0 and zz < hc:
                                             rad = cr * (1.0 - zz / hc)
                                             # Layered branches: wider every 60 cm
-                                            rad = rad * (0.75 + 0.25 * (1.0 - ((zz / 6.0) - gs.floor(zz / 6.0))))
+                                            rad = rad * (0.75 + 0.25 * (1.0 - ((zz / (6.0 * prm[19])) - gs.floor(zz / (6.0 * prm[19])))))
                                             if r2 < rad * rad and gap > 0.12:
                                                 m = 22
                     word = word | (gs.u32(m) << gs.u32(k * 8))

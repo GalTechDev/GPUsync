@@ -13,9 +13,12 @@ from .kernels.kvoxlight import vl_gather, vl_spread
 
 
 class VoxelLight:
-    """A window of `size` × `size` cells of 0.4 m (4 voxels) around the camera, over the whole height of the world."""
+    """A window of `size` × `size` cells of 4 voxels (0.4 m at 10 cm; by default 51 m wide) around the camera, over the
+    whole height of the world."""
 
-    def __init__(self, world, *, size: int = 128, steps: int = 2, regather: int = 12) -> None:
+    def __init__(self, world, *, size: int | None = None, steps: int = 2, regather: int = 12) -> None:
+        # 51 m of window whatever the voxel size
+        size = size or int(round(128 * 0.1 / world.config.voxel / 8)) * 8
         self.world, self.device = world, world.device
         self.size, self.steps, self.regather = size, steps, regather
         self._gathered, self._key = None, None
