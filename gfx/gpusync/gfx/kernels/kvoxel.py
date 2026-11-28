@@ -197,7 +197,9 @@ def vox_render(
     47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view), 80 snow line (m), 81 top of the highest brick holding anything (voxels): rays going up stop there, 82 the sea of the far relief left to
     the water layer (1: its bottom is drawn, the layer draws the open sea over it), 83 cross-fade band of this world
     toward a coarser one around it (m; 0: none), 84 frame of the dither, 85 band of the hole toward the finer world
-    in it (m), 86 top of the hole (m: the finer world's top; above it, this world is drawn).
+    in it (m), 86 top of the hole (m: the finer world's top; above it, this world is drawn), 87 the far relief's heights to this
+    frame (m: it was made with another floor), 88 its highest summit in this frame (m), 89-91 the corner and cell of its fine map near (m; 0: none), 92 the
+    first row of the coarse map, 93 the side of the fine map, 94 of the coarse one (cells).
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
@@ -1140,13 +1142,17 @@ def vox_render(
     far_d = 0.0
     # Camera over the voxel world (seen from above, the voxels are in front) or beside it (the far terrain may hide them)
     beside = prm[64] < 0.0 or prm[65] < 0.0 or prm[64] > lim[0] * vs or prm[65] > lim[1] * vs
-    if (hit_cell < 0 or beside) and prm[46] > 0.0 and vdz < 0.35:
+    if (hit_cell < 0 or beside) and prm[46] > 0.0 and vdz < 0.6:
         # Far terrain: march the height field outside the footprint of the voxel world (steps from the height above)
         fcs = prm[46]
+        lv_x0 = prm[44]
+        lv_y0 = prm[45]
+        lv_off = int(prm[92])
+        lv_n = prm[94]
         tm = 0.0
         prev = tm
-        for fit in range(160):
-            if tm > 2500.0:
+        for fit in range(256):
+            if tm > 14000.0:
                 break
             fqx = prm[64] + vdx * tm
             fqy = prm[65] + vdy * tm
@@ -1157,15 +1163,31 @@ def vox_render(
                 tm = far_t * vs + 0.01
                 prev = tm
                 continue
-            ffu = (fqx - prm[44]) / fcs - 0.5
-            ffv = (fqy - prm[45]) / fcs - 0.5
-            if ffu < 0.0 or ffv < 0.0 or ffu >= float(far.shape[1] - 1) or ffv >= float(far.shape[0] - 1):
+            # Two maps in one array: the fine one (rows from 0, `prm[89:92]` its corner and cell, `prm[93]` its side)
+            # near, the coarse one (rows from `prm[92]`, `prm[44:47]`, `prm[94]` its side) to the horizon
+            lv_x0 = prm[44]
+            lv_y0 = prm[45]
+            fcs = prm[46]
+            lv_off = int(prm[92])
+            lv_n = prm[94]
+            if prm[91] > 0.0:
+                fnu = (fqx - prm[89]) / prm[91] - 0.5
+                fnv = (fqy - prm[90]) / prm[91] - 0.5
+                if fnu >= 0.0 and fnv >= 0.0 and fnu < prm[93] - 1.0 and fnv < prm[93] - 1.0:
+                    lv_x0 = prm[89]
+                    lv_y0 = prm[90]
+                    fcs = prm[91]
+                    lv_off = 0
+                    lv_n = prm[93]
+            ffu = (fqx - lv_x0) / fcs - 0.5
+            ffv = (fqy - lv_y0) / fcs - 0.5
+            if ffu < 0.0 or ffv < 0.0 or ffu >= lv_n - 1.0 or ffv >= lv_n - 1.0:
                 break
             fiu = int(ffu)
-            fiv = int(ffv)
+            fiv = int(ffv) + lv_off
             fgu = ffu - float(fiu)
-            fgv = ffv - float(fiv)
-            hf = (far[fiv, fiu, 0] * (1.0 - fgu) + far[fiv, fiu + 1, 0] * fgu) * (1.0 - fgv) + (far[fiv + 1, fiu, 0] * (1.0 - fgu) + far[fiv + 1, fiu + 1, 0] * fgu) * fgv
+            fgv = ffv - float(int(ffv))
+            hf = (far[fiv, fiu, 0] * (1.0 - fgu) + far[fiv, fiu + 1, 0] * fgu) * (1.0 - fgv) + (far[fiv + 1, fiu, 0] * (1.0 - fgu) + far[fiv + 1, fiu + 1, 0] * fgu) * fgv + prm[87]
             # (the sea left to the water layer when it draws it: `prm[82]`, the bottom is met)
             ground = hf if prm[82] > 0.5 else gs.max(hf, prm[47])
             if fqz <= ground:
@@ -1174,13 +1196,14 @@ def vox_render(
                 hi_t = tm
                 for fk in range(5):
                     mid = 0.5 * (lo_t + hi_t)
-                    fmx = (prm[64] + vdx * mid - prm[44]) / fcs - 0.5
-                    fmy = (prm[65] + vdy * mid - prm[45]) / fcs - 0.5
-                    fmu = int(gs.min(gs.max(fmx, 0.0), float(far.shape[1] - 2)))
-                    fmv = int(gs.min(gs.max(fmy, 0.0), float(far.shape[0] - 2)))
+                    fmx = (prm[64] + vdx * mid - lv_x0) / fcs - 0.5
+                    fmy = (prm[65] + vdy * mid - lv_y0) / fcs - 0.5
+                    fmu = int(gs.min(gs.max(fmx, 0.0), lv_n - 2.0))
+                    fmv0 = int(gs.min(gs.max(fmy, 0.0), lv_n - 2.0))
                     fmgu = gs.min(gs.max(fmx - float(fmu), 0.0), 1.0)
-                    fmgv = gs.min(gs.max(fmy - float(fmv), 0.0), 1.0)
-                    fmh = (far[fmv, fmu, 0] * (1.0 - fmgu) + far[fmv, fmu + 1, 0] * fmgu) * (1.0 - fmgv) + (far[fmv + 1, fmu, 0] * (1.0 - fmgu) + far[fmv + 1, fmu + 1, 0] * fmgu) * fmgv
+                    fmgv = gs.min(gs.max(fmy - float(fmv0), 0.0), 1.0)
+                    fmv = fmv0 + lv_off
+                    fmh = (far[fmv, fmu, 0] * (1.0 - fmgu) + far[fmv, fmu + 1, 0] * fmgu) * (1.0 - fmgv) + (far[fmv + 1, fmu, 0] * (1.0 - fmgu) + far[fmv + 1, fmu + 1, 0] * fmgu) * fmgv + prm[87]
                     if prm[66] + vdz * mid <= (fmh if prm[82] > 0.5 else gs.max(fmh, prm[47])):
                         hi_t = mid
                     else:
@@ -1188,8 +1211,8 @@ def vox_render(
                 tm = hi_t
                 far_hit = 1
                 break
-            if vdz > 0.0 and fqz > 80.0:
-                break
+            if vdz > 0.0 and fqz > prm[88]:
+                break  # above the highest summit of the relief, going up
             prev = tm
             # Not below 1.5 % of the distance plus half a cell: rays near the horizon reach far (the halvings refine)
             tm += gs.max((fqz - ground) * 0.5, 0.015 * tm + 0.5 * fcs)
@@ -1200,17 +1223,17 @@ def vox_render(
             hit_cell = -1
             fqx = prm[64] + vdx * tm
             fqy = prm[65] + vdy * tm
-            ffu = gs.min(gs.max((fqx - prm[44]) / fcs - 0.5, 0.0), float(far.shape[1]) - 2.001)
-            ffv = gs.min(gs.max((fqy - prm[45]) / fcs - 0.5, 0.0), float(far.shape[0]) - 2.001)
+            ffu = gs.min(gs.max((fqx - lv_x0) / fcs - 0.5, 0.0), lv_n - 2.001)
+            ffv = gs.min(gs.max((fqy - lv_y0) / fcs - 0.5, 0.0), lv_n - 2.001)
             fiu = int(ffu)
-            fiv = int(ffv)
+            fiv = int(ffv) + lv_off
             fgu = ffu - float(fiu)
-            fgv = ffv - float(fiv)
+            fgv = ffv - float(int(ffv))
             h00 = far[fiv, fiu, 0]
             h10 = far[fiv, fiu + 1, 0]
             h01 = far[fiv + 1, fiu, 0]
             h11 = far[fiv + 1, fiu + 1, 0]
-            hf = (h00 * (1.0 - fgu) + h10 * fgu) * (1.0 - fgv) + (h01 * (1.0 - fgu) + h11 * fgu) * fgv
+            hf = (h00 * (1.0 - fgu) + h10 * fgu) * (1.0 - fgv) + (h01 * (1.0 - fgu) + h11 * fgu) * fgv + prm[87]
             fsx = ((1.0 - fgv) * (h10 - h00) + fgv * (h11 - h01)) / fcs
             fsy = ((1.0 - fgu) * (h01 - h00) + fgu * (h11 - h10)) / fcs
             fn = gs.sqrt(fsx * fsx + fsy * fsy + 1.0)

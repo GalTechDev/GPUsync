@@ -26,7 +26,7 @@ def test_generation_layers_and_storage(world):
         top = np.flatnonzero(SOLID[col])
         assert len(top)
         surface = top[top <= world.heightmap[y, x] / 0.1 + 1][-1]
-        assert col[surface] in (1, 3, 4, 5, 9, 22, 23, 24, 47) and col[0] == 3  # forest floors: needles, moss, litter
+        assert col[surface] in (1, 3, 4, 5, 6, 9, 22, 23, 24, 38, 39, 40, 41, 47) and col[0] == 3  # forest floors, logs
     assert 0 < world.stored < world.bricks // 2
     assert set(np.unique(world.biome)) <= set(range(6))
 
@@ -82,7 +82,7 @@ def test_endless_land_is_the_same_wherever_generated_and_has_rivers():
     b = other.probe((0, 0, 0), (384, 256, 128))
     assert (a == b).mean() > 0.999
     # Rivers: somewhere in a large land, a channel whose water lies above its bed and below its banks
-    big = VoxelWorld(VoxelConfig(nx=1024, ny=1024, nz=384, trees=False, origin=(20.0, -235.0)))  # a river there
+    big = VoxelWorld(VoxelConfig(nx=1024, ny=1024, nz=384, trees=False, origin=(4644.8, -2787.2)))  # a river there
     level = big.river_level
     assert (level > 0).any()
     wet = level > 0

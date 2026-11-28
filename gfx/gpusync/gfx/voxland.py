@@ -91,10 +91,12 @@ class VoxelLandscape:
         key = id(far[0])
         if getattr(self, "_far_key", None) != key:
             self._far_h, self._far_key = far[0].numpy()[..., 0], key
-        x0, y0, cell = far[2]
-        i, j = int(math.floor((rx - x0) / cell)), int(math.floor((ry - y0) / cell))
-        if 0 <= i < self._far_h.shape[1] and 0 <= j < self._far_h.shape[0]:
-            return float(self._far_h[j, i]) - self.shift[2]
+        # The fine map near (rows from 0), the coarse one beyond (rows after it)
+        nf, nc = ring.FINE_CELLS, ring.FAR_CELLS
+        for (x0, y0, cell), row, side in ((far[1], 0, nf), (far[2], nf, nc)):
+            i, j = int(math.floor((rx - x0) / cell)), int(math.floor((ry - y0) / cell))
+            if 0 <= i < side and 0 <= j < side:
+                return float(self._far_h[row + j, i]) + far[3] - self.shift[2]
         return None
 
     BAND = 12.8  # m: the cross-fade between the two worlds along the edge of the detailed one

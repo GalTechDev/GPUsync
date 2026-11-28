@@ -32,7 +32,7 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
     altitude) and moisture. 0 plains, 1 forest, 2 dry land, 3 shore, 4 mountain, 5 taiga, 6 river bed, 7 desert,
     8 tundra. `prm`: 3 seed, 4 sea level, 5 height of the land, 6 hills, 7 mountains, 8 size of the hills, 9 of the
     continents, 10 of the moisture, 11 snow line, 19 voxels per 10 cm, 20 size of the river network (0: no river),
-    21 size of the climate (all in voxels)."""
+    21 size of the climate, 23 size of the mountain ranges, 24 of the mountains (all in voxels)."""
     j, i = gs.index()
     step = prm[18] if prm[18] > 0.0 else 1.0
     x = prm[16] + (float(i) + 0.5) * step
@@ -55,10 +55,10 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
         elif f == 3:
             octaves = 6
         elif f == 4:
-            scale = prm[8] * 4.0
-            octaves = 6
+            scale = prm[24] if prm[24] > 0.0 else prm[8] * 4.0
+            octaves = 8
         elif f == 5:
-            scale = prm[9] * 0.55
+            scale = prm[23] if prm[23] > 0.0 else prm[9] * 0.55
         elif f == 6:
             scale = prm[10]
             octaves = 3
@@ -86,7 +86,7 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
         norm = 0.0
         gdx = 0.0
         gdy = 0.0
-        for o in range(6):
+        for o in range(8):
             if o < octaves:
                 u = px * freq + float(f) * 17.3 + float(o) * 3.71
                 v = py * freq - float(f) * 9.1 - float(o) * 5.13

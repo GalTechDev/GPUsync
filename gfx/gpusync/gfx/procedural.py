@@ -268,9 +268,13 @@ class CumulusField:
     def visible(self) -> list[Cumulus]:
         return [c for c, _, _ in self.clouds if c.coverage > 0.02]
 
-    def shift(self, dx: float, dy: float) -> None:
-        """The frame of the ground moved by (dx, dy) m (a world streamed through the land): the sky stays where it was."""
+    def shift(self, dx: float, dy: float, dz: float = 0.0) -> None:
+        """The frame of the ground moved by (dx, dy, dz) m (a world streamed through the land): the sky stays where it
+        was."""
         self.centre = self.centre - np.array([dx, dy])
+        self.base -= dz
         for c, _, _ in self.clouds:
             c.x -= dx
             c.y -= dy
+            c.base -= dz
+            c.top -= dz

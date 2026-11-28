@@ -126,13 +126,16 @@ class VoxelConfig:
     sea_level: float = 10.0
     base_height: float = 12.0  # height of the land away from the coast
     hills: float = 6.0  # amplitude of the hills
-    mountains: float = 62.0  # extra height of the mountain ranges
+    mountains: float = 1400.0  # extra height of the mountain ranges (summits of 1 to 1.5 km)
     scale: float = 55.0  # horizontal size of the hills
-    continents: float = 700.0  # size of the land and the seas
-    moisture_scale: float = 260.0  # size of the forests and dry areas
-    snow_line: float = 52.0
-    climate: float = 550.0  # size of the warm and cold regions (deserts, taiga, tundra)
-    river_size: float = 380.0  # size of the network of rivers (0: none)
+    range_size: float = 5000.0  # size of the regions where mountains rise
+    mountain_size: float = 2400.0  # size of the mountains
+    continents: float = 9000.0  # size of the land and the seas
+    moisture_scale: float = 1500.0  # size of the forests and dry areas
+    snow_line: float = 900.0
+    tree_line: float = 700.0  # no tree above it
+    climate: float = 4000.0  # size of the warm and cold regions (deserts, taiga, tundra)
+    river_size: float = 2500.0  # size of the network of rivers (0: none)
     dirt_depth: float = 0.6
     caves: float = 0.012  # threshold of the cave noise (larger: more caves)
     cave_scale: float = 6.0
@@ -151,20 +154,22 @@ def find_land(cfg: VoxelConfig, *, device: str | None = None) -> tuple:
     """Corner (m) of a world of `cfg`'s size on the land nearest to the middle of the endless land: inland (the ground
     of its whole footprint at the height of the land or above), plains or forest under it, no river, no desert."""
     vs = cfg.voxel
-    step = 4.0  # m between the samples of the search
+    step = 16.0  # m between the samples of the search (16 km around the middle of the land)
     n = 1024
     prm = np.zeros(32, dtype=np.float32)
     prm[3:12] = (cfg.seed, cfg.sea_level / vs, cfg.base_height / vs, cfg.hills / vs, cfg.mountains / vs, cfg.scale / vs,
                  cfg.continents / vs, cfg.moisture_scale / vs, cfg.snow_line / vs)  # fmt: skip
     prm[19] = 0.1 / vs
     prm[20], prm[21] = cfg.river_size / vs, cfg.climate / vs
+    prm[23], prm[24] = cfg.range_size / vs, cfg.mountain_size / vs
     prm[16] = prm[17] = -n * step / 2 / vs
     prm[18] = step / vs
     h, b, _, _ = (a.numpy() for a in vox_columns(np.zeros((n, n), np.float32), prm, device=device))
     inland = cfg.sea_level + (cfg.base_height - cfg.sea_level) * 0.9
     good = (h * vs >= inland) & np.isin(b, (0, 1))
     # The whole footprint good: a box sum over the integral image
-    fx, fy = max(int(np.ceil(cfg.nx * vs / step)), 1), max(int(np.ceil(cfg.ny * vs / step)), 1)
+    # (with a margin of one sample around: the corner is then moved onto the grid of chunks)
+    fx, fy = int(np.ceil(cfg.nx * vs / step)) + 2, int(np.ceil(cfg.ny * vs / step)) + 2
     c = np.pad(good.astype(np.int32).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
     box = c[fy:, fx:] - c[:-fy, fx:] - c[fy:, :-fx] + c[:-fy, :-fx]
     jj, ii = np.nonzero(box == fx * fy)
@@ -173,9 +178,10 @@ def find_land(cfg: VoxelConfig, *, device: str | None = None) -> tuple:
         return (-half[0], -half[1])
     # Corners of the footprints: the one nearest the middle
     k = int(np.argmin((ii + fx / 2 - n / 2) ** 2 + (jj + fy / 2 - n / 2) ** 2))
-    x0, y0 = (ii[k] - n / 2) * step, (jj[k] - n / 2) * step
-    # Whole bricks: the world's bricks fall on the grid of bricks of the land
-    snap = 8 * vs
+    x0, y0 = (ii[k] + 1 - n / 2) * step, (jj[k] + 1 - n / 2) * step
+    # Whole chunks (8 bricks): the world's bricks and its chunks fall on those of the land (a chunk leaves a world
+    # streamed through it whole, and is kept whole)
+    snap = 64 * vs
     return (float(np.ceil(x0 / snap) * snap), float(np.ceil(y0 / snap) * snap))
 
 
@@ -237,6 +243,7 @@ class VoxelWorld:
         # the floor itself for what depends on the altitude (caves, ores, strata)
         prm[4], prm[5], prm[11] = (cfg.sea_level - cfg.floor) / vs, (cfg.base_height - cfg.floor) / vs, (cfg.snow_line - cfg.floor) / vs
         prm[22] = round(cfg.floor / vs)
+        prm[23], prm[24] = cfg.range_size / vs, cfg.mountain_size / vs
         return prm
 
     def _origin_vox(self) -> tuple:
@@ -258,7 +265,8 @@ class VoxelWorld:
             # afar: the same places, species, sizes and colours as the grown ones
             from .voxtrees import simple_forest
 
-            for row in simple_forest(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad, sea=cfg.sea_level - cfg.floor):
+            for row in simple_forest(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad, sea=cfg.sea_level - cfg.floor,
+                                     tree_line=cfg.tree_line - cfg.floor):  # fmt: skip
                 if row[2] + row[3] + row[6] < cfg.nz - 2:
                     rows.append(row)
         if cfg.trees:
@@ -492,7 +500,8 @@ class VoxelWorld:
             from .voxtrees import forest
 
             ox_, oy_ = self._origin_vox()
-            segs, tufts, trunks = forest(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad), sea=cfg.sea_level, floor=int(round(cfg.floor / cfg.voxel)))
+            segs, tufts, trunks = forest(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad), sea=cfg.sea_level, floor=int(round(cfg.floor / cfg.voxel)),
+                                          tree_line=cfg.tree_line)  # fmt: skip
             # Back into this world's frame (trees of the margin reach in; what falls outside is not drawn)
             segs[:, [0, 1, 3, 4]] -= pad
             tufts[:, [0, 1]] -= pad
@@ -531,7 +540,7 @@ class VoxelWorld:
         self.redo_stack.clear()
         if self.physics is not None:
             self.physics.boxes.clear()
-        self._far = None
+        self._far_land = None
         if self.water is not None or self.weather is not None:
             self._changed()
 
@@ -859,6 +868,8 @@ class VoxelWorld:
             objs = self._no_objs
         far = self.far_terrain()
         prm[44:48] = (*far[2], self.sea_local + self.tide)
+        prm[87], prm[88] = far[3], self._far_top
+        prm[89:92], prm[92], prm[93], prm[94] = far[1], self.FINE_CELLS, self.FINE_CELLS, self.FAR_CELLS
         if not self.far_enabled:
             prm[46] = 0.0
         fp = getattr(self, "sea_footprint", None)
@@ -915,41 +926,54 @@ class VoxelWorld:
 
     # ── Far terrain ──
 
-    FAR_CELLS, FAR_CELL = 1024, 2.0  # beyond the voxels: a height field of 2 km at 2 m
+    FAR_CELLS, FAR_CELL = 2048, 6.0  # beyond the voxels: a height field of 12 km at 6 m
+    FINE_CELLS, FINE_CELL = 1024, 2.0  # and of 2 km at 2 m near
+
+    def _far_map(self, centre, n: int, cell: float) -> tuple:
+        """Heights (m above the floor) and biomes of `n` × `n` cells of `cell` m around `centre` (land, m), with woods."""
+        cfg, vs = self.config, self.config.voxel
+        prm = self._gen_params()
+        prm[16] = (centre[0] - n * cell / 2) / vs
+        prm[17] = (centre[1] - n * cell / 2) / vs
+        prm[18] = cell / vs
+        h, bm, _, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
+        h, bm = h.numpy() * vs, bm.numpy()
+        # Woods: the canopy over the ground where trees stand (a closed one in forests and taiga, single crowns
+        # elsewhere), lumpy, marked by biome + 16 (shaded as leaves): from afar a forest is a dark mass with an edge
+        gi = np.floor(prm[16] * vs / cell).astype(np.int64) + np.arange(n)
+        gj = np.floor(prm[17] * vs / cell).astype(np.int64) + np.arange(n)
+        hh = (gi[None, :] * 73856093) ^ (gj[:, None] * 19349663) ^ (cfg.seed * 83492791)
+        hh = ((hh ^ (hh >> 13)) * 1274126177) & 0xFFFFFFFF
+        r1 = ((hh >> 8) & 1023) / 1023.0
+        r2 = ((hh >> 18) & 1023) / 1023.0
+        share = np.select([bm == 1, bm == 5, bm == 0, bm == 2, bm == 4, bm == 8], [0.85, 0.75, 0.12, 0.08, 0.15, 0.04], 0.0)
+        wood = (r1 < share) & (h > cfg.sea_level - cfg.floor + 0.5) & (h < cfg.tree_line - cfg.floor)
+        tall = np.where(np.isin(bm, (5, 4, 8)), 9.0, 7.0)
+        h = np.where(wood, h + tall * (0.6 + 0.6 * r2), h)
+        bm = np.where(wood, bm + 16, bm)
+        return h, bm, (prm[16] * vs, prm[17] * vs)
 
     def far_terrain(self):
-        """`(heights, biomes, (x0, y0, cell))`: the landscape around the voxel world, from the same noise (heights and
-        biomes in m), so that it goes on without an edge. Made once."""
-        far = getattr(self, "_far", None)
-        if far is None:
-            cfg, vs = self.config, self.config.voxel
-            n, cell = self.FAR_CELLS, self.FAR_CELL
-            step = cell / vs
-            prm = self._gen_params()
-            prm[16] += cfg.nx / 2 - n * step / 2
-            prm[17] += cfg.ny / 2 - n * step / 2
-            prm[18] = step
-            h, bm, _, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
-            h, bm = h.numpy() * vs, bm.numpy()
-            # Woods: the canopy over the ground where trees stand (a closed one in forests and taiga, single crowns
-            # elsewhere), lumpy, marked by biome + 16 (shaded as leaves): from afar a forest is a dark mass with an edge
-            gi = np.floor(prm[16] * vs / cell).astype(np.int64) + np.arange(n)
-            gj = np.floor(prm[17] * vs / cell).astype(np.int64) + np.arange(n)
-            hh = (gi[None, :] * 73856093) ^ (gj[:, None] * 19349663) ^ (cfg.seed * 83492791)
-            hh = ((hh ^ (hh >> 13)) * 1274126177) & 0xFFFFFFFF
-            r1 = ((hh >> 8) & 1023) / 1023.0
-            r2 = ((hh >> 18) & 1023) / 1023.0
-            share = np.select([bm == 1, bm == 5, bm == 0, bm == 2, bm == 4, bm == 8], [0.85, 0.75, 0.12, 0.08, 0.15, 0.04], 0.0)
-            wood = (r1 < share) & (h > cfg.sea_level - cfg.floor + 0.5)
-            tall = np.where(np.isin(bm, (5, 4, 8)), 9.0, 7.0)
-            h = np.where(wood, h + tall * (0.6 + 0.6 * r2), h)
-            bm = np.where(wood, bm + 16, bm)
-            both = np.stack([h, bm], axis=-1).astype(np.float32)
-            # Its corner in the frame of this world (its own voxels start at 0)
-            self._far = far = (upload_f32(both, device=self.device), None,
-                               (prm[16] * vs - cfg.origin[0], prm[17] * vs - cfg.origin[1], cell))  # fmt: skip
-        return far
-
+        """`(maps, fine, (x0, y0, cell), offset)`: the landscape around the voxel world, from the same noise, so that it
+        goes on without an edge: a fine map of 2 km at 2 m near and a coarse one of 12 km at 6 m to the horizon, in one
+        array (`maps[..., 0]` heights in m above the floor they were made with, `offset` m below this world's frame;
+        `[..., 1]` biomes); `fine`: its corner (x0, y0, cell) in this frame. Made in the coordinates of the land and kept
+        while the world moves through it (made again when it nears the edge of the fine map)."""
+        cfg = self.config
+        n, cell = self.FAR_CELLS, self.FAR_CELL
+        centre = np.array(cfg.origin) + np.array([cfg.nx, cfg.ny]) * cfg.voxel / 2
+        far = getattr(self, "_far_land", None)
+        if far is None or np.abs(centre - far[3]).max() > self.FINE_CELLS * self.FINE_CELL / 4:
+            hc, bc, cc = self._far_map(centre, n, cell)
+            hf_, bf, cf = self._far_map(centre, self.FINE_CELLS, self.FINE_CELL)
+            both = np.zeros((self.FINE_CELLS + n, max(n, self.FINE_CELLS), 2), np.float32)
+            both[: self.FINE_CELLS, : self.FINE_CELLS] = np.stack([hf_, bf], -1)
+            both[self.FINE_CELLS :, :n] = np.stack([hc, bc], -1)
+            self._far_land = far = (upload_f32(both, device=self.device), (cc, cf), cfg.floor, centre, float(max(hc.max(), hf_.max())))
+        arr, (cc, cf), floor, _, top = far
+        self._far_top = top + floor - cfg.floor
+        self._far_fine = (cf[0] - cfg.origin[0], cf[1] - cfg.origin[1], self.FINE_CELL)
+        return arr, self._far_fine, (cc[0] - cfg.origin[0], cc[1] - cfg.origin[1], cell), floor - cfg.floor
 
 def rules(voxel: float = 0.1) -> np.ndarray:
     """`(256, 8)` int32: kind (0 air, 1 solid, 2 granular, 3 burning), span, material when it catches fire (0: never),

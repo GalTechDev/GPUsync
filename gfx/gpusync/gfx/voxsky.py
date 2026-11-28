@@ -39,7 +39,7 @@ class SkyLayers:
         cirrus = min(max(0.2 + 0.5 * hum - 0.4 * c * c, 0.0), 0.8)
         return alto, cirrus
 
-    def apply(self, rgb, dist, cam, light: dict, weather=None, origin=(0.0, 0.0), dt: float = 0.0):
+    def apply(self, rgb, dist, cam, light: dict, weather=None, origin=(0.0, 0.0), dt: float = 0.0, floor: float = 0.0):
         self.time += dt
         alto, cirrus = self.covers(weather)
         wind = np.asarray(weather.wind if weather is not None else (6.0, 2.0), float) * 3.0  # stronger aloft
@@ -47,7 +47,7 @@ class SkyLayers:
         prm[0:3], prm[3:6], prm[6:9] = light["dir"], light["irradiance"], light["down"]
         prm[9], prm[10:12] = self.time % 20000.0, wind
         prm[12], prm[13], prm[14] = alto, cirrus, self.seed
-        prm[15:17], prm[17], prm[18] = origin, self.mid, self.high
+        prm[15:17], prm[17], prm[18] = origin, self.mid - floor, self.high - floor  # (heights in the camera's frame)
         r, g, b = rgb
         return sky_layers(r, g, b, dist, upload_f32(np.asarray(cam, np.float32), device=self.device), prm, device=self.device)
 
@@ -59,8 +59,10 @@ class CapClouds:
     """Low clouds that catch on the summits. `ground(x, y)`: height (m) of the land at a point of the camera's frame
     (None: unknown, out of reach)."""
 
-    def __init__(self, ground, *, base: float = 58.0, count: int = 5, reach: float = 700.0, seed: int = 5) -> None:
+    def __init__(self, ground, *, base: float = 650.0, count: int = 5, reach: float = 1500.0, seed: int = 5) -> None:
+        # `base`: the base of the low clouds in the land (m); `floor`: the camera frame's floor in the land
         self.ground, self.base, self.count, self.reach = ground, base, count, reach
+        self.floor = 0.0
         self.rng = np.random.default_rng(seed)
         self.clouds: list[dict] = []
         self.centre = np.zeros(2)
@@ -85,13 +87,13 @@ class CapClouds:
             else:
                 p = self.centre + up * r.uniform(0.6, 1.0) * self.reach + np.array([-up[1], up[0]]) * r.uniform(-0.6, 0.6) * self.reach
             h = self._height(p[0], p[1], 30.0)
-            if not near_peak or h > self.base - 15.0:
+            if not near_peak or h > self.base - self.floor - 15.0:
                 break
         else:
             return
         # (smaller ones would hold no bubble: the cumulus are built of bubbles of tens of metres at least)
         radius = r.uniform(100.0, 170.0)
-        c = Cumulus(x=float(p[0]), y=float(p[1]), base=self.base, top=self.base + r.uniform(25.0, 45.0), radius=radius,
+        c = Cumulus(x=float(p[0]), y=float(p[1]), base=self.base - self.floor, top=self.base - self.floor + r.uniform(25.0, 45.0), radius=radius,
                     growth=1.2, shear=0.05, seed=int(r.integers(1, 10**6)), coverage=0.0, mass_period=400.0,
                     detail_period=90.0, erosion=0.35, base_sharpness=0.2)  # fmt: skip
         self.clouds.append({"c": c, "age": 0.0, "life": r.uniform(900.0, 2400.0), "caught": False})
@@ -110,7 +112,7 @@ class CapClouds:
             d["age"] += seconds
             h = self._height(c.x, c.y, c.radius)
             # Caught: the summit rises into the cloud; it stays, wrapped around the top, while the air is humid
-            d["caught"] = h > self.base - 15.0
+            d["caught"] = h > self.base - self.floor - 15.0
             speed = 0.04 if d["caught"] else 0.8
             c.x += wind[0] * speed * seconds
             c.y += wind[1] * speed * seconds
@@ -133,9 +135,12 @@ class CapClouds:
     def visible(self) -> list:
         return [d["c"] for d in self.clouds if d["c"].coverage > 0.02]
 
-    def shift(self, dx: float, dy: float) -> None:
+    def shift(self, dx: float, dy: float, dz: float = 0.0) -> None:
         """The camera's frame moved through the land: the clouds stay where they are in it."""
         self.centre = self.centre - np.array([dx, dy])
+        self.floor += dz
         for d in self.clouds:
             d["c"].x -= dx
             d["c"].y -= dy
+            d["c"].base -= dz
+            d["c"].top -= dz

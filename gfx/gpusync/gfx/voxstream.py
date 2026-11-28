@@ -36,7 +36,7 @@ def origin_bricks(world) -> np.ndarray:
 
 def mark_edited(world, lo, span) -> None:
     """The chunks (cubes of CHUNK bricks of the land) a change of the bricks `lo` … `lo + span` touches: their state is
-    kept when they leave the world."""
+    kept when they leave the world (whole: a streamed world sits on the grid of chunks, as `find_land` places it)."""
     ob = origin_bricks(world)
     lo = np.asarray(lo)
     hi = lo + np.asarray(span) - 1

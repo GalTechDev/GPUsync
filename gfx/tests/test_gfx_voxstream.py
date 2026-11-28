@@ -46,7 +46,7 @@ def test_water_of_the_strips_that_come_in_lies_on_their_ground():
     """The sea and rivers of a strip that came in lie on its ground (not a wall of sea standing on 0 m)."""
     from gpusync.gfx.voxwater import VoxelWater
 
-    cfg = VoxelConfig(nx=512, ny=512, nz=384, origin=(-80.0, 360.0))  # a shore
+    cfg = VoxelConfig(nx=512, ny=512, nz=384, origin=(2064.0, -736.0))  # a shore
     w = VoxelWorld(cfg)
     VoxelWater(w)
     for _ in range(6):
