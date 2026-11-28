@@ -82,25 +82,26 @@ class VoxelWater:
         return np.array([self.cell, 1.0 if full else 0.0, 0.3, WET], np.float32)
 
     def shift(self, dx: int, dy: int) -> None:
-        """The world moved by (dx, dy) voxels through the land (`voxstream.py`): the layer follows, the strip that came
-        in gets the sea and its rivers, at rest; the particles (spray) are dropped."""
-        from .voxstream import _move
+        """The world moved by (dx, dy) voxels through the land (`voxstream.py`): the layer follows (on the GPU), the strip
+        that came in gets the sea and its rivers, at rest; the particles (spray) are dropped."""
+        from .kernels.kvoxel import vox_move_map
+        from .kernels.kvoxwater import vw_refill
 
         w, dev = self.world, self.device
-        h = _move(self.h.numpy(), dx, dy, -1.0)
-        new = h < 0.0
-        src = _move(self.sources.numpy(), dx, dy, 0.0)
-        self.ground = upload_f32(_move(self.ground.numpy(), dx, dy, 0.0), device=dev)
-        self.h = upload_f32(np.maximum(h, 0.0), device=dev)
+        mv = np.array([dx, dy, 0.0, 0.0], np.float32)
+        self.h = vox_move_map(self.h, np.array([dx, dy, 0.0, 1.0], np.float32), device=dev)
+        self.sources = vox_move_map(self.sources, mv, device=dev)
+        self.ground = vox_move_map(self.ground, mv, device=dev)
         self.ground_changed(displace=False)
-        g = self.ground.numpy()
-        fill = np.maximum(w.config.sea_level + self.tide - g, 0.0)
         rl = getattr(w, "river_level", None)
-        if rl is not None:
-            fill = np.maximum(fill, np.where(rl > 0, rl - g, 0.0))
-        self.h = upload_f32(np.where(new, fill, h).astype(np.float32), device=dev)
-        self.sources = upload_f32(src, device=dev)
-        zero = np.zeros(self.shape, np.float32)
+        if rl is None:
+            rl = np.zeros(self.shape, np.float32)
+        if getattr(self, "_rl_key", None) is not id(rl):
+            self._rl, self._rl_key = upload_f32(np.asarray(rl, np.float32), device=dev), id(rl)
+        self.h = vw_refill(self.h, self.ground, self._rl, np.array([w.config.sea_level + self.tide, 0, 0, 0], np.float32), device=dev)
+        zero = getattr(self, "_zero", None)
+        if zero is None:
+            self._zero = zero = np.zeros(self.shape, np.float32)
         self.flux = tuple(upload_f32(zero, device=dev) for _ in range(4))
         self.vx = self.vy = upload_f32(zero, device=dev)
         self.state = upload_f32(np.zeros((self.pool, 8), np.float32), device=dev)

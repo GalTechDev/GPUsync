@@ -88,10 +88,11 @@ class VoxelWeather:
     def shift(self, dx: int, dy: int) -> None:
         """The world moved by (dx, dy) voxels through the land: snow and wet ground follow (none on the strip that came
         in: it settles there with the weather)."""
-        from .voxstream import _move
+        from .kernels.kvoxel import vox_move_map
 
-        self.snow = upload_f32(_move(self.snow.numpy(), dx, dy, 0.0), device=self.device)
-        self.wet = upload_f32(_move(self.wet.numpy(), dx, dy, 0.0), device=self.device)
+        mv = np.array([dx, dy, 0.0, 0.0], np.float32)
+        self.snow = vox_move_map(self.snow, mv, device=self.device)
+        self.wet = vox_move_map(self.wet, mv, device=self.device)
         self.tops_changed()
 
     def tops_changed(self) -> None:

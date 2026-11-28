@@ -1117,3 +1117,16 @@ def vw_displace(h: gs.f32["ny", "nx"], old: gs.f32["ny", "nx"], new: gs.f32["ny"
     if new[j, i] > old[j, i]:
         d = gs.max(old[j, i] + h[j, i] - new[j, i], 0.0)
     return d
+
+
+@gs.kernel
+def vw_refill(h: gs.f32["ny", "nx"], ground: gs.f32["ny", "nx"], river: gs.f32["ny", "nx"], prm: gs.f32["c4"]) -> gs.f32["ny", "nx"]:
+    """Depth of the water of a strip that came into a world moved through the land (marked −1 by `vox_move_map`): the
+    sea up to `prm[0]` (m), the rivers up to their level `river` (m; 0: none); elsewhere as it was."""
+    j, i = gs.index()
+    d = h[j, i]
+    if d < 0.0:
+        d = gs.max(prm[0] - ground[j, i], 0.0)
+        if river[j, i] > 0.0:
+            d = gs.max(d, river[j, i] - ground[j, i])
+    return d

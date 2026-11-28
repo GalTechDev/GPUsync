@@ -69,26 +69,28 @@ PIECE = 16  # bricks: the longest side of a piece of strip generated at once (on
 
 
 def strips(world, sx: int, sy: int) -> list:
-    """The pieces of strip a move of (sx, sy) bricks brings in: keys `(rect, corner of the land in bricks)` for
-    `make_piece`, each at most PIECE bricks long."""
-    nob = tuple(int(v) for v in origin_bricks(world) + np.array([sx, sy]))
+    """The pieces of land a move of (sx, sy) bricks brings in: keys `(x0, y0, x1, y1)`, rectangles of brick columns
+    of the land on a grid of PIECE bricks (the same piece serves any move that brings it in), for `make_piece`."""
+    nob = origin_bricks(world) + np.array([sx, sy])
     out = []
     for x0, y0, x1, y1 in _rects(int(world.dims[0]), int(world.dims[1]), sx, sy):
-        for a in range(x0, x1, PIECE):
-            for b in range(y0, y1, PIECE):
-                out.append(((a, b, min(a + PIECE, x1), min(b + PIECE, y1)), nob))
+        gx0, gy0, gx1, gy1 = x0 + nob[0], y0 + nob[1], x1 + nob[0], y1 + nob[1]
+        for a in range(int(gx0 // PIECE * PIECE), int(gx1), PIECE):
+            for b in range(int(gy0 // PIECE * PIECE), int(gy1), PIECE):
+                out.append((int(max(a, gx0)), int(max(b, gy0)), int(min(a + PIECE, gx1)), int(min(b + PIECE, gy1))))
     return out
 
 
 def make_piece(world, key):
-    """The strip `key = (rect, nob)` (brick columns x0, y0, x1, y1 of `world` once its corner is at `nob`, bricks of
-    the land), generated as a world of its own."""
+    """The piece of land `key` (brick columns x0, y0, x1, y1 of the land), generated as a world of its own."""
     from .voxels import VoxelWorld
 
-    (x0, y0, x1, y1), nob = key
+    x0, y0, x1, y1 = key
     cfg, vs = world.config, world.config.voxel
-    origin = (float((nob[0] + x0) * 8 * vs), float((nob[1] + y0) * 8 * vs))
-    return VoxelWorld(replace(cfg, nx=(x1 - x0) * 8, ny=(y1 - y0) * 8, origin=origin, headroom=0.0), device=world.device)
+    origin = (float(x0 * 8 * vs), float(y0 * 8 * vs))
+    piece = VoxelWorld(replace(cfg, nx=(x1 - x0) * 8, ny=(y1 - y0) * 8, origin=origin, headroom=0.0), device=world.device)
+    piece.index_host()  # read now (ahead of the move), not in the frame of the move
+    return piece
 
 
 class _Slots:
@@ -133,7 +135,7 @@ def shift_world(world, sx: int, sy: int, pieces: dict | None = None) -> np.ndarr
             w.stash[c] = (lo + np.array([*ob, 0]), span, saved.numpy(), words.numpy())
             w.edited.discard(c)
     # 2. The index of the moved window; the slots of the bricks left behind are free
-    idx = w.index.numpy().reshape(bz, by, bx)
+    idx = w.index_host().reshape(bz, by, bx)
     new = _move(idx, sx, sy, -1)
     in_use = np.zeros(max(w.stored, 1), bool)
     in_use[new[new >= 0]] = True
@@ -145,9 +147,9 @@ def shift_world(world, sx: int, sy: int, pieces: dict | None = None) -> np.ndarr
     rl = _move(w.river_level, sx * 8, sy * 8, 0.0)
     copies = []
     for key in strips(w, sx, sy):
-        (x0, y0, x1, y1), _ = key
+        x0, y0, x1, y1 = key[0] - int(nob[0]), key[1] - int(nob[1]), key[2] - int(nob[0]), key[3] - int(nob[1])
         piece = (pieces or {}).get(key) or make_piece(w, key)
-        pidx = piece.index.numpy().reshape(bz, y1 - y0, x1 - x0)
+        pidx = piece.index_host().reshape(bz, y1 - y0, x1 - x0)
         stored = pidx >= 0
         dst = slots.take(int(stored.sum()))
         out = pidx.astype(np.int64)
@@ -170,7 +172,9 @@ def shift_world(world, sx: int, sy: int, pieces: dict | None = None) -> np.ndarr
     # 5. Into the store (grown if the slots run out)
     w.stored = slots.top
     w.ensure_capacity()
-    w.index = upload_i32(new.reshape(-1).astype(np.int32), device=dev)
+    flat = new.reshape(-1).astype(np.int32)
+    w.index = upload_i32(flat, device=dev)
+    w._index_np = flat
     for src, pairs in copies:
         if len(pairs):
             w.mat = vox_copy_slots(pairs, src, out=w.mat, device=dev)
@@ -218,23 +222,33 @@ class Streamer:
         step = self.chunk * 8 * w.config.voxel
         return d, step
 
-    def follow(self, pos) -> np.ndarray:
+    def follow(self, pos, *, prefetch: bool = True) -> np.ndarray:
+        """`prefetch`: may make a piece ahead this frame (`made` says whether it did)."""
         w = self.world
+        self.made = False
         d, step = self._need(pos)
-        # Along the axis the player is furthest out on: a move when a chunk out, pieces made ahead from half a chunk
-        ax = int(abs(d[1]) > abs(d[0]))
-        sign = 1 if d[ax] > 0 else -1
-        move = (sign * self.chunk, 0) if ax == 0 else (0, sign * self.chunk)
-        if abs(d[ax]) > 0.5 * step:
-            for key in strips(w, *move):
-                if key not in self.ready:
-                    self.ready[key] = make_piece(w, key)
-                    break
-        if abs(d[ax]) < step:
+        moves = []
+        for ax in np.argsort(-np.abs(d)):
+            sign = 1 if d[ax] > 0 else -1
+            moves.append(((sign * self.chunk, 0) if ax == 0 else (0, sign * self.chunk), abs(d[ax])))
+        # Pieces made ahead from half a chunk out, along each axis (the nearest move first)
+        if prefetch:
+            for move, dist in moves:
+                if dist > 0.5 * step and not self.made:
+                    for key in strips(w, *move):
+                        if key not in self.ready:
+                            self.ready[key] = make_piece(w, key)
+                            self.made = True
+                            break
+        move, dist = moves[0]
+        if dist < step:
             return np.zeros(3)
         keys = strips(w, *move)
-        pieces = {k: self.ready[k] for k in keys if k in self.ready}
-        offset = w.shift(*move, pieces=pieces)
-        self.ready.clear()
+        offset = w.shift(*move, pieces={k: self.ready[k] for k in keys if k in self.ready})
+        # Pieces used are in the world now; those of the land still to come are kept (a move along the other axis)
+        for k in keys:
+            self.ready.pop(k, None)
+        if len(self.ready) > 64:
+            self.ready.clear()
         self.moves += 1
         return offset

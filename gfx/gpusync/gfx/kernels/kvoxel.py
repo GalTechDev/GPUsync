@@ -194,7 +194,7 @@ def vox_render(
     0 to 1, `top` of each column in m: only the top of a column gets snow and rain), 40 autumn (leaves turn yellow,
     orange and red, tree by tree), 41 dry grass (summer drought, winter), 42-43 where in its pixel the ray passes
     (0.5: the centre; temporal reconstruction moves it), 44-45 corner of the far terrain (m), 46 its cell (m; 0: none),
-    47 sea level (m), 64-79 the camera (position, forward, right, up, tangent of half the field of view).
+    47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view).
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
@@ -343,6 +343,10 @@ def vox_render(
     tint_g = 1.0
     tint_b = 1.0
     # Free voxel objects (tufts near the camera): the window, its cells and records (`kernels/kvoxobj.py`)
+    # A hole: the footprint `prm[55:59]` (m) of a finer world drawn apart, where this world's voxels above `prm[63]`
+    # − 1000 (m) are not drawn (0: no hole)
+    hole_on = prm[54] > 0.0 and prm[63] != 0.0
+    hole_z = prm[63] - 1000.0
     ob_on = prm[62] > 0.5 and objs[0] > 0
     ob_w = objs[0]
     ob_nc = objs[1]
@@ -409,7 +413,14 @@ def vox_render(
                     break
                 bi = ((cz >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)
                 v = index[bi]
-                if v <= -2:
+                # A uniform brick reaching into the hole is walked voxel by voxel (below)
+                hole_b = 0
+                if hole_on and v <= -2:
+                    hbx = float(cx >> 3) * 8.0 * vs
+                    hby = float(cy >> 3) * 8.0 * vs
+                    if hbx + 8.0 * vs > prm[55] and hby + 8.0 * vs > prm[56] and hbx < prm[57] and hby < prm[58] and float((cz >> 3) * 8 + 8) * vs > hole_z:
+                        hole_b = 1
+                if v <= -2 and hole_b == 0:
                     found = 1
                     hit_m = -2 - v
                     hx = cx
@@ -464,8 +475,15 @@ def vox_render(
                     byb = cy >> 3
                     bzb = cz >> 3
                     for k in range(25):
-                        word = mat[v * 128 + ((cz & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
-                        m = int((word >> gs.u32((cz & 3) * 8)) & gs.u32(255))
+                        m = -2 - v
+                        if v >= 0:
+                            word = mat[v * 128 + ((cz & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
+                            m = int((word >> gs.u32((cz & 3) * 8)) & gs.u32(255))
+                        if hole_on and m != 0:
+                            hvx = (float(cx) + 0.5) * vs
+                            hvy = (float(cy) + 0.5) * vs
+                            if hvx > prm[55] and hvy > prm[56] and hvx < prm[57] and hvy < prm[58] and float(cz) * vs >= hole_z:
+                                m = 0
                         if ob_on and ((m >= 30 and m <= 36) or m == 46):
                             # A plant that is a free object in the window: drawn as that object, not here
                             ob_ci = cx - ob_wox
@@ -1396,3 +1414,18 @@ def vox_copy_slots(pairs: gs.i32["n2"], src: gs.u32["sw"], dst: gs.Out[gs.u32["d
         b = pairs[j + 1]
         for w in range(128):
             gs.write(dst, b * 128 + w, src[a * 128 + w])
+
+
+@gs.kernel
+def vox_move_map(src: gs.f32["ny", "nx"], prm: gs.f32["c4"]) -> gs.f32["ny", "nx"]:
+    """A map of the columns seen from a world moved by (`prm[0]`, `prm[1]`) columns (`voxstream.py`); what comes in
+    takes `prm[2]`, or −1 where `prm[3]` is 1 (marked for the caller to fill)."""
+    j, i = gs.index()
+    si = i + int(prm[0])
+    sj = j + int(prm[1])
+    out = prm[2]
+    if si >= 0 and sj >= 0 and si < src.shape[1] and sj < src.shape[0]:
+        out = src[sj, si]
+    elif prm[3] > 0.5:
+        out = -1.0
+    return out

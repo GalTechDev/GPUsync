@@ -245,31 +245,36 @@ class VoxelWorld:
         that reach it (8 at most) and the top of the tallest. `height`, `biome`: maps of the world with a margin of
         `pad` voxels around it (props standing just outside reach in)."""
         cfg, vs = self.config, self.config.voxel
-        rng = np.random.default_rng(cfg.seed * 7 + 3)
         k = 0.1 / vs  # sizes below are given in voxels of 10 cm
         sea = cfg.sea_level / vs
         rows = []
         if cfg.trees and cfg.old_trees:
-            cell = int(round(5.0 / vs))
-            chance = {0: 0.08, 1: 0.9, 2: 0.03, 3: 0.0, 4: 0.05, 5: 0.6, 6: 0.0}
-            for cy in range(0, cfg.ny - cell + 1, cell):
-                for cx in range(0, cfg.nx - cell + 1, cell):
-                    x = cx + rng.uniform(0.2, 0.8) * cell
-                    y = cy + rng.uniform(0.2, 0.8) * cell
-                    i, j = int(x) + pad, int(y) + pad
-                    kind = int(biome[j, i])
-                    if rng.random() >= chance.get(kind, 0.0) or height[j, i] < sea + 3.0 * k:
-                        continue
-                    base = math.floor(height[j, i]) + 1.0
-                    conifer = kind in (4, 5)
-                    if conifer:
-                        trunk, radius, crown, crown_h = rng.uniform(55, 95) * k, rng.uniform(1.4, 1.9) * k, rng.uniform(14, 22) * k, 0.0
-                    else:
-                        trunk, radius, crown, crown_h = rng.uniform(35, 60) * k, rng.uniform(1.5, 2.3) * k, rng.uniform(17, 28) * k, rng.uniform(26, 40) * k
-                    top = base + trunk + crown_h * 0.65 + 2 * k
-                    if top >= cfg.nz - 2:
-                        continue
-                    rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
+            # Simple trees (a trunk and masses of leaves, drawn by the fill kernel: no growing): for coarse worlds seen
+            # from afar. Each cell of the land draws its own, as the grown ones
+            from .voxtrees import cell_rng, cells_over
+
+            cell = 5.0 / vs
+            chance = {0: 0.10, 1: 0.6, 2: 0.06, 3: 0.03, 4: 0.1, 5: 0.5, 6: 0.0, 7: 0.0, 8: 0.03}
+            for gi, gj, ox_, oy_ in cells_over(self._origin_vox(), (cfg.nx, cfg.ny), cell, margin=pad):
+                rng = cell_rng(cfg.seed, 13, gi, gj)
+                x = (gi + rng.uniform(0.2, 0.8)) * cell - ox_
+                y = (gj + rng.uniform(0.2, 0.8)) * cell - oy_
+                if not (-pad <= x < cfg.nx + pad and -pad <= y < cfg.ny + pad):
+                    continue
+                i, j = int(math.floor(x)) + pad, int(math.floor(y)) + pad
+                kind = int(biome[j, i])
+                if rng.random() >= chance.get(kind, 0.0) or height[j, i] < sea + 3.0 * k:
+                    continue
+                base = math.floor(height[j, i]) + 1.0
+                conifer = kind in (4, 5, 8)
+                if conifer:
+                    trunk, radius, crown, crown_h = rng.uniform(55, 95) * k, rng.uniform(1.4, 1.9) * k, rng.uniform(14, 22) * k, 0.0
+                else:
+                    trunk, radius, crown, crown_h = rng.uniform(35, 60) * k, rng.uniform(1.5, 2.3) * k, rng.uniform(17, 28) * k, rng.uniform(26, 40) * k
+                top = base + trunk + crown_h * 0.65 + 2 * k
+                if top >= cfg.nz - 2:
+                    continue
+                rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
         if cfg.trees:
             # Boulders (mountains, taiga, plains, shore, tundra) and bushes (forest edges, plains, dry land). Each cell
             # of the grid of the endless land draws its own (the same whichever world generates it)
@@ -687,6 +692,22 @@ class VoxelWorld:
         if self.physics is not None and lo is not None:
             self.physics.activate_bricks(lo, span)
 
+    @property
+    def index(self):
+        """The brick index (on the GPU)."""
+        return self._index
+
+    @index.setter
+    def index(self, value) -> None:
+        self._index = value
+        self._index_np = None  # its copy on the CPU is stale
+
+    def index_host(self) -> np.ndarray:
+        """The brick index on the CPU (read back once after each change)."""
+        if getattr(self, "_index_np", None) is None:
+            self._index_np = self._index.numpy()
+        return self._index_np
+
     def shift(self, sx: int, sy: int, pieces: dict | None = None) -> np.ndarray:
         """Moves this world by (sx, sy) bricks through the endless land (`voxstream.py`; `pieces`: the strips coming in,
         made ahead); returns the offset of its frame (m): positions in it are to be moved by minus it."""
@@ -738,6 +759,15 @@ class VoxelWorld:
         if self.water is not None:
             extra["water"] = self.water.h.numpy().astype(np.float32)
             extra["water_ground"] = np.round(self.water.ground.numpy() / self.config.voxel).astype(np.int16)
+        # Chunks changed and left behind as the world moved through the land: one row each (corner, span), then their
+        # index entries and words end to end
+        if self.stash:
+            rows = [(*c, *glo, *span) for c, (glo, span, _, _) in self.stash.items()]
+            extra["stash_rows"] = np.array(rows, np.int64)
+            extra["stash_saved"] = np.concatenate([v[2] for v in self.stash.values()]).astype(np.int32)
+            extra["stash_words"] = np.concatenate([v[3] for v in self.stash.values()]).astype(np.uint32)
+        extra["edited"] = np.array(sorted(self.edited), np.int64).reshape(-1, 2)
+        extra["river_level"] = np.asarray(getattr(self, "river_level", np.zeros_like(self.heightmap)), np.float32)
         np.savez_compressed(
             path, config=json.dumps(asdict(self.config)), index=self.index.numpy(), mat=self.mat.numpy()[: self.stored * 128],
             stored=self.stored, heightmap=self.heightmap.astype(np.float32), biome=self.biome.astype(np.int8),
@@ -761,6 +791,16 @@ class VoxelWorld:
             w.tree_count = 0
             w.springs = [tuple(p) for p in d["springs"]] if "springs" in d else []
             water = d["water"].astype(np.float32) if "water" in d else None
+            w.edited = {tuple(int(v) for v in r) for r in d["edited"]} if "edited" in d else set()
+            w.river_level = d["river_level"].astype(np.float64) if "river_level" in d else np.zeros_like(w.heightmap)
+            w.config.origin = tuple(float(v) for v in w.config.origin)
+            if "stash_rows" in d:
+                at = 0
+                for r in d["stash_rows"]:
+                    c, glo, span = (int(r[0]), int(r[1])), r[2:5].copy(), r[5:8].astype(np.int32)
+                    n = int(span.prod())
+                    w.stash[c] = (glo, span, d["stash_saved"][at : at + n].copy(), d["stash_words"][at * 128 : (at + n) * 128].copy())
+                    at += n
             ground = d["water_ground"].astype(np.float32) * w.config.voxel if "water_ground" in d else None
         if water is not None:
             from .voxwater import VoxelWater
@@ -815,6 +855,9 @@ class VoxelWorld:
         fp = getattr(self, "sea_footprint", None)
         if fp is not None:
             prm[54], prm[55:59] = 1.0, fp
+            floor = getattr(self, "hole_floor", None)
+            if floor is not None:
+                prm[63] = floor + 1000.0
         prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], light["down"], ground
         prm[16], prm[17], prm[18] = haze, 3000.0, light["sky_scale"]
         prm[19:22], prm[22] = light["night_sky"], light["night"]
