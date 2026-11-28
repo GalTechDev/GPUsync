@@ -56,11 +56,6 @@ def tu_resolve(
         out_r = cr[nj, ni]
         out_g = cg[nj, ni]
         out_b = cb[nj, ni]
-    elif prm[2] > 0.0 and prm[3] > 0.5:
-        # Still camera: the pixel itself, from the previous image
-        out_r = hr[y, x]
-        out_g = hg[y, x]
-        out_b = hb[y, x]
     elif prm[2] > 0.0:
         # Colours of the new samples around: the history is kept within them
         lo_r = 1e30
@@ -78,6 +73,33 @@ def tu_resolve(
             hi_r = gs.max(hi_r, cr[qj, qi])
             hi_g = gs.max(hi_g, cg[qj, qi])
             hi_b = gs.max(hi_b, cb[qj, qi])
+        if prm[3] > 0.5:
+            # Still camera: the pixel itself, from the previous image, while the same surface is there (what moves
+            # in the world, a tuft tilting in the wind, gets the new samples instead of a trail of old ones)
+            # (the four new samples around it see what the previous image held at their own pixels: nothing moved)
+            same_s = 1
+            for n4 in range(4):
+                si = gs.min(iu + (n4 & 1), sw - 1)
+                sj = gs.min(iv + (n4 >> 1), sh - 1)
+                nd = cd[sj, si]
+                od = hd[gs.min(sj * 2 + jy, hh - 1), gs.min(si * 2 + jx, ww - 1)]
+                if nd > 1e29 or od > 1e29:
+                    if nd < 1e29 or od < 1e29:
+                        same_s = 0
+                elif gs.abs(nd - od) > 0.003 * nd + 0.005:
+                    same_s = 0
+            if same_s != 0:
+                out_r = hr[y, x]
+                out_g = hg[y, x]
+                out_b = hb[y, x]
+            else:
+                # Something moves there: the previous pixel within the colours of the new samples around (sharp, no
+                # trail of what was there before)
+                out_r = gs.min(gs.max(hr[y, x], lo_r), hi_r)
+                out_g = gs.min(gs.max(hg[y, x], lo_g), hi_g)
+                out_b = gs.min(gs.max(hb[y, x], lo_b), hi_b)
+            # Its distance: its own last sample (exact within four frames; what the test above compares)
+            d = hd[y, x]
         # Where this pixel was in the previous image
         ax = ((float(x) + 0.5) / float(ww) * 2.0 - 1.0) * float(ww) / float(hh) * cam[12]
         ay = (1.0 - (float(y) + 0.5) / float(hh) * 2.0) * cam[12]
@@ -90,7 +112,7 @@ def tu_resolve(
         py = cam[1] + dy / dn * t - prev[1]
         pz = cam[2] + dz / dn * t - prev[2]
         zf = px * prev[3] + py * prev[4] + pz * prev[5]
-        if zf > 0.05:
+        if zf > 0.05 and prm[3] < 0.5:
             qx = ((px * prev[6] + py * prev[7] + pz * prev[8]) / zf / (float(ww) / float(hh) * prev[12]) + 1.0) * 0.5 * float(ww) - 0.5
             qy = (1.0 - (px * prev[9] + py * prev[10] + pz * prev[11]) / zf / prev[12]) * 0.5 * float(hh) - 0.5
             if qx >= 0.0 and qy >= 0.0 and qx < float(ww) - 1.0 and qy < float(hh) - 1.0:
@@ -113,6 +135,4 @@ def tu_resolve(
                     out_r = gs.min(gs.max(pr, lo_r), hi_r)
                     out_g = gs.min(gs.max(pg, lo_g), hi_g)
                     out_b = gs.min(gs.max(pb, lo_b), hi_b)
-    if exact == 0 and prm[2] > 0.0 and prm[3] > 0.5:
-        d = hd[y, x]
     return out_r, out_g, out_b, d, cell

@@ -18,7 +18,8 @@ def test_still_camera_converges_to_full_resolution():
     cam = sky.camera(np.array([12.8, 12.8, 9.0]), 30.0, -15.0, 70.0)
     ref = w.render(sky, cam, 64, 48)
     up = TemporalUpscaler()
-    for _ in range(6):
+    # Four frames to sample every pixel, four more to know that nothing moved (the history is then taken whole)
+    for _ in range(8):
         out = up.render(w, sky, cam, 64, 48)
     assert np.allclose(out[0].numpy(), ref[0].numpy(), rtol=1e-3, atol=1e-5)
     assert np.allclose(out[4].numpy(), ref[4].numpy(), rtol=1e-4)

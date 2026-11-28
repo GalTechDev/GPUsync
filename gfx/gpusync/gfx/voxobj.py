@@ -3,7 +3,7 @@
 Near the camera, each tuft of grass, flowers or ferns (a stack of plant voxels in a column) leaves the grid and
 becomes such a block: it tilts in the wind as a rigid whole around its foot, its cubes staying square and passing
 over into the cells next to it, and its shadow tilts with it. Beyond the window the plants of the grid stand still
-(the tilt fades out toward the edge).
+(the tilt fades out with the distance).
 
     objects = VoxelObjects(world)          # made by `VoxelWorld` when its plants sway
     objects.update(camera_position)        # each frame, before rendering: the pose of every tuft
@@ -66,6 +66,9 @@ class VoxelObjects:
         prm[0] = w.time
         prm[1:3] = w.wind
         prm[3] = vs
+        # The camera stays within a step of the middle: the tilt is gone a little before the nearest edge
+        prm[4:6] = np.asarray(eye[:2], float)
+        prm[6] = (self.size // 2 - step - 4) * vs
         self.buffer = obj_tufts(*self._tufts, hdr, prm, out=self.buffer, device=w.device)
 
     def count(self) -> int:

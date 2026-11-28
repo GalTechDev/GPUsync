@@ -101,9 +101,9 @@ def obj_tufts(
     objs: gs.Out[gs.i32["no"]],
 ):
     """Pose of each tuft this frame and its place in the cells. A tuft tilts as one rigid block around the middle of
-    its foot, downwind, more in the gusts (its foot dips into the ground on the side it leans); near the edge of the
-    window the tilt fades out (beyond, the plants of the grid stand still). `prm`: 0 time (s), 1-2 wind (m/s),
-    3 voxel size (m)."""
+    its foot, downwind, more in the gusts (its foot dips into the ground on the side it leans); away from the camera
+    the tilt fades out (beyond, the plants of the grid stand still). `prm`: 0 time (s), 1-2 wind (m/s), 3 voxel size
+    (m), 4-5 camera (m), 6 distance (m) where the tilt is gone."""
     q = gs.index()
     w = hdr[0]
     nc = hdr[1]
@@ -140,8 +140,10 @@ def obj_tufts(
         if float(hgt) * gs.sin(gs.abs(ang)) > 1.5:
             sl = 1.5 / float(hgt)
             ang = gs.atan2(sl, gs.sqrt(1.0 - sl * sl)) * (1.0 if ang > 0.0 else -1.0)
-        edge = gs.min(gs.min(i, j), gs.min(w - 1 - i, w - 1 - j))
-        ang = ang * gs.min(gs.max((float(edge) - 6.0) / 40.0, 0.0), 1.0)
+        # Fading out with the distance from the camera (not from the edge of the window, which moves by steps)
+        ex = gx - prm[4]
+        ey = gy - prm[5]
+        ang = ang * gs.min(gs.max((prm[6] - gs.sqrt(ex * ex + ey * ey)) / 4.0, 0.0), 1.0)
         # Rotation about the horizontal axis across the wind (Rodrigues): the top goes downwind
         kx = -wuy
         ky = wux
