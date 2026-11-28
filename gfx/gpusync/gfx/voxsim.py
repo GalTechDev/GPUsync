@@ -1,0 +1,235 @@
+"""Physics of a voxel world: sand and gravel fall and slide, unsupported blocks collapse, fire spreads, explosions.
+
+    physics = VoxelPhysics(world)       # then every edit of `world` wakes the area around it
+    physics.step(dt)                    # each frame
+    physics.ignite(centre, radius)      # sets fire to what burns there
+    physics.explode(centre, radius)     # a crater, debris, flames; what it leaves unsupported falls
+
+Only active boxes are simulated (`kernels/kvoxsim.py`): a box opens around each edit and closes once nothing has moved
+or burnt in it for a second. Flames, smoke and debris are particles of the world's `VoxelWater`."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from .kernels.k3d import upload_i32
+from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill
+from .kernels.kvoxsim import vs_fall, vs_fire, vs_ignite, vs_snapshot, vs_support
+from .voxels import MATERIAL_INDEX, rules
+
+# Margins of a box around an edit, in bricks of 8 voxels: sideways, below, above (a tree cut at its foot is 9 m tall)
+MARGIN = (3, 3, 12)
+MAX_BRICKS = 24 * 24 * 24  # a larger box is cut (memory, and time per frame)
+
+
+class _Box:
+    __slots__ = ("lo", "span", "sup", "idle", "pending", "tpl", "cols", "age")
+
+    def __init__(self, lo, span):
+        self.lo, self.span = np.asarray(lo, np.int32), np.asarray(span, np.int32)
+        self.sup = None
+        self.idle = 0
+        self.pending: list = []
+        self.age = 0
+        shape = (int(span[2]) * 8, int(span[1]) * 8, int(span[0]) * 8)
+        self.tpl = np.zeros(shape, np.int32)
+        self.cols = np.zeros(shape[1:], np.int32)
+
+    @property
+    def voxel_lo(self) -> np.ndarray:
+        return (self.lo * 8).astype(np.int32)
+
+    def overlaps(self, lo, span) -> bool:
+        return bool(((self.lo < lo + span) & (lo < self.lo + self.span)).all())
+
+
+class VoxelPhysics:
+    """Falls, collapses and fire inside active boxes of a `VoxelWorld`."""
+
+    def __init__(self, world, *, iterations: int = 4, passes: int = 2, max_boxes: int = 6) -> None:
+        self.world, self.device = world, world.device
+        self.rules = upload_i32(rules(), device=self.device)
+        self.iterations, self.passes, self.max_boxes = iterations, passes, max_boxes
+        self.boxes: list[_Box] = []
+        self.frame = 0
+        # Fire: mean time before a burning voxel burns out, and before it lights one given neighbour (s)
+        self.burn_time, self.spread_time = 7.0, 0.9
+        self.sparks = 0.10
+        world.physics = self
+
+    # ── Boxes ──
+
+    def activate_bricks(self, lo, span) -> None:
+        """Wakes the area around bricks `lo` … `lo + span` (an edit)."""
+        dims = self.world.dims
+        m = np.array([MARGIN[0], MARGIN[0], MARGIN[1]])
+        lo2 = np.maximum(np.asarray(lo) - m, 0)
+        hi2 = np.minimum(np.asarray(lo) + np.asarray(span) + np.array([MARGIN[0], MARGIN[0], MARGIN[2]]), dims)
+        for box in self.boxes:
+            if box.overlaps(lo2, hi2 - lo2):
+                ulo = np.minimum(box.lo, lo2)
+                uhi = np.maximum(box.lo + box.span, hi2)
+                if np.prod(uhi - ulo) <= MAX_BRICKS:
+                    if (ulo == box.lo).all() and (uhi == box.lo + box.span).all():
+                        box.idle = 0
+                        return
+                    self.boxes.remove(box)
+                    lo2, hi2 = ulo, uhi
+                    break
+        span2 = hi2 - lo2
+        while np.prod(span2) > MAX_BRICKS:
+            # Too large: trim the top first, then the sides
+            if span2[2] > 16:
+                span2[2] -= 1
+            else:
+                span2[:2] -= 1
+        if (span2 <= 0).any():
+            return
+        if len(self.boxes) >= self.max_boxes:
+            self.boxes.pop(0)
+        self._store(lo2, span2)
+        self.boxes.append(_Box(lo2, span2))
+
+    def activate(self, centre, radius: float) -> None:
+        """Wakes the area within `radius` (m) of `centre` (m)."""
+        vs = self.world.config.voxel
+        c = np.asarray(centre, np.float64) / vs
+        lo = np.floor((c - radius / vs) / 8).astype(np.int32)
+        hi = np.floor((c + radius / vs) / 8).astype(np.int32)
+        lo = np.maximum(lo, 0)
+        self.activate_bricks(lo, np.maximum(hi - lo + 1, 1))
+
+    def _store(self, lo, span) -> None:
+        """Every brick of the box gets stored voxels (a falling voxel may land in a brick that was air)."""
+        w, dev = self.world, self.device
+        n = int(np.prod(span))
+        before = w.stored
+        w.index, w._counter, fresh = vox_edit_alloc(
+            np.zeros(n, np.int32), np.asarray(lo, np.int32), np.asarray(span, np.int32), w.dims, 1,
+            out=(w.index, w._counter, np.zeros(2 * n, np.int32)), device=dev,
+        )  # fmt: skip
+        w.stored = int(w._counter.numpy()[0])
+        w.ensure_capacity()
+        if w.stored > before:
+            w.mat = vox_edit_fill(fresh, w.capacity, out=w.mat, device=dev)
+
+    # ── Step ──
+
+    @property
+    def active(self) -> bool:
+        return bool(self.boxes)
+
+    def step(self, dt: float) -> None:
+        """One step of every active box (falls: `passes` voxels per frame at most)."""
+        if not self.boxes:
+            return
+        w, dev = self.world, self.device
+        water = w.water
+        changed = False
+        p_out = 1.0 - math.exp(-dt / self.burn_time)
+        p_spread = 1.0 - math.exp(-dt / self.spread_time)
+        for box in list(self.boxes):
+            # Activity of the previous frame (read one frame late: no stall)
+            activity = sum(int(a.numpy()[0]) for a in box.pending)
+            box.pending = []
+            if activity:
+                box.idle = 0
+                changed = True
+            else:
+                box.idle += 1
+            if box.idle > 60 and box.age > 2:
+                self.boxes.remove(box)
+                continue
+            box.age += 1
+            lo = box.voxel_lo
+            snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
+            if box.sup is None:
+                box.sup = upload_i32(np.zeros(box.tpl.shape, np.int32), device=dev)
+            for _ in range(self.iterations):
+                box.sup = vs_support(snap, box.sup, self.rules, lo, device=dev)
+            for k in range(self.passes):
+                if k:
+                    snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
+                q = self.frame * self.passes + k
+                axis, sign = [(0, 1), (1, 1), (0, -1), (1, -1)][q % 4]
+                prm = np.array([axis, sign, (self.frame * 7919 + k * 31) & 0xFFFFFF, (q // 4) % 2], np.int32)
+                w.mat, box.sup, moved = vs_fall(box.cols, snap, w.index, w.dims, lo, self.rules, prm,
+                                                out=(w.mat, box.sup, np.zeros(1, np.int32)), device=dev)  # fmt: skip
+                box.pending.append(moved)
+            if water is not None:
+                fprm = np.array([(self.frame * 104729) & 0xFFFFFF, p_out, p_spread, w.config.voxel, water.pool, self.sparks, 0, 0], np.float32)
+                w.mat, moved, water.state, water.counter = vs_fire(
+                    snap, w.index, w.dims, lo, self.rules, fprm,
+                    out=(w.mat, np.zeros(1, np.int32), water.state, water.counter), device=dev,
+                )  # fmt: skip
+                box.pending.append(moved)
+        if changed and water is not None:
+            water.ground_changed()
+        self.frame += 1
+
+    # ── Actions ──
+
+    def ignite(self, centre, radius: float = 0.3, chance: float = 1.0) -> None:
+        """Sets fire to the flammable voxels within `radius` (m) of `centre` (m)."""
+        self.activate(centre, radius + 0.5)
+        w, vs = self.world, self.world.config.voxel
+        box = self.boxes[-1] if self.boxes else None
+        for b in self.boxes:
+            c = np.asarray(centre) / vs / 8
+            if ((b.lo <= c) & (c < b.lo + b.span)).all():
+                box = b
+        if box is None:
+            return
+        lo = box.voxel_lo
+        snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=self.device)
+        prm = np.array([*(np.asarray(centre) / vs), radius / vs, chance, self.frame * 31 + 7, 0, 0], np.float32)
+        w.mat = vs_ignite(snap, w.index, w.dims, lo, self.rules, prm, out=w.mat, device=self.device)
+        box.idle = 0
+
+    def explode(self, centre, radius: float = 1.5, *, debris: int = 500, seed: int | None = None) -> None:
+        """A blast: the voxels within `radius` (m) thrown as debris, flames and smoke, fire set to what burns around;
+        the area is woken, so what is left unsupported falls."""
+        w, vs = self.world, self.world.config.voxel
+        rng = np.random.default_rng(self.frame if seed is None else seed)
+        c = np.asarray(centre, np.float64)
+        r = radius / vs
+        o = np.floor(c / vs - r).astype(int)
+        size = int(2 * r) + 2
+        block = w.probe(o, (size, size, size))  # (z, y, x)
+        zz, yy, xx = np.nonzero(block)
+        pos = (np.stack([xx, yy, zz], 1) + o + 0.5) * vs
+        inside = np.linalg.norm(pos - c, axis=1) <= radius
+        pos, mats = pos[inside], block[zz, yy, xx][inside]
+        rows = []
+        if len(pos):
+            pick = rng.choice(len(pos), size=min(debris, len(pos)), replace=False)
+            p, m = pos[pick], mats[pick]
+            d = p - c
+            d /= np.linalg.norm(d, axis=1, keepdims=True) + 1e-6
+            d[:, 2] = np.abs(d[:, 2]) + 0.6
+            v = d * rng.uniform(4.0, 11.0, (len(p), 1)) * min(radius, 3.0) / 1.5
+            r8 = np.zeros((len(p), 8), np.float32)
+            r8[:, 0:3], r8[:, 3:6], r8[:, 6], r8[:, 7] = p, v, rng.uniform(2.0, 5.0, len(p)), -m
+            rows.append(r8)
+        # Fireball and smoke
+        n = 260
+        d = rng.normal(0.0, 1.0, (n, 3))
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        d[:, 2] = np.abs(d[:, 2])
+        f8 = np.zeros((n, 8), np.float32)
+        f8[:, 0:3] = c + d * radius * rng.uniform(0.2, 0.9, (n, 1))
+        f8[:, 3:6] = d * rng.uniform(1.0, 5.0, (n, 1))
+        smoke = rng.random(n) < 0.45
+        f8[:, 6] = np.where(smoke, rng.uniform(3.0, 6.0, n), rng.uniform(0.3, 0.9, n))
+        f8[:, 7] = np.where(smoke, -251.0, -250.0)
+        rows.append(f8)
+        w.edit_sphere(c, radius, 0)
+        if w.water is not None:
+            w.water._pending.extend(rows)
+            depth, level = w.water.depth_at(c[0], c[1])
+            if depth > 0.05 and level > c[2] - radius:
+                w.water.splash((c[0], c[1], level), 2.5, count=600)
+        self.activate(c, radius + 2.0)
+        self.ignite(c, radius + 0.8, chance=0.35)

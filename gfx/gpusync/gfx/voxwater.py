@@ -179,4 +179,5 @@ class VoxelWater:
         prm[13], prm[14], prm[15:18] = haze, light["sky_scale"], light["night_sky"]
         prm[18:21], prm[21:24] = self.extinction, self.colour
         prm[24], prm[25], prm[26], prm[27], prm[28] = self.ripples, 400.0, self.caustics, self.foam, 1.0
-        return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, sky._sky, cam_gpu, upload_f32(prm, device=dev), device=dev)
+        prm[29] = 8.0  # flames: a little brighter than a white surface in full sun
+        return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), device=dev)

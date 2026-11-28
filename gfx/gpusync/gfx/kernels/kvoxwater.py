@@ -226,10 +226,22 @@ def vw_particles(
         x = state[p, 0]
         y = state[p, 1]
         z = state[p, 2]
-        drag = gs.max(1.0 - prm[4] * dt, 0.0)
+        # Kind: water (volume ≥ 0), debris of material −volume, flame (−250), smoke (−251)
+        kind = 0
+        if state[p, 7] < 0.0:
+            kind = int(-state[p, 7] + 0.5)
+        lift = -prm[3]
+        dragk = prm[4]
+        if kind == 250:
+            lift = 5.0
+            dragk = 2.5
+        elif kind == 251:
+            lift = 2.0 * (0.9 - state[p, 5])
+            dragk = 0.6
+        drag = gs.max(1.0 - dragk * dt, 0.0)
         vx = state[p, 3] * drag
         vy = state[p, 4] * drag
-        vz = (state[p, 5] - prm[3] * dt) * drag
+        vz = (state[p, 5] + lift * dt) * drag
         oi = gs.min(gs.max(int(x / l), 0), nx - 1)
         oj = gs.min(gs.max(int(y / l), 0), ny - 1)
         x += vx * dt
@@ -241,6 +253,8 @@ def vw_particles(
         cj = int(gs.floor(y / l))
         if ci < 0 or cj < 0 or ci >= nx or cj >= ny:
             landed = 1
+        elif kind >= 250:
+            landed = 0
         else:
             if h[cj, ci] > prm[5] and z < srf[cj, ci]:
                 landed = 1
@@ -376,16 +390,30 @@ def vw_splat(
             aspect = float(ww) / float(hh)
             fx = (sx / (aspect * cam[12]) + 1.0) * 0.5 * float(ww)
             fy = (1.0 - sy / cam[12]) * 0.5 * float(hh)
-            rad = prm[0] / (zf * cam[12]) * 0.5 * float(hh)
-            rad = gs.min(gs.max(rad, 0.7), 3.0)
+            kind = 0
+            if state[p, 7] < 0.0:
+                kind = int(-state[p, 7] + 0.5)
+            size = prm[0]
+            if kind == 250:
+                size = prm[0] * 2.2
+            elif kind == 251:
+                size = prm[0] * (3.0 + 4.0 * gs.max(4.0 - state[p, 6], 0.0))
+            elif kind > 0:
+                size = prm[0] * 1.5
+            rad = size / (zf * cam[12]) * 0.5 * float(hh)
+            rad = gs.min(gs.max(rad, 0.7), 7.0)
             dist = gs.sqrt(rx * rx + ry * ry + rz * rz)
-            mm = gs.u32(int(dist * 1000.0))
+            # Nearest first: distance in mm (24 bits) above the kind (8 bits)
+            mm = (gs.u32(gs.min(int(dist * 1000.0), 16777215)) << gs.u32(8)) | gs.u32(kind)
             fade = gs.min(state[p, 6] * 2.0, 1.0)
-            for b in range(7):
-                y = int(fy) + b - 3
-                for a in range(7):
-                    x = int(fx) + a - 3
-                    if x >= 0 and y >= 0 and x < ww and y < hh:
+            if kind == 251:
+                fade = gs.min(state[p, 6] * 0.5, 1.0) * 0.35
+            reach = int(rad) + 1
+            for b in range(15):
+                y = int(fy) + b - 7
+                for a in range(15):
+                    x = int(fx) + a - 7
+                    if gs.abs(a - 7) <= reach and gs.abs(b - 7) <= reach and x >= 0 and y >= 0 and x < ww and y < hh:
                         ex = float(x) + 0.5 - fx
                         ey = float(y) + 0.5 - fy
                         d2 = (ex * ex + ey * ey) / (rad * rad)
@@ -407,6 +435,7 @@ def vw_render(
     vely: gs.f32["ny", "nx"],
     zb: gs.u32["zh", "zw"],
     cover: gs.f32["zh", "zw"],
+    palette: gs.f32["c256", "c4"],
     sky: gs.f32["sr", "sc", "c3"],
     cam: gs.f32["c16"],
     prm: gs.f32["c48"],
@@ -420,7 +449,7 @@ def vw_render(
     the fast water; spray on top. `prm`: 0 cell size (m), 1 tile size (cells), 2 wet depth, 3 time (s), 4-6 direction of
     the main light, 7-9 its irradiance, 10-12 sky radiance from above, 13 haze distance, 14 scale of the sky table,
     15-17 night sky, 18-20 extinction of the water (1/m, RGB), 21-23 albedo of the water body (scattering), 24 ripple
-    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1)."""
+    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames."""
     py, px = gs.index()
     hh = r.shape[0]
     ww = r.shape[1]
@@ -855,20 +884,44 @@ def vw_render(
             out_r = src_r * tr_r + deep_r * (1.0 - tr_r)
             out_g = src_g * tr_g + deep_g * (1.0 - tr_g)
             out_b = src_b * tr_b + deep_b * (1.0 - tr_b)
-    # Spray in front of everything else
+    # Particles in front of everything else: spray, debris, flames, smoke
     if prm[28] > 0.0:
         zy = gs.min(py * zb.shape[0] // hh, zb.shape[0] - 1)
         zx = gs.min(px * zb.shape[1] // ww, zb.shape[1] - 1)
-        zs = float(zb[zy, zx]) * 0.001
-        if zb[zy, zx] != gs.u32(4294967295) and zs < out_d:
-            alpha = gs.min(cover[zy, zx] * 0.55, 0.85)
-            lz2 = gs.max(prm[6], 0.0)
-            sp_r = (prm[7] * lz2 * 0.6 + 3.14159265 * prm[10]) * 0.6 / 3.14159265
-            sp_g = (prm[8] * lz2 * 0.6 + 3.14159265 * prm[11]) * 0.6 / 3.14159265
-            sp_b = (prm[9] * lz2 * 0.6 + 3.14159265 * prm[12]) * 0.6 / 3.14159265
-            out_r = out_r * (1.0 - alpha) + sp_r * alpha
-            out_g = out_g * (1.0 - alpha) + sp_g * alpha
-            out_b = out_b * (1.0 - alpha) + sp_b * alpha
+        key = zb[zy, zx]
+        if key != gs.u32(4294967295):
+            zs = float(key >> gs.u32(8)) * 0.001
+            kind = int(key & gs.u32(255))
+            if zs < out_d:
+                lz2 = gs.max(prm[6], 0.0)
+                amb_r = 3.14159265 * prm[10]
+                amb_g = 3.14159265 * prm[11]
+                amb_b = 3.14159265 * prm[12]
+                cov = cover[zy, zx]
+                if kind == 250:
+                    # Flame: light of its own (black-body around 1300 K), added
+                    glow = gs.min(cov, 2.0) * prm[29]
+                    out_r += 1.00 * glow
+                    out_g += 0.42 * glow
+                    out_b += 0.10 * glow
+                else:
+                    alpha = gs.min(cov * 0.55, 0.85)
+                    sp_r = (prm[7] * lz2 * 0.6 + amb_r) * 0.6 / 3.14159265
+                    sp_g = (prm[8] * lz2 * 0.6 + amb_g) * 0.6 / 3.14159265
+                    sp_b = (prm[9] * lz2 * 0.6 + amb_b) * 0.6 / 3.14159265
+                    if kind == 251:
+                        alpha = gs.min(cov, 0.8)
+                        sp_r = (prm[7] * lz2 + amb_r) * 0.25 / 3.14159265
+                        sp_g = (prm[8] * lz2 + amb_g) * 0.25 / 3.14159265
+                        sp_b = (prm[9] * lz2 + amb_b) * 0.26 / 3.14159265
+                    elif kind > 0:
+                        alpha = 1.0
+                        sp_r = palette[kind, 0] * (prm[7] * lz2 * 0.7 + amb_r) / 3.14159265
+                        sp_g = palette[kind, 1] * (prm[8] * lz2 * 0.7 + amb_g) / 3.14159265
+                        sp_b = palette[kind, 2] * (prm[9] * lz2 * 0.7 + amb_b) / 3.14159265
+                    out_r = out_r * (1.0 - alpha) + sp_r * alpha
+                    out_g = out_g * (1.0 - alpha) + sp_g * alpha
+                    out_b = out_b * (1.0 - alpha) + sp_b * alpha
     return out_r, out_g, out_b, out_d
 
 

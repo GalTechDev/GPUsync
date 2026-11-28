@@ -249,8 +249,7 @@ class VoxelWorld:
             out=(self.index, self._counter, np.zeros(2 * n, np.int32)), device=dev,
         )  # fmt: skip
         self.stored = int(self._counter.numpy()[0])
-        if self.stored > self.capacity:
-            raise MemoryError(f"VoxelWorld: no room left for the edit ({self.stored} bricks for {self.capacity} slots)")
+        self.ensure_capacity()
         if self.stored > before:
             self.mat = vox_edit_fill(fresh, self.capacity, out=self.mat, device=dev)
         words = int(span[0] * 8 * span[1] * 8 * span[2] * 2)
@@ -258,6 +257,15 @@ class VoxelWorld:
         self.mat = vox_edit_sphere(np.zeros(words, np.int32), self.index, lo, span, self.dims, centre4, int(material), out=self.mat, device=dev)
         self._changed(lo, span)
         return self.stored - before
+
+    def ensure_capacity(self) -> None:
+        """Grows the storage of the voxels when the stored bricks outnumber its slots (one copy of the world)."""
+        if self.stored <= self.capacity:
+            return
+        cap = min(self.bricks, int(self.stored * 1.5) + 1024)
+        mat = np.zeros(cap * 128, np.uint32)
+        mat[: self.capacity * 128] = self.mat.numpy()
+        self.capacity, self.mat = cap, upload_u32(mat, device=self.device)
 
     def _changed(self, lo=None, span=None) -> None:
         if self.water is not None:
