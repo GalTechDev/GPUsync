@@ -33,10 +33,10 @@ class VoxelLight:
         self._tpl = np.zeros(self.shape, np.float32)
         world.light = self
 
-    def shift(self, dx: int, dy: int) -> None:
-        """The world moved by (dx, dy) voxels (whole windows of 8 cells): the volume is where it was in the land."""
+    def shift(self, dx: int, dy: int, dz: int = 0) -> None:
+        """The world moved by (dx, dy, dz) voxels (whole windows of 8 cells): the volume is where it was in the land."""
         if self.origin is not None:
-            self.origin = self.origin - np.array([dx // 4, dy // 4, 0], np.int32)
+            self.origin = self.origin - np.array([dx // 4, dy // 4, dz // 4], np.int32)
         self._gathered = None
 
     def update(self, position) -> None:

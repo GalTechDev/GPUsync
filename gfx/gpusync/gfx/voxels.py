@@ -711,12 +711,12 @@ class VoxelWorld:
             self._index_np = self._index.numpy()
         return self._index_np
 
-    def shift(self, sx: int, sy: int, pieces: dict | None = None) -> np.ndarray:
-        """Moves this world by (sx, sy) bricks through the endless land (`voxstream.py`; `pieces`: the strips coming in,
+    def shift(self, sx: int, sy: int, sz: int = 0, pieces: dict | None = None) -> np.ndarray:
+        """Moves this world by (sx, sy, sz) bricks through the endless land (`voxstream.py`; `pieces`: what comes in,
         made ahead); returns the offset of its frame (m): positions in it are to be moved by minus it."""
         from .voxstream import shift_world
 
-        return shift_world(self, sx, sy, pieces)
+        return shift_world(self, sx, sy, sz, pieces)
 
     # ── Undo, save ──
 
@@ -769,7 +769,7 @@ class VoxelWorld:
             extra["stash_rows"] = np.array(rows, np.int64)
             extra["stash_saved"] = np.concatenate([v[2] for v in self.stash.values()]).astype(np.int32)
             extra["stash_words"] = np.concatenate([v[3] for v in self.stash.values()]).astype(np.uint32)
-        extra["edited"] = np.array(sorted(self.edited), np.int64).reshape(-1, 2)
+        extra["edited"] = np.array(sorted(self.edited), np.int64).reshape(-1, 3)
         extra["river_level"] = np.asarray(getattr(self, "river_level", np.zeros_like(self.heightmap)), np.float32)
         np.savez_compressed(
             path, config=json.dumps(asdict(self.config)), index=self.index.numpy(), mat=self.mat.numpy()[: self.stored * 128],
@@ -795,12 +795,13 @@ class VoxelWorld:
             w.springs = [tuple(p) for p in d["springs"]] if "springs" in d else []
             water = d["water"].astype(np.float32) if "water" in d else None
             w.edited = {tuple(int(v) for v in r) for r in d["edited"]} if "edited" in d else set()
+            w.edited = {c if len(c) == 3 else (*c, 0) for c in w.edited}
             w.river_level = d["river_level"].astype(np.float64) if "river_level" in d else np.zeros_like(w.heightmap)
             w.config.origin = tuple(float(v) for v in w.config.origin)
             if "stash_rows" in d:
                 at = 0
                 for r in d["stash_rows"]:
-                    c, glo, span = (int(r[0]), int(r[1])), r[2:5].copy(), r[5:8].astype(np.int32)
+                    c, glo, span = (int(r[0]), int(r[1]), int(r[2])), r[3:6].copy(), r[6:9].astype(np.int32)
                     n = int(span.prod())
                     w.stash[c] = (glo, span, d["stash_saved"][at : at + n].copy(), d["stash_words"][at * 128 : (at + n) * 128].copy())
                     at += n
@@ -866,6 +867,7 @@ class VoxelWorld:
             floor = getattr(self, "hole_floor", None)
             if floor is not None:
                 prm[63] = floor + 1000.0
+                prm[86] = getattr(self, "hole_top", 1e9)
         prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], light["down"], ground
         prm[16], prm[17], prm[18] = haze, 3000.0, light["sky_scale"]
         prm[19:22], prm[22] = light["night_sky"], light["night"]

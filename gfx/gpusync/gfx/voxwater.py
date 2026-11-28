@@ -81,7 +81,7 @@ class VoxelWater:
     def _ground_prm(self, full: bool) -> np.ndarray:
         return np.array([self.cell, 1.0 if full else 0.0, 0.3, WET], np.float32)
 
-    def shift(self, dx: int, dy: int) -> None:
+    def shift(self, dx: int, dy: int, dz: int = 0) -> None:
         """The world moved by (dx, dy) voxels through the land (`voxstream.py`): the layer follows (on the GPU), the strip
         that came in gets the sea and its rivers, at rest; the particles (spray) are dropped."""
         from .kernels.kvoxel import vox_move_map
@@ -95,6 +95,12 @@ class VoxelWater:
         # their level would stay there, and the sea would stand on it as a wall)
         top = float(w.dims[2] * 8 * w.config.voxel)
         self.ground = vox_move_map(self.ground, np.array([dx, dy, top, 0.0], np.float32), device=dev)
+        if dz:
+            # Up or down: the ground under the water (and the water on it) in the world's new frame; what fell below
+            # its floor is gone
+            g_ = self.ground.numpy() - dz * w.config.voxel
+            h_ = np.where(g_ < 0.0, 0.0, np.maximum(self.h.numpy(), -1.0))
+            self.ground, self.h = upload_f32(np.maximum(g_, 0.0).astype(np.float32), device=dev), upload_f32(h_.astype(np.float32), device=dev)
         self.ground_changed(displace=False)
         rl = getattr(w, "river_level", None)
         if rl is None:

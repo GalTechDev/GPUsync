@@ -48,7 +48,7 @@ def test_coarse_ring_continues_the_detailed_world():
     j0 = int((s[1] + 2.0) / vs)
     j1 = int((s[1] + w.size[1] - 2.0) / vs)
     i = int((s[0] + w.size[0] + 0.5) / vs)
-    ring = land.ring.heightmap[j0:j1, i].mean()
+    ring = land.ring.heightmap[j0:j1, i].mean() - s[2]  # (the ring's heights are above its own floor)
     assert abs(ring - edge) < 0.6
     # From inside, looking outward over the edge: the ring answers (no hole down to the void)
     cam = sky.camera(np.array([w.size[0] - 1.0, w.size[1] / 2, 12.0]), 90.0, -25.0, 50.0)

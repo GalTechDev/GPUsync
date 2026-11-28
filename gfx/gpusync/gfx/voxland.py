@@ -32,16 +32,20 @@ class VoxelLandscape:
         n = (np.array([cfg.nx, cfg.ny]) * extent // scale) // 8 * 8
         ring_size = n * vs
         origin = (np.array(cfg.origin) + (size - ring_size) / 2.0) // (8 * vs) * (8 * vs)
-        nz = max(int(np.ceil(cfg.nz * cfg.voxel / vs / 8)) * 8, 8)
+        # Tall enough for the mountains around (820 m at 40 cm), streamed up and down with the detailed world; the
+        # far relief answers above it
+        nz = max(int(np.ceil(cfg.nz * cfg.voxel / vs / 8)) * 8, 2048 if scale >= 4 else 8)
         from dataclasses import replace
 
         # Simple trees (drawn by the fill kernel): from 50 m away, at 40 cm, grown branches would not show
+        # Its floor: well below the detailed world's (valleys seen from the heights), on its grid of bricks
+        floor = np.floor((cfg.floor - 0.25 * nz * vs) / (8 * vs)) * (8 * vs)
         rcfg = replace(cfg, nx=int(n[0]), ny=int(n[1]), nz=nz, voxel=vs, origin=tuple(origin), erosion=0, rivers=0,
-                       caves=0.0, headroom=0.05, old_trees=True)  # fmt: skip
+                       caves=0.0, headroom=0.05, old_trees=True, floor=float(floor))  # fmt: skip
         self.ring = VoxelWorld(rcfg, device=self.device)
         self.ring.sway = False  # its plants stand still (they are far)
         self.size = size
-        self.streams = (Streamer(world), Streamer(self.ring))
+        self.streams = (Streamer(world), Streamer(self.ring, height=0.25))
         self._frame()
         world.far_enabled = False
         world.landscape = self
@@ -49,21 +53,24 @@ class VoxelLandscape:
     def _frame(self) -> None:
         """Where the detailed world sits in the ring (after either moved), and the floor of its hole there."""
         w = self.world
-        self.shift = np.array([*(np.array(w.config.origin) - np.array(self.ring.config.origin)), 0.0])  # detailed → ring
+        self.shift = np.array([*(np.array(w.config.origin) - np.array(self.ring.config.origin)),
+                               w.config.floor - self.ring.config.floor])  # detailed → ring
         self.footprint = np.array([*(self.shift[:2]), *(self.shift[:2] + self.size)], np.float32)
-        self.ring.hole_floor = float(w.heightmap.min()) - 1.0
+        self.ring.hole_floor = float(w.heightmap.min()) - 1.0 + self.shift[2]
+        self.ring.hole_top = float(w.config.nz * w.config.voxel) + self.shift[2]
 
     def follow(self, position) -> np.ndarray:
         """Keeps the player in the middle of the detailed world and the detailed world in the middle of the ring
         (moving them through the land). Returns the offset of the detailed world's frame (m): move the player and the
         camera by minus it."""
         offset = self.streams[0].follow(position)
+        w_h = self.world.config.nz * self.world.config.voxel
         if offset.any():
             self._frame()
         # The ring follows the middle of the detailed world (in its own frame); one piece made ahead per frame in all,
         # and no move of the ring in the frame the detailed world moved
         busy = self.streams[0].made or offset.any()
-        if not busy and self.streams[1].follow(self.shift + np.array([*(self.size / 2), 0.0]), prefetch=True).any():
+        if not busy and self.streams[1].follow(self.shift + np.array([*(self.size / 2), 0.45 * w_h]), prefetch=True).any():
             self._frame()
         return offset
 
@@ -79,7 +86,7 @@ class VoxelLandscape:
         rvs = ring.config.voxel
         i, j = int(math.floor(rx / rvs)), int(math.floor(ry / rvs))
         if 0 <= i < ring.config.nx and 0 <= j < ring.config.ny:
-            return float(ring.heightmap[j, i])
+            return float(ring.heightmap[j, i]) - self.shift[2]
         far = ring.far_terrain()
         key = id(far[0])
         if getattr(self, "_far_key", None) != key:
@@ -87,7 +94,7 @@ class VoxelLandscape:
         x0, y0, cell = far[2]
         i, j = int(math.floor((rx - x0) / cell)), int(math.floor((ry - y0) / cell))
         if 0 <= i < self._far_h.shape[1] and 0 <= j < self._far_h.shape[0]:
-            return float(self._far_h[j, i])
+            return float(self._far_h[j, i]) - self.shift[2]
         return None
 
     BAND = 12.8  # m: the cross-fade between the two worlds along the edge of the detailed one

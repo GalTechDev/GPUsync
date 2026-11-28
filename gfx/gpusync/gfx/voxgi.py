@@ -36,7 +36,7 @@ class VoxelGI:
     def reset(self) -> None:
         self.history = None
 
-    def shift(self, dx: int, dy: int) -> None:
+    def shift(self, dx: int, dy: int, dz: int = 0) -> None:
         """The world moved through the land: the voxels seen got new numbers; the light settles again."""
         self.reset()
 

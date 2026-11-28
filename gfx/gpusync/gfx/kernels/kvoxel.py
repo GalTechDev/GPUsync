@@ -197,7 +197,7 @@ def vox_render(
     47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view), 80 snow line (m), 81 top of the highest brick holding anything (voxels): rays going up stop there, 82 the sea of the far relief left to
     the water layer (1: its bottom is drawn, the layer draws the open sea over it), 83 cross-fade band of this world
     toward a coarser one around it (m; 0: none), 84 frame of the dither, 85 band of the hole toward the finer world
-    in it (m).
+    in it (m), 86 top of the hole (m: the finer world's top; above it, this world is drawn).
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
@@ -438,7 +438,7 @@ def vox_render(
                 if hole_on and v <= -2:
                     hbx = float(cx >> 3) * 8.0 * vs
                     hby = float(cy >> 3) * 8.0 * vs
-                    if hbx + 8.0 * vs > prm[55] and hby + 8.0 * vs > prm[56] and hbx < prm[57] and hby < prm[58] and float((cz >> 3) * 8 + 8) * vs > hole_z:
+                    if hbx + 8.0 * vs > prm[55] and hby + 8.0 * vs > prm[56] and hbx < prm[57] and hby < prm[58] and float((cz >> 3) * 8 + 8) * vs > hole_z and float((cz >> 3) * 8) * vs < prm[86]:
                         hole_b = 1
                 if v <= -2 and hole_b == 0:
                     found = 1
@@ -502,7 +502,7 @@ def vox_render(
                         if hole_on and m != 0:
                             hvx = (float(cx) + 0.5) * vs
                             hvy = (float(cy) + 0.5) * vs
-                            if hvx > prm[55] and hvy > prm[56] and hvx < prm[57] and hvy < prm[58] and float(cz) * vs >= hole_z:
+                            if hvx > prm[55] and hvy > prm[56] and hvx < prm[57] and hvy < prm[58] and float(cz) * vs >= hole_z and float(cz) * vs < prm[86]:
                                 m_keep = m
                                 m = 0
                                 if prm[85] > 0.0 and walk == 0:
@@ -1151,7 +1151,8 @@ def vox_render(
             fqx = prm[64] + vdx * tm
             fqy = prm[65] + vdy * tm
             fqz = prm[66] + vdz * tm
-            if fqx >= 0.0 and fqy >= 0.0 and fqx <= lim[0] * vs and fqy <= lim[1] * vs and tm < far_t * vs:
+            # (above the top of the voxels, the relief answers there too: summits higher than the world)
+            if fqx >= 0.0 and fqy >= 0.0 and fqx <= lim[0] * vs and fqy <= lim[1] * vs and tm < far_t * vs and fqz <= lim[2] * vs:
                 # Over the voxels: they answer there
                 tm = far_t * vs + 0.01
                 prev = tm

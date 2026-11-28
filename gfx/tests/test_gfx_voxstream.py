@@ -54,3 +54,22 @@ def test_water_of_the_strips_that_come_in_lies_on_their_ground():
     ref = VoxelWorld(replace(cfg, origin=w.config.origin))
     VoxelWater(ref)
     assert np.abs(w.water.h.numpy() - ref.water.h.numpy()).max() < 0.35
+
+
+def test_world_moved_up_is_the_land_there():
+    """Moved up a chunk, a world holds the land of its new floor; back down, the edits under it come back."""
+    cfg = VoxelConfig(nx=256, ny=256, nz=256)
+    w = VoxelWorld(cfg)
+    gz = w.height(4.0, 4.0)
+    w.edit((4.0, 4.0, gz + 0.5), (0.4, 0.4, 0.4), MI["brick"], shape="box")
+    off = w.shift(0, 0, 8)
+    assert np.allclose(off, (0.0, 0.0, 6.4))
+    fresh = VoxelWorld(replace(cfg, origin=w.config.origin, floor=w.config.floor))
+    a, b = w.probe((0, 0, 0), (256, 256, 256)), fresh.probe((0, 0, 0), (256, 256, 256))
+    assert (a == b).mean() > 0.9999
+    assert np.allclose(w.heightmap, fresh.heightmap, atol=1e-4)
+    for _ in range(3):
+        w.shift(0, 0, 8)
+    w.shift(0, 0, -32)
+    blk = w.probe((int(3.5 / 0.1), int(3.5 / 0.1), int(gz / 0.1)), (12, 12, 12))
+    assert (blk == MI["brick"]).sum() == 8 * 8 * 8

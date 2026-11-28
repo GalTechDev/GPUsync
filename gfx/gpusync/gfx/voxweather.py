@@ -85,7 +85,7 @@ class VoxelWeather:
     def snowing(self) -> bool:
         return self.rain > 0.05 and self.temperature < 0.5
 
-    def shift(self, dx: int, dy: int) -> None:
+    def shift(self, dx: int, dy: int, dz: int = 0) -> None:
         """The world moved by (dx, dy) voxels through the land: snow and wet ground follow (none on the strip that came
         in: it settles there with the weather)."""
         from .kernels.kvoxel import vox_move_map
