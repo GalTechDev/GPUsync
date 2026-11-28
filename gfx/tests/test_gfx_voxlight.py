@@ -80,3 +80,26 @@ def test_fog_thickens_with_distance():
     r, g, b = HeightFog(0.05, base=0.0, height=5.0).apply((zero, zero, zero), dist, cam, light)
     out = r.numpy()
     assert 0.0 < out[4, 1] < out[4, 6]
+
+
+def test_volumetric_fog_is_darker_in_shadow():
+    import gpusync.gfx as gfx
+    from gpusync.gfx.daycycle import DayCycle
+    from gpusync.gfx.volfog import VolumetricFog
+
+    w = flat()
+    gz = w.height(6.4, 6.4)
+    # A roof 4 m wide, 2.5 m up: the air under it gets no sun
+    w.edit((6.4, 6.4, gz + 2.5), (2.0, 2.0, 0.1), MI["stone"], shape="box")
+    small = gfx.Atmosphere(gfx.AtmosphereConfig(nx=8, ny=8, nz=20, dx=1000.0, dy=1000.0, dz=150.0, rain=False))
+    sky = gfx.CloudRenderer(small)
+    light = DayCycle(sky, hour=12.0).light()
+    fog = VolumetricFog(w, density=0.05, base=gz, size=64, texel=0.2, steps=16)
+    zero = np.zeros((32, 32), np.float32)
+    cams = []
+    for x in (6.4, 1.2):
+        cam = sky.camera(np.array([x, 6.4, gz + 1.2]), 90.0, 0.0, 10.0)
+        dist = np.full((32, 32), 1.5, np.float32)
+        r, g, b = fog.apply((zero, zero, zero), dist, cam, light)
+        cams.append(float(g.numpy().mean()))
+    assert cams[0] < 0.7 * cams[1], "the fog under the roof is not lit by the sun"
