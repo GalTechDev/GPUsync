@@ -157,4 +157,67 @@ def place(world, block: np.ndarray, centre, *, sink: int = 12) -> np.ndarray:
         world.paste(np.full((under, Y, X), MI["dirt"], np.int32), np.array([x0, y0, z0 - under]) * vs, air=False)
     origin = np.array([x0, y0, z0]) * vs
     world.paste(block, origin, air=True)
+    _grade(world, (x0, y0, X, Y), (z0 + sink) * vs, band=4.0)
     return origin
+
+
+def _grade(world, rect, level: float, *, band: float = 4.0) -> None:
+    """The ground around the footprint `rect` (x0, y0, width, depth voxels) eased from `level` (m) at its edge to the
+    land `band` m away (earth filled or cut, grass on top): no bank to climb around a structure set on a slope."""
+    vs = world.config.voxel
+    x0, y0, X, Y = rect
+    r = int(round(band / vs))
+    bx0, by0 = max(x0 - r, 0), max(y0 - r, 0)
+    bx1 = min(x0 + X + r, world.config.nx)
+    by1 = min(y0 + Y + r, world.config.ny)
+    nat = world.heightmap[by0:by1, bx0:bx1]
+    lo_m = min(level, float(nat.min())) - 0.3
+    hi_m = max(level, float(nat.max())) + 0.6
+    z0, z1 = int(np.floor(lo_m / vs)), int(np.ceil(hi_m / vs))
+    if z1 <= z0:
+        return
+    blk = world.probe((bx0, by0, z0), (z1 - z0, by1 - by0, bx1 - bx0))
+    yy, xx = np.mgrid[by0:by1, bx0:bx1]
+    ddx = np.maximum(np.maximum(x0 - xx, xx - (x0 + X - 1)), 0)
+    ddy = np.maximum(np.maximum(y0 - yy, yy - (y0 + Y - 1)), 0)
+    t = np.clip(np.hypot(ddx, ddy) * vs / band, 0.0, 1.0)
+    t = t * t * (3.0 - 2.0 * t)
+    target = level + (nat - level) * t
+    inside = (ddx == 0) & (ddy == 0)
+    zc = (z0 + np.arange(z1 - z0))[:, None, None] * vs
+    below = zc < target[None]
+    ground = np.isin(blk, [MI["dirt"], MI["grass"], MI["stone"], MI["sand"], MI["gravel"], MI["clover"], MI["tall grass"]])
+    fill = below & ~(blk != 0) & ~inside[None]
+    cut = ~below & (zc < nat[None] + 0.05) & ground & ~inside[None] & (t[None] < 1.0)
+    out = blk.copy()
+    out[fill] = MI["dirt"]
+    out[cut] = 0
+    # Grass on the new top of the eased ground
+    top = np.clip(((target - z0 * vs) / vs).astype(int) - 1, 0, z1 - z0 - 1)
+    changed = (fill | cut).any(axis=0) & ~inside
+    jj, ii = np.nonzero(changed)
+    out[top[jj, ii], jj, ii] = MI["grass"]
+    world.paste(out, np.array([bx0, by0, z0]) * vs, air=True)
+
+
+def flat_spot(world, size, near, *, radius: float = 25.0, margin: float = 3.0) -> np.ndarray:
+    """The middle (x, y m) of the flattest place for a footprint of `size` (x, y m, plus `margin` around) within
+    `radius` of `near`: the least rise of the ground under it (a house set there needs no bank around its garden);
+    among places nearly as flat, the nearest."""
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    vs = world.config.voxel
+    step = 4  # voxels between the samples
+    hm = world.heightmap[::step, ::step]
+    fx, fy = int(np.ceil((size[0] + 2 * margin) / vs / step)), int(np.ceil((size[1] + 2 * margin) / vs / step))
+    if hm.shape[0] <= fy or hm.shape[1] <= fx:
+        return np.asarray(near[:2], float)
+    win = sliding_window_view(hm, (fy, fx))
+    rise = win.max(axis=(2, 3)) - win.min(axis=(2, 3))
+    jj, ii = np.mgrid[0 : rise.shape[0], 0 : rise.shape[1]]
+    cx = (ii + fx / 2) * step * vs
+    cy = (jj + fy / 2) * step * vs
+    dist = np.hypot(cx - near[0], cy - near[1])
+    score = np.where(dist <= radius, rise + 0.01 * dist, np.inf)
+    k = np.unravel_index(np.argmin(score), score.shape)
+    return np.array([cx[k], cy[k]])

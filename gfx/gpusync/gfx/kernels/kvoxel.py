@@ -541,6 +541,9 @@ def vox_render(
                                 tint_r = tint_r * (1.0 - 0.45 * (1.0 - palette[m, 0]))
                                 tint_g = tint_g * (1.0 - 0.45 * (1.0 - palette[m, 1]))
                                 tint_b = tint_b * (1.0 - 0.45 * (1.0 - palette[m, 2]))
+                        elif m != 0 and walk == 0 and t * vs < 0.2:
+                            # Nearer than 20 cm to the eye (its head in a branch): not drawn (a near plane)
+                            m = 0
                         elif m != 0:
                             found = 1
                             hit_m = m
