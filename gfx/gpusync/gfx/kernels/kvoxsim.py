@@ -340,6 +340,8 @@ def vb_raster(
     lo: gs.i32["c3"],
     prm: gs.f32["c16"],
     mat: gs.Out[gs.u32["words"]],
+    written: gs.Out[gs.i32["nw"]],
+    wcount: gs.Out[gs.i32[1]],
 ):
     """A rigid body written into the world (or cleared from it: `prm[15]` = 1), one thread per voxel of its bounding
     box in the world (corner `lo`): the centre of the voxel taken back into the body (`prm`: 0-8 rotation body →
@@ -369,10 +371,19 @@ def vb_raster(
                     w = slot * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
                     old = gs.atomic_or(mat, w, gs.u32(0))
                     cur = int((old >> gs.u32((z & 3) * 8)) & gs.u32(255))
-                    if prm[15] > 0.0:
-                        # Written only into air (where the body sank into the ground, the ground stays)
-                        if cur == 0:
-                            gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
-                    elif cur == m:
-                        # Cleared only where it is (still) its own material
-                        gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
+                    # Written only into air (where the body sank into the ground, the ground stays), and listed:
+                    # the body is cleared from exactly those voxels
+                    if cur == 0:
+                        gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
+                        ticket = gs.atomic_add(wcount, 0, 1)
+                        if ticket < written.shape[0]:
+                            gs.write(written, ticket, w * 4 + (z & 3))
+
+
+@gs.kernel(grid="written")
+def vb_unwrite(written: gs.i32["nw"], mat: gs.Out[gs.u32["words"]]):
+    """Clears the voxels a body wrote (`written`: word × 4 + byte, −1 unused)."""
+    i = gs.index()
+    e = written[i]
+    if e >= 0:
+        gs.atomic_and(mat, e // 4, ~(gs.u32(255) << gs.u32((e % 4) * 8)))

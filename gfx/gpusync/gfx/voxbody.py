@@ -12,7 +12,7 @@ from collections import deque
 
 import numpy as np
 
-from .kernels.kvoxsim import vb_raster
+from .kernels.kvoxsim import vb_raster, vb_unwrite
 
 GRAVITY = 9.81
 NEIGHBOURS = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) != (0, 0, 0)]
@@ -107,19 +107,32 @@ class RigidBody:
 
     def write(self, clear: bool = False) -> None:
         w = self.world
-        pose = self.placed if clear else (self.R.copy(), self.com.copy())
-        if pose is None:
+        if clear:
+            if self.placed is not None:
+                w.mat = vb_unwrite(self.placed, out=w.mat, device=w.device)
+            self.placed = None
             return
-        prm, lo, hi = self._params(pose[0], pose[1], clear)
+        if self.placed is not None:
+            # Written already: that copy goes first (one copy at a time)
+            w.mat = vb_unwrite(self.placed, out=w.mat, device=w.device)
+            self.placed = None
+        prm, lo, hi = self._params(self.R, self.com, False)
         lo = np.maximum(lo, 0)
         hi = np.minimum(hi, w.dims * 8)
         if (hi <= lo).any():
             return
-        if not clear:
-            w.store_voxels(lo, hi)
+        w.store_voxels(lo, hi)
         tpl = np.zeros((hi - lo)[::-1], np.int32)
-        w.mat = vb_raster(tpl, self.grid, w.index, w.dims, lo.astype(np.int32), prm, out=w.mat, device=w.device)
-        self.placed = None if clear else pose
+        cap = int((self.grid != 0).sum() * 2 + 64)
+        w.mat, self.placed, _ = vb_raster(tpl, self.grid, w.index, w.dims, lo.astype(np.int32), prm,
+                                          out=(w.mat, np.full(cap, -1, np.int32), np.zeros(1, np.int32)), device=w.device)  # fmt: skip
+
+    @property
+    def inside(self) -> bool:
+        """Still within the world (a body off its edge or under it is gone)."""
+        vs = self.world.config.voxel
+        c = self.com / vs
+        return bool((c[:2] > -2).all() and (c[:2] < self.world.dims[:2] * 8 + 2).all() and c[2] > -2)
 
     # ── Motion ──
 
@@ -166,7 +179,8 @@ class RigidBody:
                         break
                     rn = np.cross(r, normals)
                     k_n = 1.0 / self.mass + (normals * np.cross(rn @ inv_i.T, r)).sum(1)
-                    j = np.where(act, -(1.0 + 0.15) * vn / k_n, 0.0)
+                    rest_c = np.where(vn < -GRAVITY * h * 3.0, 0.15, 0.0)
+                    j = np.where(act, -(1.0 + rest_c) * vn / k_n, 0.0)
                     vt = vel - vn[:, None] * normals
                     tn = np.linalg.norm(vt, axis=1) + 1e-9
                     t = vt / tn[:, None]
@@ -192,8 +206,9 @@ class RigidBody:
             u, _, vt_ = np.linalg.svd(self.R)
             self.R = u @ vt_
         self.age += dt
-        speed = np.linalg.norm(self.v) + np.linalg.norm(self.w) * 2.0
-        self.rest = self.rest + 1 if speed < 0.25 else 0
+        # Speed without this frame's fall (what a resting body gains from gravity and loses on its support)
+        speed = np.linalg.norm(self.v + np.array([0.0, 0.0, GRAVITY * h])) + np.linalg.norm(self.w) * 2.0
+        self.rest = self.rest + 1 if speed < 0.35 else 0
 
     def settle(self, solid: np.ndarray, block_lo: np.ndarray) -> None:
         """Before it rejoins the world: lifted out of the ground it sank into (a voxel at a time)."""

@@ -276,7 +276,7 @@ class VoxelPhysics:
             rel = part - block_lo
             grid[rel[:, 2], rel[:, 1], rel[:, 0]] = mats
             w.clear_voxels(block_lo, grid)
-            foliage_only = (self.rules_np[mats, 4] == 0).all()
+            foliage_only = ((self.rules_np[mats, 4] == 0) | ((mats >= 30) & (mats <= 37))).all()
             if len(part) < 12 or (foliage_only and len(part) < 400) or len(self.bodies) >= self.max_bodies:
                 # Too small (or too many bodies): debris
                 if w.water is not None:
@@ -303,6 +303,9 @@ class VoxelPhysics:
         w = self.world
         vs = w.config.voxel
         for body in list(self.bodies):
+            if not body.inside:
+                self.bodies.remove(body)
+                continue
             # The world around the body (its box, swept by its motion this frame)
             prm, lo, hi = body._params(body.R, body.com, False)
             reach = int(np.ceil((np.linalg.norm(body.v) * dt + 0.3) / vs))
@@ -319,7 +322,15 @@ class VoxelPhysics:
                 self.activate(body.com, 1.0)
         w.version += 1
         if w.water is not None:
-            w.water.ground_changed()
+            # Bodies in motion move the ground of the water without taking its volume away
+            w.water.ground_changed(displace=False)
+
+    def settle_all(self) -> None:
+        """Every body in flight rejoins the world where it is (before a save or an undo snapshot)."""
+        for body in self.bodies:
+            body.write(clear=True)
+            body.write()
+        self.bodies.clear()
 
     # ── Actions ──
 

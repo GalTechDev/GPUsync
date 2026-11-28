@@ -235,7 +235,7 @@ class VoxelWorld:
         order = sorted(range(len(rows)), key=lambda t: rows[t][7] > 1.5)
         for t in order:
             x, y, base, trunk, radius, crown, crown_h, kind = rows[t]
-            reach = max(crown, radius) + k
+            reach = max(crown * (1.15 if kind < 0.5 else 1.0), radius) + k
             if kind > 1.5:
                 top = base + crown_h * 1.2 + k
             else:
@@ -547,6 +547,8 @@ class VoxelWorld:
 
     def _snapshot(self, lo, span, stack: list) -> None:
         """Copy (kept on the GPU) of the bricks of a box, before it changes."""
+        if self.physics is not None and self.physics.bodies:
+            self.physics.settle_all()
         n = int(np.prod(span))
         saved, words = vox_gather(
             np.zeros(n, np.int32), self.index, self.mat, np.asarray(lo, np.int32), np.asarray(span, np.int32), self.dims,
@@ -577,6 +579,8 @@ class VoxelWorld:
         import json
         from dataclasses import asdict
 
+        if self.physics is not None:
+            self.physics.settle_all()
         extra = {}
         if self.water is not None:
             extra["water"] = self.water.h.numpy().astype(np.float32)
