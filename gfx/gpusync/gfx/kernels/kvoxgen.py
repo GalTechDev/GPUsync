@@ -7,7 +7,8 @@
 
 `prm` (f32[32]): 0-2 brick counts, 3 seed, 4 sea level (voxels), 5 base height, 6 hill amplitude, 7 mountain
 amplitude, 8 horizontal scale of the hills (voxels), 9 scale of the continents, 10 scale of the moisture,
-11 snow line, 12 cave threshold, 13 scale of the caves, 14 minimum depth of the caves, 15 dirt depth."""
+11 snow line, 12 cave threshold, 13 scale of the caves, 14 minimum depth of the caves, 15 dirt depth, 16-17 offset of
+the columns and 18 their step (voxels; `vox_columns` only, 0: the world itself)."""
 
 import gpusync as gs
 
@@ -20,8 +21,10 @@ PLAINS, FOREST, DRY, SHORE, MOUNTAIN, TAIGA = range(6)
 def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "nx"], gs.i32["ny", "nx"], gs.f32["ny", "nx"]):
     """Height of the ground (voxels, float), biome and moisture (0 to 1) of each column."""
     j, i = gs.index()
-    x = float(i) + 0.5
-    y = float(j) + 0.5
+    # Column (voxels): `prm[16:18]` offset and `prm[18]` step (the far terrain samples the same noise more coarsely)
+    step = prm[18] if prm[18] > 0.0 else 1.0
+    x = prm[16] + (float(i) + 0.5) * step
+    y = prm[17] + (float(j) + 0.5) * step
     # Four fBm fields: 0 continents, 1 hills, 2 mountains (ridged), 3 moisture
     val = gs.local(gs.f32, 4)
     corner = gs.local(gs.f32, 4)

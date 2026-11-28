@@ -20,12 +20,12 @@ from .kernels.kvoxsim import vs_fall, vs_fire, vs_ignite, vs_snapshot, vs_suppor
 from .voxels import MATERIAL_INDEX, rules
 
 # Margins of a box around an edit, in bricks of 8 voxels: sideways, below, above (a tree cut at its foot is 9 m tall)
-MARGIN = (3, 3, 12)
+MARGIN = (4, 3, 12)
 MAX_BRICKS = 24 * 24 * 24  # a larger box is cut (memory, and time per frame)
 
 
 class _Box:
-    __slots__ = ("lo", "span", "sup", "idle", "pending", "tpl", "cols", "age")
+    __slots__ = ("lo", "span", "sup", "idle", "pending", "tpl", "cols", "age", "burning")
 
     def __init__(self, lo, span):
         self.lo, self.span = np.asarray(lo, np.int32), np.asarray(span, np.int32)
@@ -33,6 +33,7 @@ class _Box:
         self.idle = 0
         self.pending: list = []
         self.age = 0
+        self.burning = True
         shape = (int(span[2]) * 8, int(span[1]) * 8, int(span[0]) * 8)
         self.tpl = np.zeros(shape, np.int32)
         self.cols = np.zeros(shape[1:], np.int32)
@@ -48,7 +49,7 @@ class _Box:
 class VoxelPhysics:
     """Falls, collapses and fire inside active boxes of a `VoxelWorld`."""
 
-    def __init__(self, world, *, iterations: int = 4, passes: int = 2, max_boxes: int = 6) -> None:
+    def __init__(self, world, *, iterations: int = 4, passes: int = 1, max_boxes: int = 6) -> None:
         self.world, self.device = world, world.device
         self.rules = upload_i32(rules(), device=self.device)
         self.iterations, self.passes, self.max_boxes = iterations, passes, max_boxes
@@ -62,33 +63,40 @@ class VoxelPhysics:
     # ── Boxes ──
 
     def activate_bricks(self, lo, span) -> None:
-        """Wakes the area around bricks `lo` … `lo + span` (an edit)."""
+        """Wakes the area around bricks `lo` … `lo + span` (an edit): merged with the boxes it overlaps while the
+        union stays small enough, otherwise a box of its own."""
         dims = self.world.dims
-        m = np.array([MARGIN[0], MARGIN[0], MARGIN[1]])
-        lo2 = np.maximum(np.asarray(lo) - m, 0)
-        hi2 = np.minimum(np.asarray(lo) + np.asarray(span) + np.array([MARGIN[0], MARGIN[0], MARGIN[2]]), dims)
-        for box in self.boxes:
-            if box.overlaps(lo2, hi2 - lo2):
-                ulo = np.minimum(box.lo, lo2)
-                uhi = np.maximum(box.lo + box.span, hi2)
-                if np.prod(uhi - ulo) <= MAX_BRICKS:
-                    if (ulo == box.lo).all() and (uhi == box.lo + box.span).all():
-                        box.idle = 0
-                        return
-                    self.boxes.remove(box)
-                    lo2, hi2 = ulo, uhi
-                    break
-        span2 = hi2 - lo2
-        while np.prod(span2) > MAX_BRICKS:
-            # Too large: trim the top first, then the sides
-            if span2[2] > 16:
-                span2[2] -= 1
+        lo, span = np.asarray(lo), np.asarray(span)
+        lo2 = np.maximum(lo - np.array([MARGIN[0], MARGIN[0], MARGIN[1]]), 0)
+        hi2 = np.minimum(lo + span + np.array([MARGIN[0], MARGIN[0], MARGIN[2]]), dims)
+        merged = True
+        while merged:
+            merged = False
+            for box in self.boxes:
+                if box.overlaps(lo2, hi2 - lo2):
+                    ulo = np.minimum(box.lo, lo2)
+                    uhi = np.maximum(box.lo + box.span, hi2)
+                    if np.prod(uhi - ulo) <= MAX_BRICKS:
+                        self.boxes.remove(box)
+                        lo2, hi2 = ulo, uhi
+                        merged = True
+                        break
+        # Too large: trimmed evenly around the edit, the top first
+        centre = lo + span / 2.0
+        while np.prod(hi2 - lo2) > MAX_BRICKS:
+            ext = hi2 - lo2
+            axis = 2 if ext[2] > 16 else int(np.argmax(ext[:2]))
+            if centre[axis] - lo2[axis] > hi2[axis] - centre[axis]:
+                lo2[axis] += 1
             else:
-                span2[:2] -= 1
+                hi2[axis] -= 1
+        span2 = hi2 - lo2
         if (span2 <= 0).any():
             return
         if len(self.boxes) >= self.max_boxes:
-            self.boxes.pop(0)
+            # Out goes the box quiet for the longest
+            self.boxes.remove(max(self.boxes, key=lambda b: b.idle))
+        # Always (again): an undo may have put air bricks back into a box
         self._store(lo2, span2)
         self.boxes.append(_Box(lo2, span2))
 
@@ -122,7 +130,7 @@ class VoxelPhysics:
         return bool(self.boxes)
 
     def step(self, dt: float) -> None:
-        """One step of every active box (falls: `passes` voxels per frame at most)."""
+        """One step of every active box: fire, then falls (`passes` voxels per frame at most) and slides."""
         if not self.boxes:
             return
         w, dev = self.world, self.device
@@ -130,43 +138,71 @@ class VoxelPhysics:
         changed = False
         p_out = 1.0 - math.exp(-dt / self.burn_time)
         p_spread = 1.0 - math.exp(-dt / self.spread_time)
+        grow = []
         for box in list(self.boxes):
-            # Activity of the previous frame (read one frame late: no stall)
-            activity = sum(int(a.numpy()[0]) for a in box.pending)
+            # What happened in the previous frame (read one frame late: no stall)
+            moves, burning, faces = 0, False, 0
+            for a in box.pending:
+                v = a.numpy()
+                moves += int(v[0])
+                if len(v) > 1:
+                    burning = burning or bool(v[1] & 1)
+                    faces |= int(v[1]) >> 1
             box.pending = []
-            if activity:
-                box.idle = 0
+            box.burning = burning or box.age == 0
+            if moves:
                 changed = True
-            else:
-                box.idle += 1
+            box.idle = 0 if (moves or burning) else box.idle + 1
             if box.idle > 60 and box.age > 2:
                 self.boxes.remove(box)
                 continue
+            if faces:
+                grow.append((box, faces))
             box.age += 1
             lo = box.voxel_lo
             snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
+            if box.burning and water is not None:
+                fprm = np.array([(self.frame * 104729) & 0xFFFFFF, p_out, p_spread, w.config.voxel, water.pool, self.sparks, 0, 0], np.float32)
+                w.mat, moved, water.state, water.counter = vs_fire(
+                    snap, w.index, w.dims, lo, self.rules, fprm,
+                    out=(w.mat, np.zeros(2, np.int32), water.state, water.counter), device=dev,
+                )  # fmt: skip
+                box.pending.append(moved)
+                snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
             if box.sup is None:
                 box.sup = upload_i32(np.zeros(box.tpl.shape, np.int32), device=dev)
-            for _ in range(self.iterations):
+            # More iterations right after things moved: a chunk that lands is known as held sooner (less sagging)
+            for _ in range(self.iterations * (3 if moves else 1)):
                 box.sup = vs_support(snap, box.sup, self.rules, lo, device=dev)
             for k in range(self.passes):
                 if k:
                     snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
                 q = self.frame * self.passes + k
                 axis, sign = [(0, 1), (1, 1), (0, -1), (1, -1)][q % 4]
-                prm = np.array([axis, sign, (self.frame * 7919 + k * 31) & 0xFFFFFF, (q // 4) % 2], np.int32)
-                w.mat, box.sup, moved = vs_fall(box.cols, snap, w.index, w.dims, lo, self.rules, prm,
-                                                out=(w.mat, box.sup, np.zeros(1, np.int32)), device=dev)  # fmt: skip
-                box.pending.append(moved)
+                for mode in (0, 1):
+                    if mode:
+                        snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
+                    prm = np.array([axis, sign, (self.frame * 7919 + k * 31) & 0xFFFFFF, (q // 4) % 2, mode, 0, 0, 0], np.int32)
+                    w.mat, box.sup, moved = vs_fall(box.cols, snap, w.index, w.dims, lo, self.rules, prm,
+                                                    out=(w.mat, box.sup, np.zeros(1, np.int32)), device=dev)  # fmt: skip
+                    box.pending.append(moved)
+        # Fire at the edge of a box: open the area beyond that face
+        for box, faces in grow:
+            for f in range(6):
+                if faces & (1 << f):
+                    axis, side = f // 2, f % 2
+                    lo, span = box.lo.copy(), box.span.copy()
+                    if side:
+                        lo[axis] = box.lo[axis] + box.span[axis] - 1
+                    else:
+                        lo[axis] = max(box.lo[axis] - 1, 0)
+                    span[axis] = 1
+                    if (lo < self.world.dims).all():
+                        self.activate_bricks(lo, span)
+        if changed:
+            w.version += 1
             if water is not None:
-                fprm = np.array([(self.frame * 104729) & 0xFFFFFF, p_out, p_spread, w.config.voxel, water.pool, self.sparks, 0, 0], np.float32)
-                w.mat, moved, water.state, water.counter = vs_fire(
-                    snap, w.index, w.dims, lo, self.rules, fprm,
-                    out=(w.mat, np.zeros(1, np.int32), water.state, water.counter), device=dev,
-                )  # fmt: skip
-                box.pending.append(moved)
-        if changed and water is not None:
-            water.ground_changed()
+                water.ground_changed()
         self.frame += 1
 
     # ── Actions ──
@@ -187,6 +223,7 @@ class VoxelPhysics:
         prm = np.array([*(np.asarray(centre) / vs), radius / vs, chance, self.frame * 31 + 7, 0, 0], np.float32)
         w.mat = vs_ignite(snap, w.index, w.dims, lo, self.rules, prm, out=w.mat, device=self.device)
         box.idle = 0
+        box.burning = True
 
     def explode(self, centre, radius: float = 1.5, *, debris: int = 500, seed: int | None = None) -> None:
         """A blast: the voxels within `radius` (m) thrown as debris, flames and smoke, fire set to what burns around;

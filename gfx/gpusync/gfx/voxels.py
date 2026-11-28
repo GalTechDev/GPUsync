@@ -132,6 +132,7 @@ class VoxelWorld:
         self.light = None  # a `VoxelLight` (glow of lamps and fire, sky light), read by `render`
         self.weather = None  # a `VoxelWeather` (snow cover, wet ground, seasons), read by `render`
         self.time = 0.0  # seconds of play, for what flickers
+        self.version = 0  # counts the changes of the voxels (caches compare it)
         if generate:
             self.generate()
 
@@ -209,6 +210,8 @@ class VoxelWorld:
         self.mat = vox_fill_map(owner, self.stored, height, biome, trees, cells, prm, out=np.zeros(self.capacity * 128, np.uint32), device=dev)
         self.undo_stack.clear()
         self.redo_stack.clear()
+        if self.physics is not None:
+            self.physics.boxes.clear()
 
     @property
     def size(self) -> np.ndarray:
@@ -270,6 +273,7 @@ class VoxelWorld:
         self.capacity, self.mat = cap, upload_u32(mat, device=self.device)
 
     def _changed(self, lo=None, span=None) -> None:
+        self.version += 1
         if self.water is not None:
             self.water.ground_changed()
         if self.weather is not None:
@@ -354,7 +358,8 @@ class VoxelWorld:
 
     # ── Rendering ──
 
-    def render(self, sky, cam: np.ndarray, width: int, height: int, *, haze: float = 3000.0, light: dict | None = None) -> tuple:
+    def render(self, sky, cam: np.ndarray, width: int, height: int, *, haze: float = 3000.0, light: dict | None = None,
+               jitter: tuple | None = None) -> tuple:
         """`(r, g, b, cell, distance)`: radiance planes, to tone-map with `sky.tonemap`, the voxel seen by each pixel
         (`x | y << 11 | z << 22`, -1 for the sky) and its distance (m). `sky`: a `SkyRenderer` (sun, sky light);
         `light`: the light of a `DayCycle` (night, moon), otherwise the sun of `sky` by day."""
@@ -369,6 +374,9 @@ class VoxelWorld:
         prm[0:3] = self.dims
         prm[3] = self.config.voxel
         prm[32], prm[33] = self.time, EMISSION
+        prm[42], prm[43] = (0.5, 0.5) if jitter is None else jitter
+        far = self.far_terrain()
+        prm[44:48] = (*far[2], self.config.sea_level)
         prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], light["down"], ground
         prm[16], prm[17], prm[18] = haze, 3000.0, light["sky_scale"]
         prm[19:22], prm[22] = light["night_sky"], light["night"]
@@ -392,19 +400,42 @@ class VoxelWorld:
             maps = self._no_maps
         return vox_render(
             tpl, self.index, self.mat, self._palette, sky._sky, upload_f32(np.asarray(cam, np.float32), device=self.device),
-            upload_f32(prm, device=self.device), *planes, *maps, device=self.device,
+            upload_f32(prm, device=self.device), *planes, *maps, far[0], far[1], device=self.device,
         )  # fmt: skip
+
+    # ── Far terrain ──
+
+    FAR_CELLS, FAR_CELL = 1024, 2.0  # beyond the voxels: a height field of 2 km at 2 m
+
+    def far_terrain(self):
+        """`(heights, biomes, (x0, y0, cell))`: the landscape around the voxel world, from the same noise (heights and
+        biomes in m), so that it goes on without an edge. Made once."""
+        far = getattr(self, "_far", None)
+        if far is None:
+            cfg, vs = self.config, self.config.voxel
+            n, cell = self.FAR_CELLS, self.FAR_CELL
+            step = cell / vs
+            prm = self._gen_params()
+            prm[16] = cfg.nx / 2 - n * step / 2
+            prm[17] = cfg.ny / 2 - n * step / 2
+            prm[18] = step
+            h, bm, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
+            heights = (h.numpy() * vs).astype(np.float32)
+            self._far = far = (upload_f32(heights, device=self.device), upload_i32(bm.numpy().astype(np.int32), device=self.device),
+                               (prm[16] * vs, prm[17] * vs, cell))  # fmt: skip
+        return far
 
 
 def rules() -> np.ndarray:
-    """`(256, 4)` int32: kind (0 air, 1 solid, 2 granular, 3 burning), span, material when it catches fire (0: never),
-    material left when burnt out (0: air) — the table of `kernels/kvoxsim.py`."""
-    r = np.zeros((256, 4), dtype=np.int32)
+    """`(256, 8)` int32: kind (0 air, 1 solid, 2 granular, 3 burning), span, material when it catches fire (0: never),
+    material left when burnt out (0: air), rank (0: foliage, 1: the rest) — the table of `kernels/kvoxsim.py`."""
+    r = np.zeros((256, 8), dtype=np.int32)
     for i, m in enumerate(MATERIALS[1:], start=1):
         r[i, 0] = 3 if m.burning else 2 if m.granular else 1
         r[i, 1] = m.span
         r[i, 2] = MATERIAL_INDEX[m.burns] if m.burns else 0
         r[i, 3] = MATERIAL_INDEX[m.ashes] if m.ashes else 0
+        r[i, 4] = 0 if ("leaves" in m.name or "needles" in m.name) else 1
     return r
 
 

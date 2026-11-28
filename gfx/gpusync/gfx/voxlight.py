@@ -15,9 +15,10 @@ from .kernels.kvoxlight import vl_gather, vl_spread
 class VoxelLight:
     """A window of `size` × `size` cells of 0.4 m (4 voxels) around the camera, over the whole height of the world."""
 
-    def __init__(self, world, *, size: int = 128, steps: int = 4) -> None:
+    def __init__(self, world, *, size: int = 128, steps: int = 2, regather: int = 12) -> None:
         self.world, self.device = world, world.device
-        self.size, self.steps = size, steps
+        self.size, self.steps, self.regather = size, steps, regather
+        self._gathered, self._key = None, None
         self.shape = (int(world.dims[2]) * 2, size, size)
         self.origin = None
         self.planes = None
@@ -28,7 +29,8 @@ class VoxelLight:
         world.light = self
 
     def update(self, position) -> None:
-        """Gathers the emission, then propagates `steps` times (the values settle over a few frames)."""
+        """Gathers the emission and the blocking (again only when the world changed, the window moved, or every
+        `regather` frames: fire), then propagates `steps` times (the values settle over a few frames)."""
         w, dev = self.world, self.device
         vs = w.config.voxel
         c = (np.asarray(position[:2]) / vs / 4).astype(int)
@@ -41,10 +43,14 @@ class VoxelLight:
         else:
             shift = (origin - self.origin).astype(np.int32)
         self.origin = origin
-        er, eg, eb, fill = vl_gather(self._tpl, w.index, w.mat, w._palette, w.dims, origin, device=dev)
+        self._frames = getattr(self, "_frames", 0) + 1
+        key = (tuple(origin), w.version)
+        if self._gathered is None or key != self._key or self._frames % self.regather == 0:
+            self._gathered = vl_gather(self._tpl, w.index, w.mat, w._palette, w.dims, origin, device=dev)
+            self._key = key
         prm = np.array([self.decay, self.sky_side, self.gain, 0.0], np.float32)
         for k in range(self.steps):
-            self.planes = vl_spread(er, eg, eb, fill, *self.planes, shift if k == 0 else np.zeros(3, np.int32), prm, device=dev)
+            self.planes = vl_spread(*self._gathered, *self.planes, shift if k == 0 else np.zeros(3, np.int32), prm, device=dev)
 
     def render_params(self, prm: np.ndarray) -> None:
         prm[34:37] = self.origin

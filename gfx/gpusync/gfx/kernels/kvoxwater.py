@@ -26,7 +26,7 @@ def vw_ground(
 ) -> gs.f32["ny", "nx"]:
     """Ground under the water (m): top of the highest voxel that stops water, below a reference height. `prm`: 0 voxel
     size (m), 1 full (1: from the top of the world, at generation; 0: from the water level or the former ground, plus
-    2 metres of margin: a bridge over a lake is not its bottom)."""
+    the margin `prm[2]` (m): a bridge over a lake is not its bottom)."""
     j, i = gs.index()
     vs = prm[0]
     nzv = dims[2] * 8
@@ -775,9 +775,11 @@ def vw_render(
                 uz = rz / rn
                 step = 0.12
                 tr = 0.05
-                for sr in range(22):
+                before = 0
+                lo_r = 0.0
+                for sr in range(28):
                     tr += step
-                    step *= 1.28
+                    step = gs.min(step * 1.15, 4.0)
                     qx3 = hx + ux * tr - ox
                     qy3 = hy + uy * tr - oy
                     qz3 = hz + uz * tr - oz
@@ -786,19 +788,39 @@ def vw_render(
                         break
                     fxs = ((qx3 * cam[6] + qy3 * cam[7] + qz3 * cam[8]) / zf / (aspect * cam[12]) + 1.0) * 0.5 * float(ww)
                     fys = (1.0 - (qx3 * cam[9] + qy3 * cam[10] + qz3 * cam[11]) / zf / cam[12]) * 0.5 * float(hh)
-                    sxp = int(fxs)
-                    syp = int(fys)
-                    if fxs < 0.0 or fys < 0.0 or sxp >= ww or syp >= hh:
+                    if fxs < 0.0 or fys < 0.0 or fxs >= float(ww) or fys >= float(hh):
                         break
-                    seen = dist[syp, sxp]
+                    seen = dist[int(fys), int(fxs)]
                     far_r = gs.sqrt(qx3 * qx3 + qy3 * qy3 + qz3 * qz3)
-                    if seen < 1e29 and seen < far_r and far_r - seen < gs.max(step * 2.5, 0.25):
+                    behind = 1 if (seen < 1e29 and seen < far_r) else 0
+                    # A crossing: in front of the image at the last step, behind it now, and not by much
+                    if behind != 0 and before == 0 and far_r - seen < gs.max(0.25, 0.04 * seen) + step:
+                        # Halvings between the two steps
+                        a_t = lo_r
+                        b_t = tr
+                        for rf in range(5):
+                            m_t = 0.5 * (a_t + b_t)
+                            mx3 = hx + ux * m_t - ox
+                            my3 = hy + uy * m_t - oy
+                            mz3 = hz + uz * m_t - oz
+                            mzf = gs.max(mx3 * cam[3] + my3 * cam[4] + mz3 * cam[5], 0.1)
+                            mfx = gs.min(gs.max(((mx3 * cam[6] + my3 * cam[7] + mz3 * cam[8]) / mzf / (aspect * cam[12]) + 1.0) * 0.5 * float(ww), 0.0), float(ww) - 1.0)
+                            mfy = gs.min(gs.max((1.0 - (mx3 * cam[9] + my3 * cam[10] + mz3 * cam[11]) / mzf / cam[12]) * 0.5 * float(hh), 0.0), float(hh) - 1.0)
+                            if dist[int(mfy), int(mfx)] < gs.sqrt(mx3 * mx3 + my3 * my3 + mz3 * mz3):
+                                b_t = m_t
+                                fxs = mfx
+                                fys = mfy
+                            else:
+                                a_t = m_t
+                        sxp = int(fxs)
+                        syp = int(fys)
+                        seen = dist[syp, sxp]
                         # The point seen there must stand above the water (not the bottom of the lake)
                         sax = ((float(sxp) + 0.5) / float(ww) * 2.0 - 1.0) * aspect * cam[12]
                         say = (1.0 - (float(syp) + 0.5) / float(hh) * 2.0) * cam[12]
-                        svz = cam[5] + cam[8] * sax + cam[11] * say
                         svx = cam[3] + cam[6] * sax + cam[9] * say
                         svy = cam[4] + cam[7] * sax + cam[10] * say
+                        svz = cam[5] + cam[8] * sax + cam[11] * say
                         svn = gs.sqrt(svx * svx + svy * svy + svz * svz)
                         if oz + svz / svn * seen > hz - 0.05:
                             border = gs.min(gs.min(fxs, float(ww) - fxs), gs.min(fys, float(hh) - fys)) / (0.08 * float(hh))
@@ -806,7 +828,9 @@ def vw_render(
                             sky_rr = sky_rr * (1.0 - conf) + r[syp, sxp] * conf
                             sky_rg = sky_rg * (1.0 - conf) + g[syp, sxp] * conf
                             sky_rb = sky_rb * (1.0 - conf) + b[syp, sxp] * conf
-                        break
+                            break
+                    before = behind
+                    lo_r = tr
             # Refraction: the terrain image looked up beside the pixel, along the slope of the surface
             push = gs.min(gs.max(scene - tw, 0.0), 1.5) * 0.25 * 0.5 * float(hh) / (gs.max(tw, 0.5) * cam[12])
             # Bent toward the inside: against the tilt of the surface (zero on calm water)

@@ -65,7 +65,7 @@ class VoxelWater:
         world.water = self
 
     def _ground_prm(self, full: bool) -> np.ndarray:
-        return np.array([self.cell, 1.0 if full else 0.0, 2.0, 0.0], np.float32)
+        return np.array([self.cell, 1.0 if full else 0.0, 0.3, 0.0], np.float32)
 
     # ── Terrain ──
 

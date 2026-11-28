@@ -7,7 +7,7 @@ iterations), then move voxels (`vs_fall`, one thread per column, writing the wor
 
 Rules per material (`rules[m]`): 0 kind (0 air, 1 solid, 2 granular, 3 burning), 1 span (how many voxels it can
 reach sideways from a support: 3 m of stone, 60 cm of dirt), 2 material it becomes when it catches fire (0: not
-flammable), 3 material left when it has burnt (0: air).
+flammable), 3 material left when it has burnt (0: air), 4 rank (0 foliage, 1 the rest).
 
 Support (`sup`): a distance to the ground. Resting on a voxel costs nothing (a column is as well held as its foot);
 holding to a neighbour sideways, or hanging from the one above, costs one; beyond the span of its material, 255:
@@ -41,8 +41,11 @@ def vs_snapshot(
 
 
 @gs.kernel
-def vs_support(snap: gs.i32["sz", "sy", "sx"], sup: gs.i32["sz", "sy", "sx"], rules: gs.i32["c256", "c4"], lo: gs.i32["c3"]) -> gs.i32["sz", "sy", "sx"]:
-    """One iteration of the support (see the module). A neighbour outside the box counts as supported if solid."""
+def vs_support(snap: gs.i32["sz", "sy", "sx"], sup: gs.i32["sz", "sy", "sx"], rules: gs.i32["c256", "c8"], lo: gs.i32["c3"]) -> gs.i32["sz", "sy", "sx"]:
+    """One iteration of the support (see the module). A voxel holds only to voxels of its rank or above
+    (`rules[m, 4]`: foliage 0, the rest 1): leaves hang from wood, never wood from leaves. Foliage also holds by an
+    edge or a corner (crowns are not always joined face to face). Outside the box, the world is taken as standing for
+    the rank 1 (a cave roof, a bridge going on), not for foliage (a crown cut by the box)."""
     k, j, i = gs.index()
     sz = snap.shape[0]
     sy = snap.shape[1]
@@ -51,37 +54,41 @@ def vs_support(snap: gs.i32["sz", "sy", "sx"], sup: gs.i32["sz", "sy", "sx"], ru
     s = 0
     if m != 0:
         kind = rules[m, 0]
-        # Resting on something: its support, at no cost (a column is as well held as its foot)
+        rank = rules[m, 4]
+        # Resting on something of its rank or above: its support, at no cost (a column is as well held as its foot)
         best = UNSUPPORTED
         if lo[2] + k == 0 or k == 0:
             best = 0
         else:
             mb = snap[k - 1, j, i]
-            if mb != 0:
+            if mb != 0 and rules[mb, 4] >= rank:
                 best = sup[k - 1, j, i]
         if kind != GRANULAR and best > 0:
-            # Sideways or hanging: one more than the neighbour
-            for n in range(5):
-                qi = i
-                qj = j
-                qk = k
-                if n == 0:
-                    qi = i - 1
-                elif n == 1:
-                    qi = i + 1
-                elif n == 2:
-                    qj = j - 1
-                elif n == 3:
-                    qj = j + 1
-                else:
-                    qk = k + 1
-                if qi < 0 or qj < 0 or qk < 0 or qi >= sx or qj >= sy or qk >= sz:
-                    # Outside the box: the world there is taken as standing
-                    best = gs.min(best, 1)
-                else:
-                    mn = snap[qk, qj, qi]
-                    if mn != 0 and rules[mn, 0] != GRANULAR:
-                        best = gs.min(best, sup[qk, qj, qi] + 1)
+            # Sideways or hanging: one more than the neighbour (faces; for foliage, edges and corners too)
+            count = 27 if rank == 0 else 5
+            for n in range(27):
+                if n >= count:
+                    break
+                # Rank 1: the four sides and above; foliage: the 26 around (minus below, already seen)
+                oi = n % 3 - 1
+                oj = (n // 3) % 3 - 1
+                ok_ = n // 9 - 1
+                if rank != 0:
+                    oi = -1 if n == 0 else (1 if n == 1 else 0)
+                    oj = -1 if n == 2 else (1 if n == 3 else 0)
+                    ok_ = 1 if n == 4 else 0
+                faces = gs.abs(oi) + gs.abs(oj) + gs.abs(ok_)
+                if faces > 0 and not (faces == 1 and ok_ < 0):
+                    qi = i + oi
+                    qj = j + oj
+                    qk = k + ok_
+                    if qi < 0 or qj < 0 or qk < 0 or qi >= sx or qj >= sy or qk >= sz:
+                        if rank > 0:
+                            best = gs.min(best, 1)
+                    else:
+                        mn = snap[qk, qj, qi]
+                        if mn != 0 and rules[mn, 0] != GRANULAR and rules[mn, 4] >= rank:
+                            best = gs.min(best, sup[qk, qj, qi] + 1)
         s = best
         if s > rules[m, 1] and kind != GRANULAR:
             s = UNSUPPORTED
@@ -96,14 +103,14 @@ def vs_fall(
     index: gs.i32["nb"],
     dims: gs.i32["c3"],
     lo: gs.i32["c3"],
-    rules: gs.i32["c256", "c4"],
-    prm: gs.i32["c4"],
+    rules: gs.i32["c256", "c8"],
+    prm: gs.i32["c8"],
     mat: gs.Out[gs.u32["words"]],
     sup: gs.Out[gs.i32["sz", "sy", "sx"]],
     moved: gs.Out[gs.i32[1]],
 ):
-    """One pass of falls and slides, one thread per column of the box; half the columns work (`prm[0]`: axis 0 / 1
-    and direction ±1 of the slides, in `prm[1]`), so that a column receiving a slide is never moving itself. From the
+    """One pass of falls or of slides, one thread per column of the box (`prm[0]`: axis 0 / 1 and direction ±1 of the
+    slides, in `prm[1]`; `prm[4]`: 0 falls, 1 slides). From the
     bottom up: a granular voxel or an unsupported one with air below falls one voxel; a granular voxel resting on
     something slides down one step toward the neighbour column when that side is open (repose angle of 45°).
     `prm[2]`: random seed, `prm[3]`: parity of the source columns. `moved[0]`: voxels moved."""
@@ -114,8 +121,11 @@ def vs_fall(
     axis = prm[0]
     step = prm[1]
     coord = i if axis == 0 else j
-    # Sources: one column in two, the parity changing from pass to pass (`prm[3]`)
+    # Falls (`prm[4]` = 0): every column, each moving only its own voxels. Slides (1): one column in two, the parity
+    # changing from pass to pass (`prm[3]`), so that a column receiving a slide is not moving itself
     side = 1 - (coord + prm[3]) % 2
+    if prm[4] == 0:
+        side = 1
     if side != 0:
         ti = i + (step if axis == 0 else 0)
         tj = j + (step if axis == 1 else 0)
@@ -131,7 +141,7 @@ def vs_fall(
             if m != 0 and k > 0:
                 kind = rules[m, 0]
                 falls = 0
-                if below_now == 0:
+                if below_now == 0 and prm[4] == 0:
                     if kind == GRANULAR:
                         falls = 1
                     else:
@@ -153,7 +163,7 @@ def vs_fall(
                     gs.write(sup, (k, j, i), 0)
                     gs.atomic_add(moved, 0, 1)
                     here = 0
-                elif kind == GRANULAR and open_side != 0:
+                elif kind == GRANULAR and open_side != 0 and prm[4] == 1:
                     if snap[k, tj, ti] == 0 and snap[k - 1, tj, ti] == 0:
                         hs = gs.u32(x * 7919 + k) * gs.u32(2654435761) ^ gs.u32(y) * gs.u32(2246822519) ^ gs.u32(prm[2])
                         hs = (hs ^ (hs >> gs.u32(15))) * gs.u32(2246822519)
@@ -180,10 +190,10 @@ def vs_fire(
     index: gs.i32["nb"],
     dims: gs.i32["c3"],
     lo: gs.i32["c3"],
-    rules: gs.i32["c256", "c4"],
+    rules: gs.i32["c256", "c8"],
     prm: gs.f32["c8"],
     mat: gs.Out[gs.u32["words"]],
-    moved: gs.Out[gs.i32[1]],
+    moved: gs.Out[gs.i32[2]],
     parts: gs.Out[gs.f32["np", "c8"]],
     counter: gs.Out[gs.i32[1]],
 ):
@@ -193,10 +203,25 @@ def vs_fire(
     k, j, i = gs.index()
     m = snap[k, j, i]
     if m != 0 and rules[m, 0] == BURNING:
-        gs.atomic_add(moved, 0, 1)
         sz = snap.shape[0]
         sy = snap.shape[1]
         sx = snap.shape[2]
+        # Something burns (bit 0); bits 1-6: it burns within two voxels of a face of the box (-x, +x, -y, +y, -z, +z),
+        # so that the host opens the box beyond (fire does not stop at the edge of a box)
+        flags = 1
+        if i < 2:
+            flags = flags | 2
+        if i >= sx - 2:
+            flags = flags | 4
+        if j < 2:
+            flags = flags | 8
+        if j >= sy - 2:
+            flags = flags | 16
+        if k < 2:
+            flags = flags | 32
+        if k >= sz - 2:
+            flags = flags | 64
+        gs.atomic_or(moved, 1, flags)
         x = lo[0] + i
         y = lo[1] + j
         z = lo[2] + k
@@ -208,6 +233,7 @@ def vs_fire(
             w = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)] * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
             gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
             gs.atomic_or(mat, w, gs.u32(rules[m, 3]) << gs.u32((z & 3) * 8))
+            gs.atomic_add(moved, 0, 1)
         for n in range(6):
             hs = (hs ^ (hs >> gs.u32(16))) * gs.u32(2246822519) + gs.u32(n * 374761393)
             hs = hs ^ (hs >> gs.u32(13))
@@ -270,7 +296,7 @@ def vs_ignite(
     index: gs.i32["nb"],
     dims: gs.i32["c3"],
     lo: gs.i32["c3"],
-    rules: gs.i32["c256", "c4"],
+    rules: gs.i32["c256", "c8"],
     prm: gs.f32["c8"],
     mat: gs.Out[gs.u32["words"]],
 ):

@@ -138,6 +138,8 @@ def vox_render(
     snow: gs.f32["wy", "wx"],
     wet: gs.f32["wy", "wx"],
     top: gs.f32["wy", "wx"],
+    far_h: gs.f32["fy", "fx"],
+    far_b: gs.i32["fy", "fx"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"]):
     """Radiance (RGB) of each pixel, the voxel it sees (`x | y << 11 | z << 22`, or -1) and its distance (m; 1e30
     for the sky: what is drawn later, such as clouds, stops there).
@@ -152,7 +154,12 @@ def vox_render(
     34-36 first cell of the light volume (`lr…ls`, cells of 4 voxels, `kernels/kvoxlight.py`), 37 gain of its glow,
     38 weight of its sky light on the ambient light (0: no volume), 39 weather maps in use (`snow` depth in m, `wet`
     0 to 1, `top` of each column in m: only the top of a column gets snow and rain), 40 autumn (leaves turn yellow,
-    orange and red, tree by tree), 41 dry grass (summer drought, winter).
+    orange and red, tree by tree), 41 dry grass (summer drought, winter), 42-43 where in its pixel the ray passes
+    (0.5: the centre; temporal reconstruction moves it), 44-45 corner of the far terrain (m), 46 its cell (m; 0: none),
+    47 sea level (m).
+
+    Beyond the voxel world, the far terrain (`far_h` heights in m, `far_b` biomes) is ray marched as a height field
+    and shaded by biome, with the sea at its level: the world has no edge.
 
     Transparent voxels (glass, ice) let the ray through, tinted, with the reflection of the sky on their first face."""
     py, px = gs.index()
@@ -162,8 +169,8 @@ def vox_render(
     byn = int(prm[1])
     bzn = int(prm[2])
     vs = prm[3]
-    ax = ((float(px) + 0.5) / float(ww) * 2.0 - 1.0) * float(ww) / float(hh) * cam[12]
-    ay = (1.0 - (float(py) + 0.5) / float(hh) * 2.0) * cam[12]
+    ax = ((float(px) + prm[42]) / float(ww) * 2.0 - 1.0) * float(ww) / float(hh) * cam[12]
+    ay = (1.0 - (float(py) + prm[43]) / float(hh) * 2.0) * cam[12]
     vdx = cam[3] + cam[6] * ax + cam[9] * ay
     vdy = cam[4] + cam[7] * ax + cam[10] * ay
     vdz = cam[5] + cam[8] * ax + cam[11] * ay
@@ -247,6 +254,7 @@ def vox_render(
     hy = 0
     hz = 0
     lit = 1.0
+    far_t = 0.0
     glass_n = 0
     glass_axis = 2
     tint_r = 1.0
@@ -396,6 +404,9 @@ def vox_render(
                             carry = 1
                             break
         if walk == 0:
+            far_t = 0.0
+            if t1 > t0:
+                far_t = gs.max(t1, 0.0)
             if found == 0:
                 break
             hit_t = t
@@ -509,6 +520,9 @@ def vox_render(
             lu = (float(hx) + 0.5 + nx * 1.5) * 0.25 - prm[34] - 0.5
             lv = (float(hy) + 0.5 + ny * 1.5) * 0.25 - prm[35] - 0.5
             lw = (float(hz) + 0.5 + nz * 1.5) * 0.25 - prm[36] - 0.5
+            # Beyond the window: neutral light (open sky, no glow), reached over two cells
+            outside = gs.max(gs.max(-lu, lu - float(lr.shape[2] - 1)), gs.max(-lv, lv - float(lr.shape[1] - 1)))
+            wout = gs.min(gs.max(outside * 0.5, 0.0), 1.0)
             lu = gs.min(gs.max(lu, 0.0), float(lr.shape[2]) - 1.001)
             lv = gs.min(gs.max(lv, 0.0), float(lr.shape[1]) - 1.001)
             lw = gs.min(gs.max(lw, 0.0), float(lr.shape[0]) - 1.001)
@@ -531,7 +545,11 @@ def vox_render(
                 gg += lg[iw + dw, iv + dv, iu + du] * wgt
                 gb += lb[iw + dw, iv + dv, iu + du] * wgt
                 gsk += ls[iw + dw, iv + dv, iu + du] * wgt
-            open_sky = 1.0 - prm[38] * (1.0 - gs.min(gsk * 1.25, 1.0))
+            gsk = gsk * (1.0 - wout) + wout
+            gr = gr * (1.0 - wout)
+            gg = gg * (1.0 - wout)
+            gb = gb * (1.0 - wout)
+            open_sky = 1.0 - prm[38] * (1.0 - gs.min(gsk, 1.0))
             amb_r = amb_r * open_sky + gr * prm[37]
             amb_g = amb_g * open_sky + gg * prm[37]
             amb_b = amb_b * open_sky + gb * prm[37]
@@ -555,6 +573,137 @@ def vox_render(
         out_r = col_r * fade + sky_r * (1.0 - fade)
         out_g = col_g * fade + sky_g * (1.0 - fade)
         out_b = col_b * fade + sky_b * (1.0 - fade)
+    far_hit = 0
+    far_d = 0.0
+    # Camera over the voxel world (seen from above, the voxels are in front) or beside it (the far terrain may hide them)
+    beside = cam[0] < 0.0 or cam[1] < 0.0 or cam[0] > lim[0] * vs or cam[1] > lim[1] * vs
+    if (hit_cell < 0 or beside) and prm[46] > 0.0 and vdz < 0.35:
+        # Far terrain: march the height field outside the footprint of the voxel world (steps from the height above)
+        fcs = prm[46]
+        tm = 0.0
+        prev = tm
+        for fit in range(160):
+            if tm > 2500.0:
+                break
+            fqx = cam[0] + vdx * tm
+            fqy = cam[1] + vdy * tm
+            fqz = cam[2] + vdz * tm
+            if fqx >= 0.0 and fqy >= 0.0 and fqx <= lim[0] * vs and fqy <= lim[1] * vs and tm < far_t * vs:
+                # Over the voxels: they answer there
+                tm = far_t * vs + 0.01
+                prev = tm
+                continue
+            ffu = (fqx - prm[44]) / fcs - 0.5
+            ffv = (fqy - prm[45]) / fcs - 0.5
+            if ffu < 0.0 or ffv < 0.0 or ffu >= float(far_h.shape[1] - 1) or ffv >= float(far_h.shape[0] - 1):
+                break
+            fiu = int(ffu)
+            fiv = int(ffv)
+            fgu = ffu - float(fiu)
+            fgv = ffv - float(fiv)
+            hf = (far_h[fiv, fiu] * (1.0 - fgu) + far_h[fiv, fiu + 1] * fgu) * (1.0 - fgv) + (far_h[fiv + 1, fiu] * (1.0 - fgu) + far_h[fiv + 1, fiu + 1] * fgu) * fgv
+            ground = gs.max(hf, prm[47])
+            if fqz <= ground:
+                # Between the last two steps: a few halvings
+                lo_t = prev
+                hi_t = tm
+                for fk in range(5):
+                    mid = 0.5 * (lo_t + hi_t)
+                    fmx = (cam[0] + vdx * mid - prm[44]) / fcs - 0.5
+                    fmy = (cam[1] + vdy * mid - prm[45]) / fcs - 0.5
+                    fmu = int(gs.min(gs.max(fmx, 0.0), float(far_h.shape[1] - 2)))
+                    fmv = int(gs.min(gs.max(fmy, 0.0), float(far_h.shape[0] - 2)))
+                    fmgu = gs.min(gs.max(fmx - float(fmu), 0.0), 1.0)
+                    fmgv = gs.min(gs.max(fmy - float(fmv), 0.0), 1.0)
+                    fmh = (far_h[fmv, fmu] * (1.0 - fmgu) + far_h[fmv, fmu + 1] * fmgu) * (1.0 - fmgv) + (far_h[fmv + 1, fmu] * (1.0 - fmgu) + far_h[fmv + 1, fmu + 1] * fmgu) * fmgv
+                    if cam[2] + vdz * mid <= gs.max(fmh, prm[47]):
+                        hi_t = mid
+                    else:
+                        lo_t = mid
+                tm = hi_t
+                far_hit = 1
+                break
+            if vdz > 0.0 and fqz > 80.0:
+                break
+            prev = tm
+            tm += gs.max((fqz - ground) * 0.5, 0.25 + tm * 0.003)
+        if far_hit != 0 and hit_cell >= 0 and tm > hit_t * vs:
+            far_hit = 0
+        if far_hit != 0:
+            far_d = tm
+            hit_cell = -1
+            fqx = cam[0] + vdx * tm
+            fqy = cam[1] + vdy * tm
+            ffu = gs.min(gs.max((fqx - prm[44]) / fcs - 0.5, 0.0), float(far_h.shape[1]) - 2.001)
+            ffv = gs.min(gs.max((fqy - prm[45]) / fcs - 0.5, 0.0), float(far_h.shape[0]) - 2.001)
+            fiu = int(ffu)
+            fiv = int(ffv)
+            fgu = ffu - float(fiu)
+            fgv = ffv - float(fiv)
+            h00 = far_h[fiv, fiu]
+            h10 = far_h[fiv, fiu + 1]
+            h01 = far_h[fiv + 1, fiu]
+            h11 = far_h[fiv + 1, fiu + 1]
+            hf = (h00 * (1.0 - fgu) + h10 * fgu) * (1.0 - fgv) + (h01 * (1.0 - fgu) + h11 * fgu) * fgv
+            fsx = ((1.0 - fgv) * (h10 - h00) + fgv * (h11 - h01)) / fcs
+            fsy = ((1.0 - fgu) * (h01 - h00) + fgu * (h11 - h10)) / fcs
+            fn = gs.sqrt(fsx * fsx + fsy * fsy + 1.0)
+            fnx = -fsx / fn
+            fny = -fsy / fn
+            fnz = 1.0 / fn
+            bio = far_b[fiv + (1 if fgv > 0.5 else 0), fiu + (1 if fgu > 0.5 else 0)]
+            # Albedo by biome, varied in patches (fields, clumps of trees)
+            fhq = gs.u32(int(fqx * 0.25)) * gs.u32(73856093) ^ gs.u32(int(fqy * 0.25)) * gs.u32(19349663)
+            fhq = (fhq ^ (fhq >> gs.u32(13))) * gs.u32(1274126177)
+            fvar = 0.8 + 0.4 * float((fhq >> gs.u32(8)) & gs.u32(255)) / 255.0
+            fr = 0.09
+            fg = 0.17
+            fb = 0.05
+            if bio == 1:
+                fr = 0.05 * (1.0 - prm[40]) + 0.22 * prm[40]
+                fg = 0.11 * (1.0 - prm[40]) + 0.12 * prm[40]
+                fb = 0.035
+            elif bio == 2:
+                fr = 0.24
+                fg = 0.22
+                fb = 0.10
+            elif bio == 3:
+                fr = 0.46
+                fg = 0.40
+                fb = 0.29
+            elif bio == 4:
+                fr = 0.36
+                fg = 0.36
+                fb = 0.38
+                if hf > 18.0:
+                    fr = 0.8
+                    fg = 0.82
+                    fb = 0.86
+            elif bio == 5:
+                fr = 0.04
+                fg = 0.09
+                fb = 0.045
+            fr = fr * fvar
+            fg = fg * fvar
+            fb = fb * fvar
+            fcos = gs.max(fnx * prm[4] + fny * prm[5] + fnz * prm[6], 0.0)
+            fup = 0.5 + 0.5 * fnz
+            fcol_r = fr * (prm[7] * fcos / 3.14159265 + prm[10] * fup + prm[13] * (1.0 - fup))
+            fcol_g = fg * (prm[8] * fcos / 3.14159265 + prm[11] * fup + prm[14] * (1.0 - fup))
+            fcol_b = fb * (prm[9] * fcos / 3.14159265 + prm[12] * fup + prm[15] * (1.0 - fup))
+            if hf < prm[47]:
+                # The sea: deep water, the sky mirrored more at grazing angles
+                fre = 0.02 + 0.98 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
+                deep = (prm[7] * gs.max(prm[6], 0.0) + 3.14159265 * prm[11]) / 3.14159265
+                # Shallows show the sand under them, absorbed on the way down and up (red first)
+                wd = gs.max(prm[47] - hf, 0.0) * (1.0 + 1.0 / gs.max(gs.abs(vdz), 0.15))
+                fcol_r = (0.004 * deep + (0.46 * deep * 0.7 - 0.004 * deep) * gs.exp(-0.42 * wd)) * (1.0 - fre) + sky_r * fre
+                fcol_g = (0.022 * deep + (0.40 * deep * 0.7 - 0.022 * deep) * gs.exp(-0.10 * wd)) * (1.0 - fre) + sky_g * fre
+                fcol_b = (0.030 * deep + (0.29 * deep * 0.7 - 0.030 * deep) * gs.exp(-0.075 * wd)) * (1.0 - fre) + sky_b * fre
+            ffade = gs.exp(-tm / prm[16])
+            out_r = fcol_r * ffade + sky_r * (1.0 - ffade)
+            out_g = fcol_g * ffade + sky_g * (1.0 - ffade)
+            out_b = fcol_b * ffade + sky_b * (1.0 - ffade)
     if glass_n > 0:
         # Seen through glass: tinted, plus the sky mirrored by its first face (Fresnel, n = 1.5)
         gd = dx if glass_axis == 0 else (dy if glass_axis == 1 else dz)
@@ -570,6 +719,8 @@ def vox_render(
     dist = 1e30
     if hit_cell >= 0:
         dist = hit_t * vs
+    elif far_hit != 0:
+        dist = far_d
     return out_r, out_g, out_b, hit_cell, dist
 
 

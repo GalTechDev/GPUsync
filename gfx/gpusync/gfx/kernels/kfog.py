@@ -27,7 +27,8 @@ def fog_apply(
     t = gs.min(dist[py, px], prm[13])
     hs = prm[2]
     # ∫ d0 · exp(−(z0 + dz·s − zr) / H) ds from 0 to t
-    base = prm[0] * gs.exp(-(cam[2] - prm[1]) / hs)
+    # (Below the base height the density is taken as at the base, not growing on)
+    base = prm[0] * gs.exp(-(gs.max(cam[2], prm[1]) - prm[1]) / hs)
     k = dz / hs
     depth = base * t
     if gs.abs(k * t) > 1e-4:
