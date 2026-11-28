@@ -114,3 +114,53 @@ class Vitals:
 
     def respawn(self) -> None:
         self.health, self.air, self.calm = self.max_health, self.max_air, 0.0
+
+
+WOOD = ("wood", "beech bark", "birch bark", "pine bark", "dead wood")
+FOLIAGE = ("leaves", "pine needles", "bush leaves", "beech leaves", "birch leaves", "poplar leaves", "spruce needles")
+
+
+def harvest(world, voxel, *, reach: int = 60, limit: int = 40000):
+    """Takes a piece of wood lying in the world (a felled tree, a log, a stump, a branch) whole: the wood and leaves
+    joined to the voxel `voxel` (26-neighbours, within `reach` voxels), if it is not a standing tree (its bark rises
+    less than 1.5 m: a standing one is felled first, by digging its trunk, and falls). Returns the materials taken
+    (to put in the bag), or None if there is nothing to take there."""
+    from collections import deque
+
+    from .voxels import MATERIAL_INDEX
+
+    tree = np.zeros(256, bool)
+    tree[[MATERIAL_INDEX[n] for n in WOOD + FOLIAGE]] = True
+    bark = np.zeros(256, bool)
+    bark[[MATERIAL_INDEX[n] for n in WOOD]] = True
+    v = np.asarray(voxel, int)
+    lo = np.maximum(v - np.array([reach, reach, reach]), 0)
+    hi = np.minimum(v + np.array([reach, reach, reach]) + 1, world.dims * 8)
+    block = world.probe(lo, tuple((hi - lo)[::-1]))
+    s = tuple((v - lo)[::-1])
+    if not bark[block[s]]:
+        return None
+    mask = tree[block]
+    seen = np.zeros_like(mask)
+    seen[s] = True
+    queue = deque([s])
+    Z, Y, X = mask.shape
+    n = 1
+    while queue and n < limit:
+        z, y, x = queue.popleft()
+        for dz in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    a, b, c = z + dz, y + dy, x + dx
+                    if 0 <= a < Z and 0 <= b < Y and 0 <= c < X and mask[a, b, c] and not seen[a, b, c]:
+                        seen[a, b, c] = True
+                        queue.append((a, b, c))
+                        n += 1
+    zs = np.nonzero(seen & bark[block])[0]
+    if len(zs) == 0 or (zs.max() - zs.min() + 1) * world.config.voxel > 1.5:
+        return None  # a standing tree (or too big to take at once)
+    taken = block[seen]
+    world.clear_voxels(lo, np.where(seen, block, 0))
+    blo = lo // 8
+    world._changed(blo, (hi - 1) // 8 - blo + 1)
+    return taken

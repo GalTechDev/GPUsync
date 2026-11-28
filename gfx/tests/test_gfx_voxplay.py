@@ -61,3 +61,17 @@ def test_vitals_falls_and_drowning():
     for _ in range(40):
         v.update(1.0, under_water=True)
     assert v.dead
+
+
+def test_harvest_takes_a_log_whole_not_a_standing_trunk():
+    from gpusync.gfx.voxplay import harvest
+
+    w = flat()
+    gz = w.height(3.2, 3.2)
+    w.edit((3.2, 3.2, gz + 0.3), (2.0, 0.25, 0.25), MI["beech bark"], shape="box")
+    w.edit((1.0, 1.0, gz + 2.0), (0.2, 0.2, 2.0), MI["wood"], shape="box")
+    got = harvest(w, np.array([32, 32, int((gz + 0.3) / 0.1)]))
+    assert got is not None and (got == MI["beech bark"]).sum() > 1000
+    assert (w.probe((0, 0, 0), (64, 64, 64)) == MI["beech bark"]).sum() == 0
+    assert harvest(w, np.array([10, 10, int((gz + 2.0) / 0.1)])) is None
+    assert (w.probe((0, 0, 0), (64, 64, 64)) == MI["wood"]).sum() > 0
