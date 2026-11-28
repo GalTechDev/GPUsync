@@ -16,13 +16,15 @@ class VoxelLight:
     """A window of `size` × `size` cells of 4 voxels (0.4 m at 10 cm; by default 51 m wide) around the camera, over the
     whole height of the world."""
 
-    def __init__(self, world, *, size: int | None = None, steps: int = 2, regather: int = 12) -> None:
-        # 51 m of window whatever the voxel size
+    def __init__(self, world, *, size: int | None = None, height: int | None = None, steps: int = 2, regather: int = 12) -> None:
+        # 51 m of window whatever the voxel size, 38 m high around the camera (the light far above or below does not
+        # reach what it sees: beyond, neutral light)
         size = size or int(round(128 * 0.1 / world.config.voxel / 8)) * 8
+        height = min(height or int(round(96 * 0.1 / world.config.voxel / 8)) * 8, int(world.dims[2]) * 2)
         self.world, self.device = world, world.device
         self.size, self.steps, self.regather = size, steps, regather
         self._gathered, self._key = None, None
-        self.shape = (int(world.dims[2]) * 2, size, size)
+        self.shape = (height, size, size)
         self.origin = None
         self.planes = None
         self.decay, self.sky_side, self.gain = 0.72, 0.75, 1.0
@@ -42,8 +44,11 @@ class VoxelLight:
         `regather` frames: fire), then propagates `steps` times (the values settle over a few frames)."""
         w, dev = self.world, self.device
         vs = w.config.voxel
-        c = (np.asarray(position[:2]) / vs / 4).astype(int)
-        origin = np.array([(c[0] - self.size // 2) // 8 * 8, (c[1] - self.size // 2) // 8 * 8, 0], np.int32)
+        c = (np.asarray(position[:3]) / vs / 4).astype(int)
+        top = int(w.dims[2]) * 2 - self.shape[0]
+        # Vertically: the camera at 5/12 of the window (a position without height: from the bottom of the world)
+        oz = min(max((c[2] - self.shape[0] * 5 // 12) // 8 * 8, 0), top) if len(c) > 2 else 0
+        origin = np.array([(c[0] - self.size // 2) // 8 * 8, (c[1] - self.size // 2) // 8 * 8, oz], np.int32)
         if self.planes is None:
             sky = np.ones(self.shape, np.float32)
             zero = np.zeros(self.shape, np.float32)

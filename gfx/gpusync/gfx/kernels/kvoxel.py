@@ -164,7 +164,7 @@ def vox_render(
     mat: gs.u32["words"],
     palette: gs.f32["c256", "c8"],
     sky: gs.f32["sr", "sc", "c3"],
-    prm: gs.f32["c80"],
+    prm: gs.f32["c96"],
     lr: gs.f32["lz", "ly", "lx"],
     lg: gs.f32["lz", "ly", "lx"],
     lb: gs.f32["lz", "ly", "lx"],
@@ -179,7 +179,7 @@ def vox_render(
     gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"],
     gs.f32["h", "w"],
 ):
-    """Radiance (RGB) of each pixel, the voxel it sees (`x | y << 11 | z << 22`, or -1) and its distance (m; 1e30
+    """Radiance (RGB) of each pixel, the voxel it sees (`x | y << 10 | z << 20`, or -1) and its distance (m; 1e30
     for the sky: what is drawn later, such as clouds, stops there).
 
     One ray per pixel walks the bricks: an empty brick is crossed in one jump, a stored one voxel by voxel. At the
@@ -194,7 +194,7 @@ def vox_render(
     0 to 1, `top` of each column in m: only the top of a column gets snow and rain), 40 autumn (leaves turn yellow,
     orange and red, tree by tree), 41 dry grass (summer drought, winter), 42-43 where in its pixel the ray passes
     (0.5: the centre; temporal reconstruction moves it), 44-45 corner of the far terrain (m), 46 its cell (m; 0: none),
-    47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view).
+    47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view), 80 snow line (m), 81 top of the highest brick holding anything (voxels): rays going up stop there.
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
@@ -400,6 +400,9 @@ def vox_render(
         if t1 > t0:
             for it in range(768):
                 if t >= t1 or found != 0 or it >= steps:
+                    break
+                # Above the highest brick that holds anything, going up: nothing more to meet
+                if dz > 0.0 and oz + dz * t > prm[81]:
                     break
                 cx = ccx
                 cy = ccy
@@ -703,7 +706,7 @@ def vox_render(
             if p_obj >= 0:
                 nsg = (on_x if nax == 0 else (on_y if nax == 1 else on_z))
                 nsg = 1.0 if nsg > 0.0 else -1.0
-            hit_cell = hx | (hy << 11) | (hz << 22)
+            hit_cell = hx | (hy << 10) | (hz << 20)
             p_m = hit_m
             p_x = hx
             p_y = hy
@@ -1025,6 +1028,7 @@ def vox_render(
             lw = (float(hz) + 0.5 + nz * 1.5) * 0.25 - prm[36] - 0.5
             # Beyond the window: neutral light (open sky, no glow), reached over two cells
             outside = gs.max(gs.max(-lu, lu - float(lr.shape[2] - 1)), gs.max(-lv, lv - float(lr.shape[1] - 1)))
+            outside = gs.max(outside, gs.max(-lw, lw - float(lr.shape[0] - 1)))
             wout = gs.min(gs.max(outside * 0.5, 0.0), 1.0)
             lu = gs.min(gs.max(lu, 0.0), float(lr.shape[2]) - 1.001)
             lv = gs.min(gs.max(lv, 0.0), float(lr.shape[1]) - 1.001)
@@ -1181,6 +1185,10 @@ def vox_render(
             fny = -fsy / fn
             fnz = 1.0 / fn
             bio = int(far[fiv + (1 if fgv > 0.5 else 0), fiu + (1 if fgu > 0.5 else 0), 1])
+            canopy = 0
+            if bio >= 16:
+                canopy = 1
+                bio = bio - 16
             # Albedo by biome, varied in patches (fields, clumps of trees)
             fhq = gs.u32(int(fqx * 0.25)) * gs.u32(73856093) ^ gs.u32(int(fqy * 0.25)) * gs.u32(19349663)
             fhq = (fhq ^ (fhq >> gs.u32(13))) * gs.u32(1274126177)
@@ -1204,7 +1212,7 @@ def vox_render(
                 fr = 0.36
                 fg = 0.36
                 fb = 0.38
-                if hf > 26.0:
+                if hf > prm[80]:
                     fr = 0.8
                     fg = 0.82
                     fb = 0.86
@@ -1220,6 +1228,16 @@ def vox_render(
                 fr = 0.72
                 fg = 0.75
                 fb = 0.80
+            if canopy != 0:
+                # Crowns: dark greens, needles darker, some lit and some in shade (autumn colours too)
+                fr = 0.045 * (1.0 - prm[40]) + 0.20 * prm[40]
+                fg = 0.10 * (1.0 - prm[40]) + 0.10 * prm[40]
+                fb = 0.035
+                if bio == 4 or bio == 5 or bio == 8:
+                    fr = 0.03
+                    fg = 0.075
+                    fb = 0.04
+                fvar = 0.55 + 0.9 * (fvar - 0.8)
             fr = fr * fvar
             fg = fg * fvar
             fb = fb * fvar

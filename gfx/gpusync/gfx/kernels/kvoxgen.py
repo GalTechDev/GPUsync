@@ -55,7 +55,7 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
         elif f == 3:
             octaves = 6
         elif f == 4:
-            scale = prm[8] * 2.2
+            scale = prm[8] * 4.0
             octaves = 6
         elif f == 5:
             scale = prm[9] * 0.55
@@ -129,9 +129,11 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
     land = land * land * (3.0 - 2.0 * land)
     base = sea - 70.0 * k10 * gs.max(-cont, 0.0) + (prm[5] - sea) * land + gs.max(cont, 0.0) * prm[6] * 0.8
     hills = (val[3] - 0.45) * 2.0 * prm[6] * (0.35 + 0.65 * land)
-    ranges = gs.min(gs.max((val[5] - 0.5) * 4.0, 0.0), 1.0) * gs.min(gs.max(cont * 2.5, 0.0), 1.0)
+    ranges = gs.min(gs.max((val[5] - 0.43) * 3.4, 0.0), 1.0) * gs.min(gs.max(cont * 3.0, 0.0), 1.0)
     ranges = ranges * ranges * (3.0 - 2.0 * ranges)
-    height = base + hills + val[4] * prm[7] * ranges
+    # Peaks: the ridged field sharpened (high summits, long slopes below them)
+    peak = val[4] * val[4] * 1.6
+    height = base + hills + peak * prm[7] * ranges
     # Climate: cooler up high
     temp = gs.min(gs.max((val[7] - 0.5) * 2.6 + 0.5, 0.0), 1.0) - gs.max(height - sea, 0.0) / gs.max(prm[11] - sea, 1.0) * 0.22
     moisture = gs.min(gs.max((val[6] - 0.5) * 2.6 + 0.5, 0.0), 1.0)
@@ -263,7 +265,7 @@ def vox_fill_map(
     mat: gs.Out[gs.u32["words"]],
 ):
     """The 512 voxels of each stored brick. Props (`trees`: x, y, base z, trunk height, trunk radius, crown radius,
-    crown height, kind 0 broadleaf / 1 conifer / 2 boulder / 3 bush, in voxels) are those listed for the brick column
+    crown height, kind 0 broadleaf / 1 conifer / 2 boulder / 3 bush + 4 (leaf material + 256 bark material), in voxels) are those listed for the brick column
     in `treecell`; grass and flowers grow on grass from a hash of the column (no list)."""
     s = gs.index()
     if s < count:
@@ -291,7 +293,7 @@ def vox_fill_map(
             ya = gs.min(y + 1, height.shape[0] - 1)
             yb = gs.max(y - 1, 0)
             slope = gs.max(gs.abs(height[y, xa] - height[y, xb]), gs.abs(height[ya, x] - height[yb, x])) * 0.5
-            cliff = 1 if slope > 1.4 and kind != 3 and kind != 6 else 0
+            cliff = 1 if slope > 2.0 and kind != 3 and kind != 6 else 0
             for half in range(2):
                 word = gs.u32(0)
                 for k in range(4):
@@ -326,7 +328,16 @@ def vox_fill_map(
                                 if float(z) < prm[4] - 6.0 * prm[19]:
                                     m = 9
                             elif kind == 4:
+                                # Mountain: alpine meadow and scree in patches of 2 m, bare rock higher up, snow on top
+                                ha = gs.u32(wx // gs.max(int(20.0 * prm[19]), 1)) * gs.u32(83492791) ^ gs.u32(wy // gs.max(int(20.0 * prm[19]), 1)) * gs.u32(2654435761)
+                                ha = (ha ^ (ha >> gs.u32(13))) * gs.u32(1274126177)
+                                alp = float((ha >> gs.u32(8)) & gs.u32(255)) / 255.0
+                                up_ = (float(z) - prm[4]) / gs.max(prm[11] - prm[4], 1.0)
                                 m = 3
+                                if alp > up_ * 0.9 + 0.05:
+                                    m = 1
+                                elif alp < 0.25:
+                                    m = 9
                                 if float(z) > prm[11]:
                                     m = 5
                             elif kind == 5:
@@ -342,6 +353,34 @@ def vox_fill_map(
                                 hs8 = (hs8 ^ (hs8 >> gs.u32(13))) * gs.u32(1274126177)
                                 if float((hs8 >> gs.u32(8)) & gs.u32(255)) / 255.0 < 0.22:
                                     m = 23
+                            # A coarse world (voxels larger than the plants): its top takes the colour of what covers the
+                            # ground near by, from the same fields (meadows of flowers in patches of one colour, clover,
+                            # dry grass): the land looks the same from afar as up close
+                            if prm[19] < 0.99 and m == 1 and cliff == 0 and (kind == 0 or kind == 2) and float(top) > prm[4] + 2.0 * prm[19] and float(top) < prm[11] - 12.0 * prm[19]:
+                                cs5 = 50.0 * prm[19]
+                                bx5 = float(wx) / cs5
+                                by5 = float(wy) / cs5
+                                ib5 = int(gs.floor(bx5))
+                                jb5 = int(gs.floor(by5))
+                                ub5 = bx5 - float(ib5)
+                                vb5 = by5 - float(jb5)
+                                ub5 = ub5 * ub5 * (3.0 - 2.0 * ub5)
+                                vb5 = vb5 * vb5 * (3.0 - 2.0 * vb5)
+                                bloom5 = 0.0
+                                for c5 in range(4):
+                                    hq5 = gs.u32(ib5 + c5 % 2) * gs.u32(73856093) ^ gs.u32(jb5 + c5 // 2) * gs.u32(19349663) ^ gs.u32(int(prm[3]) * 7 + 911)
+                                    hq5 = (hq5 ^ (hq5 >> gs.u32(13))) * gs.u32(1274126177)
+                                    bloom5 += float((hq5 >> gs.u32(8)) & gs.u32(1023)) / 1023.0 * (ub5 if c5 % 2 == 1 else 1.0 - ub5) * (vb5 if c5 // 2 == 1 else 1.0 - vb5)
+                                hn5 = gs.u32(int(gs.floor(bx5 + 0.5))) * gs.u32(83492791) ^ gs.u32(int(gs.floor(by5 + 0.5))) * gs.u32(2654435761)
+                                hn5 = (hn5 ^ (hn5 >> gs.u32(15))) * gs.u32(2246822519)
+                                hue5 = int((hn5 >> gs.u32(9)) % gs.u32(5))
+                                gc5 = gs.u32(wx) * gs.u32(2246822519) ^ gs.u32(wy) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
+                                gc5 = (gc5 ^ (gc5 >> gs.u32(15))) * gs.u32(2654435761)
+                                gc5 = gc5 ^ (gc5 >> gs.u32(13))
+                                r5 = float((gc5 >> gs.u32(20)) & gs.u32(1023)) / 1023.0
+                                m = 46 if kind == 0 else 31
+                                if kind == 0 and bloom5 > 0.5 and r5 < (bloom5 - 0.5) * 2.6:
+                                    m = 34 if hue5 == 4 else 32 + hue5 % 4
                         elif depth <= dirt:
                             m = 2
                             if cliff != 0:
@@ -407,7 +446,16 @@ def vox_fill_map(
                                 dy = float(y) + 0.5 - trees[ti, 1]
                                 dz = float(z) + 0.5 - trees[ti, 2]
                                 r2 = dx * dx + dy * dy
-                                pk = trees[ti, 7]
+                                # Kind (0 broadleaf, 1 conifer, 2 boulder, 3 bush) and the materials of a tree (bark, leaves:
+                                # 0 for the plain wood and leaves), packed: kind + 4 (leaves + 256 bark)
+                                code = int(trees[ti, 7] + 0.5)
+                                pk = float(code % 4)
+                                leafm = (code // 4) % 256
+                                barkm = code // 1024
+                                if barkm == 0:
+                                    barkm = 6
+                                if leafm == 0:
+                                    leafm = 7 if pk < 0.5 else 22
                                 hv = gs.u32(wx) * gs.u32(2654435761) ^ gs.u32(wy) * gs.u32(2246822519) ^ gs.u32(z) * gs.u32(3266489917)
                                 hv = (hv ^ (hv >> gs.u32(15))) * gs.u32(2246822519)
                                 gap = float(hv & gs.u32(255)) / 255.0
@@ -434,7 +482,7 @@ def vox_fill_map(
                                     # Trunk tapering to 60 % at the top, a little wider at the foot
                                     tr = trees[ti, 4] * (1.0 - 0.4 * gs.min(gs.max(dz / trees[ti, 3], 0.0), 1.0)) + 0.8 * k10 * gs.max(1.0 - dz / (4.0 * k10), 0.0)
                                     if dz >= -k10 and dz < trees[ti, 3] and r2 < tr * tr:
-                                        m = 6
+                                        m = barkm
                                     else:
                                         cr = trees[ti, 5]
                                         ch = trees[ti, 6]
@@ -474,10 +522,10 @@ def vox_fill_map(
                                                     qz_ = dz - az0 - sz_ * tt
                                                     br = trees[ti, 4] * (0.55 - 0.3 * tt)
                                                     if qx_ * qx_ + qy_ * qy_ + qz_ * qz_ < br * br:
-                                                        m = 6
+                                                        m = barkm
                                             # Leaves in tufts, thinner toward the edge, with holes the light comes through
                                             if m == 0 and best < 1.0 and clump > 0.22 + 0.55 * gs.max(best - 0.45, 0.0) and gap > 0.12:
-                                                m = 7
+                                                m = leafm
                                         else:
                                             zz = dz - trees[ti, 3] * 0.25
                                             hc = trees[ti, 3] * 0.85
@@ -486,7 +534,7 @@ def vox_fill_map(
                                                 # Layered branches: wider every 60 cm
                                                 rad = rad * (0.7 + 0.3 * (1.0 - ((zz / (6.0 * k10)) - gs.floor(zz / (6.0 * k10)))))
                                                 if r2 < rad * rad and gap > 0.12 and clump > 0.15:
-                                                    m = 22
+                                                    m = leafm
                         # Ground cover on grass and forest floors (below the snow): a low carpet of clover, blades of
                         # grass taller in lush places, meadows of flowers in patches of one colour, ferns in forests.
                         # Smooth fields from value noise (3 m: lushness, 5 m: blooming), a hash per column.

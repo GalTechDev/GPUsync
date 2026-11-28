@@ -317,3 +317,54 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
     S = np.concatenate(segs).astype(np.float32) if segs else np.zeros((0, 9), np.float32)
     T = np.concatenate(tufts).astype(np.float32) if tufts else np.zeros((0, 8), np.float32)
     return S, T, trunks
+
+
+# The same trees drawn simply (a trunk and masses of leaves, or a cone): for coarse worlds seen from afar. Per species:
+# centre of the crown, its radius and its height (shares of the trunk's length), drawn as a cone (conifers)
+SIMPLE = {
+    "oak": (0.95, 0.85, 0.8, False), "beech": (1.0, 0.7, 0.8, False), "birch": (0.8, 0.28, 0.9, False),
+    "pine": (0.9, 0.34, 0.45, False), "spruce": (0.55, 0.32, 1.0, True), "poplar": (0.7, 0.2, 1.0, False),
+    "dead": (0.0, 0.0, 0.0, False),
+}
+
+
+def simple_forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, material: dict,
+                  origin: tuple = (0, 0), pad: int = 0, spacing: float = 4.2) -> list:  # fmt: skip
+    """The trees `forest` grows, at the same places, of the same species and sizes, as rows for the fill kernel (x, y,
+    base, trunk, radius, crown radius, crown height, kind + 4 (leaves + 256 bark)) in voxels of this map (`height_vox`,
+    `biome` with a margin of `pad` voxels; `origin`: the corner of the map without it). Nothing is grown: cheap."""
+    chance = {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.12, 5: 0.45, 6: 0.0, 7: 0.0, 8: 0.03}
+    ny, nx = height_vox.shape[0] - 2 * pad, height_vox.shape[1] - 2 * pad
+    cell = spacing / voxel
+    to_vox = 1.0 / voxel
+    rows = []
+    for gi, gj, ox, oy in cells_over(origin, (nx, ny), cell, margin=pad):
+        rng = cell_rng(seed, 7, gi, gj)
+        x = (gi + rng.uniform(0.15, 0.85)) * cell - ox
+        y = (gj + rng.uniform(0.15, 0.85)) * cell - oy
+        if not (-pad <= x < nx + pad and -pad <= y < ny + pad):
+            continue
+        i, j = int(math.floor(x)) + pad, int(math.floor(y)) + pad
+        kind = int(biome[j, i])
+        if rng.random() >= chance.get(kind, 0.0):
+            continue
+        mix = MIX.get(kind, MIX[0])
+        names, weights = zip(*mix)
+        name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
+        scale = rng.uniform(0.65, 1.15)
+        sp = SPECIES[name]
+        height = rng.uniform(*sp.height) * scale * to_vox
+        r0 = rng.uniform(*sp.radius) * scale * to_vox
+        centre, rad, ch, cone = SIMPLE[name]
+        bark = material[sp.bark]
+        leaf = material[sp.leaves] if sp.leaves else 0
+        base = math.floor(height_vox[j, i]) + 1.0
+        if cone:
+            rows.append((x, y, base, height, r0, rad * height, 0.0, 1 + 4 * (leaf + 256 * bark)))
+        elif leaf:
+            crown_h = ch * height
+            trunk = centre * height - 0.15 * crown_h
+            rows.append((x, y, base, trunk, r0, rad * height, crown_h, 0 + 4 * (leaf + 256 * bark)))
+        else:
+            rows.append((x, y, base, height, r0, 0.01, 0.01, 0 + 4 * (0 + 256 * bark)))
+    return rows

@@ -26,7 +26,7 @@ def test_generation_layers_and_storage(world):
         top = np.flatnonzero(SOLID[col])
         assert len(top)
         surface = top[top <= world.heightmap[y, x] / 0.1 + 1][-1]
-        assert col[surface] in (1, 3, 4, 5, 9, 23) and col[0] == 3
+        assert col[surface] in (1, 3, 4, 5, 9, 22, 23, 24, 47) and col[0] == 3  # forest floors: needles, moss, litter
     assert 0 < world.stored < world.bricks // 2
     assert set(np.unique(world.biome)) <= set(range(6))
 

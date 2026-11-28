@@ -55,5 +55,5 @@ def test_rendered_as_object_not_grid():
         w.sway = sway
         _, _, _, cell, dist = w.render(sky, cam, 160, 90, light=light)
         c = cell.numpy()
-        seen.append(((c >= 0) & ((c & 2047) == 32) & (((c >> 11) & 2047) == 32) & ((c >> 22) > int(gz / 0.1))).sum())
+        seen.append(((c >= 0) & ((c & 1023) == 32) & (((c >> 10) & 1023) == 32) & ((c >> 20) > int(gz / 0.1))).sum())
     assert seen[0] > 50 and seen[1] > 50

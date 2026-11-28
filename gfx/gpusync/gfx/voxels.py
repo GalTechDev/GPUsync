@@ -120,17 +120,17 @@ class VoxelConfig:
 
     nx: int = 1024
     ny: int = 1024
-    nz: int = 384
+    nz: int = 1024
     voxel: float = 0.1
     seed: int = 5
     sea_level: float = 10.0
     base_height: float = 12.0  # height of the land away from the coast
-    hills: float = 4.0  # amplitude of the hills
-    mountains: float = 20.0  # extra height of the mountain ranges
-    scale: float = 45.0  # horizontal size of the hills
+    hills: float = 6.0  # amplitude of the hills
+    mountains: float = 62.0  # extra height of the mountain ranges
+    scale: float = 55.0  # horizontal size of the hills
     continents: float = 700.0  # size of the land and the seas
     moisture_scale: float = 260.0  # size of the forests and dry areas
-    snow_line: float = 28.0
+    snow_line: float = 52.0
     climate: float = 550.0  # size of the warm and cold regions (deserts, taiga, tundra)
     river_size: float = 380.0  # size of the network of rivers (0: none)
     dirt_depth: float = 0.6
@@ -193,8 +193,8 @@ class VoxelWorld:
         self.config = cfg
         if cfg.nx % 8 or cfg.ny % 8 or cfg.nz % 8:
             raise ValueError("VoxelWorld: nx, ny and nz must be multiples of 8")
-        if cfg.nx > 2048 or cfg.ny > 2048 or cfg.nz > 512:
-            raise ValueError("VoxelWorld: at most 2048 × 2048 × 512 voxels (packed coordinates of the picked voxel)")
+        if cfg.nx > 1024 or cfg.ny > 1024 or cfg.nz > 2048:
+            raise ValueError("VoxelWorld: at most 1024 × 1024 × 2048 voxels (packed coordinates of the picked voxel)")
         self.device = device
         self.dims = np.array([cfg.nx // 8, cfg.ny // 8, cfg.nz // 8], dtype=np.int32)
         self.bricks = int(self.dims.prod())
@@ -249,32 +249,13 @@ class VoxelWorld:
         sea = cfg.sea_level / vs
         rows = []
         if cfg.trees and cfg.old_trees:
-            # Simple trees (a trunk and masses of leaves, drawn by the fill kernel: no growing): for coarse worlds seen
-            # from afar. Each cell of the land draws its own, as the grown ones
-            from .voxtrees import cell_rng, cells_over
+            # The trees of the land drawn simply (by the fill kernel: nothing is grown), for coarse worlds seen from
+            # afar: the same places, species, sizes and colours as the grown ones
+            from .voxtrees import simple_forest
 
-            cell = 5.0 / vs
-            chance = {0: 0.10, 1: 0.6, 2: 0.06, 3: 0.03, 4: 0.1, 5: 0.5, 6: 0.0, 7: 0.0, 8: 0.03}
-            for gi, gj, ox_, oy_ in cells_over(self._origin_vox(), (cfg.nx, cfg.ny), cell, margin=pad):
-                rng = cell_rng(cfg.seed, 13, gi, gj)
-                x = (gi + rng.uniform(0.2, 0.8)) * cell - ox_
-                y = (gj + rng.uniform(0.2, 0.8)) * cell - oy_
-                if not (-pad <= x < cfg.nx + pad and -pad <= y < cfg.ny + pad):
-                    continue
-                i, j = int(math.floor(x)) + pad, int(math.floor(y)) + pad
-                kind = int(biome[j, i])
-                if rng.random() >= chance.get(kind, 0.0) or height[j, i] < sea + 3.0 * k:
-                    continue
-                base = math.floor(height[j, i]) + 1.0
-                conifer = kind in (4, 5, 8)
-                if conifer:
-                    trunk, radius, crown, crown_h = rng.uniform(55, 95) * k, rng.uniform(1.4, 1.9) * k, rng.uniform(14, 22) * k, 0.0
-                else:
-                    trunk, radius, crown, crown_h = rng.uniform(35, 60) * k, rng.uniform(1.5, 2.3) * k, rng.uniform(17, 28) * k, rng.uniform(26, 40) * k
-                top = base + trunk + crown_h * 0.65 + 2 * k
-                if top >= cfg.nz - 2:
-                    continue
-                rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
+            for row in simple_forest(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad):
+                if row[2] + row[3] + row[6] < cfg.nz - 2:
+                    rows.append(row)
         if cfg.trees:
             # Boulders (mountains, taiga, plains, shore, tundra) and bushes (forest edges, plains, dry land). Each cell
             # of the grid of the endless land draws its own (the same whichever world generates it)
@@ -308,9 +289,10 @@ class VoxelWorld:
         fill = np.zeros((by, bx), dtype=np.int32)
         treetop = np.zeros((by, bx), dtype=np.float32)
         # Trees first (they matter most when a column is full)
-        order = sorted(range(len(rows)), key=lambda t: rows[t][7] > 1.5)
+        order = sorted(range(len(rows)), key=lambda t: int(rows[t][7]) % 4 > 1)
         for t in order:
             x, y, base, trunk, radius, crown, crown_h, kind = rows[t]
+            kind = int(kind) % 4  # (packed with the materials of a tree)
             reach = max(crown * (1.15 if kind < 0.5 else 1.0), radius) + k
             if kind > 1.5:
                 top = base + crown_h * 1.2 + k
@@ -499,7 +481,7 @@ class VoxelWorld:
         self.heightmap, self.biome = h * cfg.voxel, bm
         hp[inner], bmp[inner] = h, bm
         trees, cells, treetop = self._trees(hp, bmp, pad)
-        self.tree_count = int(((trees[:, 3] > 0) & (trees[:, 7] < 1.5)).sum())
+        self.tree_count = int(((trees[:, 3] > 0) & (trees[:, 7].astype(np.int64) % 4 < 2)).sum())
         segs = tufts = None
         if cfg.trees and not cfg.old_trees:
             from .voxtrees import forest
@@ -702,6 +684,17 @@ class VoxelWorld:
         self._index = value
         self._index_np = None  # its copy on the CPU is stale
 
+    def ceiling(self) -> float:
+        """Top of the highest brick holding anything (voxels): rays going up above it meet nothing (kept until the
+        index changes)."""
+        idx = self.index_host()
+        key = id(idx)
+        if getattr(self, "_ceiling_key", None) != key:
+            layers = (idx.reshape(int(self.dims[2]), -1) != -1).any(axis=1)
+            top = int(np.flatnonzero(layers).max()) + 1 if layers.any() else 0
+            self._ceiling, self._ceiling_key = float(top * 8 + 1), key
+        return self._ceiling
+
     def index_host(self) -> np.ndarray:
         """The brick index on the CPU (read back once after each change)."""
         if getattr(self, "_index_np", None) is None:
@@ -820,7 +813,7 @@ class VoxelWorld:
     def render(self, sky, cam: np.ndarray, width: int, height: int, *, haze: float = 3000.0, light: dict | None = None,
                jitter: tuple | None = None, gi: bool | None = None) -> tuple:
         """`(r, g, b, cell, distance)`: radiance planes, to tone-map with `sky.tonemap`, the voxel seen by each pixel
-        (`x | y << 11 | z << 22`, -1 for the sky) and its distance (m). `sky`: a `SkyRenderer` (sun, sky light);
+        (`x | y << 10 | z << 20`, -1 for the sky) and its distance (m). `sky`: a `SkyRenderer` (sun, sky light);
         `light`: the light of a `DayCycle` (night, moon), otherwise the sun of `sky` by day."""
         if light is None:
             sun, e_sun, down, _ = sky_light(sky)
@@ -829,7 +822,9 @@ class VoxelWorld:
             light["ground"] = None
         # Light sent back by the terrain around (mean albedo ≈ 0.25), not by the dark ground of the sky model
         ground = 0.25 * (light["irradiance"] * max(light["dir"][2], 0.0) + math.pi * light["down"]) / math.pi
-        prm = np.zeros(80, dtype=np.float32)
+        prm = np.zeros(96, dtype=np.float32)
+        prm[80] = self.config.snow_line
+        prm[81] = self.ceiling()
         prm[0:3] = self.dims
         prm[3] = self.config.voxel
         prm[32], prm[33] = self.time, EMISSION
@@ -909,7 +904,21 @@ class VoxelWorld:
             prm[17] += cfg.ny / 2 - n * step / 2
             prm[18] = step
             h, bm, _, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
-            both = np.stack([h.numpy() * vs, bm.numpy()], axis=-1).astype(np.float32)
+            h, bm = h.numpy() * vs, bm.numpy()
+            # Woods: the canopy over the ground where trees stand (a closed one in forests and taiga, single crowns
+            # elsewhere), lumpy, marked by biome + 16 (shaded as leaves): from afar a forest is a dark mass with an edge
+            gi = np.floor(prm[16] * vs / cell).astype(np.int64) + np.arange(n)
+            gj = np.floor(prm[17] * vs / cell).astype(np.int64) + np.arange(n)
+            hh = (gi[None, :] * 73856093) ^ (gj[:, None] * 19349663) ^ (cfg.seed * 83492791)
+            hh = ((hh ^ (hh >> 13)) * 1274126177) & 0xFFFFFFFF
+            r1 = ((hh >> 8) & 1023) / 1023.0
+            r2 = ((hh >> 18) & 1023) / 1023.0
+            share = np.select([bm == 1, bm == 5, bm == 0, bm == 2, bm == 4, bm == 8], [0.85, 0.75, 0.12, 0.08, 0.15, 0.04], 0.0)
+            wood = (r1 < share) & (h > cfg.sea_level + 0.5)
+            tall = np.where(np.isin(bm, (5, 4, 8)), 9.0, 7.0)
+            h = np.where(wood, h + tall * (0.6 + 0.6 * r2), h)
+            bm = np.where(wood, bm + 16, bm)
+            both = np.stack([h, bm], axis=-1).astype(np.float32)
             # Its corner in the frame of this world (its own voxels start at 0)
             self._far = far = (upload_f32(both, device=self.device), None,
                                (prm[16] * vs - cfg.origin[0], prm[17] * vs - cfg.origin[1], cell))  # fmt: skip
@@ -946,4 +955,4 @@ def picked(cell: int) -> tuple[int, int, int] | None:
     """Voxel coordinates packed by `VoxelWorld.render` (None for the sky)."""
     if cell < 0:
         return None
-    return cell & 2047, (cell >> 11) & 2047, (cell >> 22) & 511
+    return cell & 1023, (cell >> 10) & 1023, (cell >> 20) & 2047
