@@ -200,7 +200,7 @@ def vox_render(
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
     of the sun for its soft shadows (radians), 51 longest bounce ray (steps), 52 bounce rays in one pixel of four
     per frame (1) or in all (0), 53 brightest bounce sample (luminance), 54 sea plane at the sea level (1), 55-58 the
-    rectangle (x0, y0, x1, y1, m) where it is not drawn.
+    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves.
 
     Outputs: radiance (RGB, with the bounced light already added when 48 is 0, without it otherwise), voxel seen,
     distance; then the bounced light (the radiance arriving, to multiply by the albedo; noisy, one sample), what it
@@ -734,6 +734,25 @@ def vox_render(
             if hit_m == 1 or hit_m == 23:
                 alb_r = alb_r * (1.0 + tex * 0.9)
                 alb_b = alb_b * (1.0 - tex * 0.5)
+        # Wind: gusts running over the grass and the crowns (lighter where the blades bend and the leaves turn over),
+        # along the wind `prm[59:61]` (m/s), their strength growing with it
+        if prm[61] > 0.0 and (hit_m == 7 or hit_m == 22 or (hit_m >= 30 and hit_m <= 37)):
+            wpx_ = (float(hx) + 0.5) * vs
+            wpy_ = (float(hy) + 0.5) * vs
+            wsp = gs.sqrt(prm[59] * prm[59] + prm[60] * prm[60]) + 1e-3
+            ux_ = prm[59] / wsp
+            uy_ = prm[60] / wsp
+            along = wpx_ * ux_ + wpy_ * uy_ - prm[32] * (2.0 + 0.8 * wsp)
+            across = -wpx_ * uy_ + wpy_ * ux_
+            gust = gs.sin(along * 0.45 + gs.sin(across * 0.21) * 1.7) * 0.6 + gs.sin(along * 1.3 - across * 0.4) * 0.4
+            flick = 0.0
+            if hit_m == 7 or hit_m == 22 or hit_m == 37:
+                # Leaves: each tuft its own flutter
+                flick = gs.sin(prm[32] * (6.0 + float((hv >> gs.u32(3)) & gs.u32(7))) + float((hv >> gs.u32(11)) & gs.u32(255)) * 0.1) * 0.5
+            sway = prm[61] * (gs.max(gust, 0.0) * 0.8 + flick * 0.35)
+            alb_r = alb_r * (1.0 + sway * 0.9)
+            alb_g = alb_g * (1.0 + sway * 0.7)
+            alb_b = alb_b * (1.0 + sway * 0.4)
         # Seasons: the leaves of each tree turn their own colour in autumn; grass dries
         if hit_m == 7 and prm[40] > 0.0:
             tree_cell = gs.max(int(3.2 / vs), 1)
@@ -1132,3 +1151,22 @@ def vox_carve(
     if bx >= rect[0] and by >= rect[1] and bx < rect[2] and by < rect[3]:
         if bz >= floor[by - rect[1], bx - rect[0]]:
             gs.write(index, i, -1)
+
+
+@gs.kernel(grid="block")
+def vox_write_mask(
+    block: gs.i32["bz", "by", "bx"], index: gs.i32["nb"], origin: gs.i32["c3"], dims: gs.i32["c3"],
+    mat: gs.Out[gs.u32["words"]],
+):
+    """Writes the materials ≥ 0 of `block` at voxel `origin` (−1: left as it is). Bricks must be stored."""
+    k, j, i = gs.index()
+    m = block[k, j, i]
+    x = origin[0] + i
+    y = origin[1] + j
+    z = origin[2] + k
+    if m >= 0 and x >= 0 and y >= 0 and z >= 0 and x < dims[0] * 8 and y < dims[1] * 8 and z < dims[2] * 8:
+        slot = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)]
+        if slot >= 0:
+            w = slot * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
+            gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
+            gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))

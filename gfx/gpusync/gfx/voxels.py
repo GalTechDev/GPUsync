@@ -16,7 +16,7 @@ import gpusync as gs
 
 from .kernels.k3d import upload_f32
 from .kernels.k3d import upload_i32, upload_u32
-from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore, vox_write
+from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore, vox_write, vox_write_mask
 from .kernels.kvoxgen import ero_apply, ero_droplets, vox_classify_map, vox_columns, vox_fill_map
 from .procedural import sky_light
 
@@ -153,6 +153,7 @@ class VoxelWorld:
         self.gi = None  # a `VoxelGI` (bounced light traced and denoised), used by `render`
         self.far_enabled = True  # the far relief beyond the voxels (off when a `VoxelLandscape` ring takes over)
         self.tide = 0.0  # the sea is this much above its level now (m)
+        self.wind = np.array([2.0, 1.0])  # over the land (m/s): set by the weather
         self.landscape = None
         self.time = 0.0  # seconds of play, for what flickers
         self.version = 0  # counts the changes of the voxels (caches compare it)
@@ -499,6 +500,29 @@ class VoxelWorld:
         self.mat = vox_write(block, self.index, o, self.dims, int(air), out=self.mat, device=dev)
         self._changed(lo, span)
 
+    def store_voxels(self, lo, hi) -> None:
+        """Every brick over voxels `lo` … `hi` (excluded) gets stored voxels (to write anything there)."""
+        lo = np.maximum(np.asarray(lo) // 8, 0).astype(np.int32)
+        hi = np.minimum((np.asarray(hi) + 7) // 8, self.dims).astype(np.int32)
+        span = (hi - lo).astype(np.int32)
+        if (span <= 0).any():
+            return
+        n = int(span.prod())
+        before = self.stored
+        self.index, self._counter, fresh = vox_edit_alloc(
+            np.zeros(n, np.int32), lo, span, self.dims, 1, out=(self.index, self._counter, np.zeros(2 * n, np.int32)), device=self.device,
+        )  # fmt: skip
+        self.stored = int(self._counter.numpy()[0])
+        self.ensure_capacity()
+        if self.stored > before:
+            self.mat = vox_edit_fill(fresh, self.capacity, out=self.mat, device=self.device)
+
+    def clear_voxels(self, origin, block: np.ndarray) -> None:
+        """Air where `block` (materials, `(z, y, x)`, from voxel `origin`) is not air (not undoable)."""
+        self.store_voxels(origin, np.asarray(origin) + np.array(block.shape[::-1]))
+        hole = np.where(np.asarray(block) != 0, 0, -1).astype(np.int32)
+        self.mat = vox_write_mask(hole, self.index, np.asarray(origin, np.int32), self.dims, out=self.mat, device=self.device)
+
     def ensure_capacity(self) -> None:
         """Grows the storage of the voxels when the stored bricks outnumber its slots (one copy of the world)."""
         if self.stored <= self.capacity:
@@ -613,6 +637,8 @@ class VoxelWorld:
         prm[3] = self.config.voxel
         prm[32], prm[33] = self.time, EMISSION
         prm[42], prm[43] = (0.5, 0.5) if jitter is None else jitter
+        prm[59:61] = self.wind
+        prm[61] = min(float(np.linalg.norm(self.wind)) / 8.0, 1.0) * 0.5 + 0.15
         far = self.far_terrain()
         prm[44:48] = (*far[2], self.config.sea_level + self.tide)
         if not self.far_enabled:

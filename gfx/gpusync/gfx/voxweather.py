@@ -160,6 +160,7 @@ class VoxelWeather:
         self.game_time = getattr(self, "game_time", 0.0) + game
         level = self.tide * np.sin(2.0 * np.pi * self.game_time / (12.42 * 3600.0))
         w.tide = float(level)
+        w.wind = self.wind.copy()
         if w.landscape is not None:
             w.landscape.ring.tide = float(level)
         rain_ms = self.rain * 1e-3 / 3600.0  # m of water per game second

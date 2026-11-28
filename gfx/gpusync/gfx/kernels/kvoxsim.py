@@ -144,8 +144,9 @@ def vs_fall(
                 if below_now == 0 and prm[4] == 0:
                     if kind == GRANULAR:
                         falls = 1
-                    else:
-                        # Read through an atomic: `sup` is changed in place by this pass
+                    elif prm[5] == 0:
+                        # Read through an atomic: `sup` is changed in place by this pass (with rigid bodies, `prm[5]`
+                        # = 1, unsupported solids leave as a whole instead)
                         cur = gs.atomic_or(sup, (k, j, i), 0)
                         if cur == UNSUPPORTED:
                             falls = 1
@@ -319,3 +320,59 @@ def vs_ignite(
                 w = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)] * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
                 gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
                 gs.atomic_or(mat, w, gs.u32(rules[m, 2]) << gs.u32((z & 3) * 8))
+
+
+@gs.kernel(grid="snap")
+def vs_loose(snap: gs.i32["sz", "sy", "sx"], sup: gs.i32["sz", "sy", "sx"], rules: gs.i32["c256", "c8"], count: gs.Out[gs.i32[1]]):
+    """Solid voxels (not granular) found unsupported: they will leave as rigid bodies."""
+    k, j, i = gs.index()
+    m = snap[k, j, i]
+    if m != 0 and rules[m, 0] != GRANULAR and sup[k, j, i] >= UNSUPPORTED:
+        gs.atomic_add(count, 0, 1)
+
+
+@gs.kernel(grid="cells")
+def vb_raster(
+    cells: gs.i32["az", "ay", "ax"],
+    grid: gs.i32["gz", "gy", "gx"],
+    index: gs.i32["nb"],
+    dims: gs.i32["c3"],
+    lo: gs.i32["c3"],
+    prm: gs.f32["c16"],
+    mat: gs.Out[gs.u32["words"]],
+):
+    """A rigid body written into the world (or cleared from it: `prm[15]` = 1), one thread per voxel of its bounding
+    box in the world (corner `lo`): the centre of the voxel taken back into the body (`prm`: 0-8 rotation body →
+    world, row-major, 9-11 centre of mass in the world (m), 12-14 centre of mass in the body's grid (voxels), 15 voxel
+    size (m), negative to clear) and the body's voxel there, if any, written (or air). Bricks must be stored."""
+    k, j, i = gs.index()
+    x = lo[0] + i
+    y = lo[1] + j
+    z = lo[2] + k
+    if x >= 0 and y >= 0 and z >= 0 and x < dims[0] * 8 and y < dims[1] * 8 and z < dims[2] * 8:
+        vs = prm[15] if prm[15] > 0.0 else -prm[15]
+        px = (float(x) + 0.5) * vs - prm[9]
+        py = (float(y) + 0.5) * vs - prm[10]
+        pz = (float(z) + 0.5) * vs - prm[11]
+        # Rᵀ (p − c): into the body
+        qx = (prm[0] * px + prm[3] * py + prm[6] * pz) / vs + prm[12]
+        qy = (prm[1] * px + prm[4] * py + prm[7] * pz) / vs + prm[13]
+        qz = (prm[2] * px + prm[5] * py + prm[8] * pz) / vs + prm[14]
+        gx = int(gs.floor(qx))
+        gy = int(gs.floor(qy))
+        gz = int(gs.floor(qz))
+        if gx >= 0 and gy >= 0 and gz >= 0 and gx < grid.shape[2] and gy < grid.shape[1] and gz < grid.shape[0]:
+            m = grid[gz, gy, gx]
+            if m != 0:
+                slot = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)]
+                if slot >= 0:
+                    w = slot * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
+                    old = gs.atomic_or(mat, w, gs.u32(0))
+                    cur = int((old >> gs.u32((z & 3) * 8)) & gs.u32(255))
+                    if prm[15] > 0.0:
+                        # Written only into air (where the body sank into the ground, the ground stays)
+                        if cur == 0:
+                            gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
+                    elif cur == m:
+                        # Cleared only where it is (still) its own material
+                        gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))

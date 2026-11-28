@@ -43,11 +43,13 @@ def test_floating_block_falls_whole_and_lands():
     gz = w.height(3.2, 3.2)
     w.edit_sphere((3.2, 3.2, gz + 2.0), 0.4, MI["brick"])
     n = count(w, MI["brick"]).sum()
-    run(ph, 90)
+    run(ph, 780)
+    assert not ph.bodies, "it came to rest (a ball may roll a while: 12 s at most)"
     b = count(w, MI["brick"])
-    assert b.sum() == n
+    # A rigid body: whole (rotated, so give or take the voxels its turn adds or drops), on the ground
+    assert abs(int(b.sum()) - int(n)) < 0.15 * n
     z = np.nonzero(b)[0]
-    assert z.min() == int(round(gz / 0.1)), "rests on the ground"
+    assert abs(int(z.min()) - int(round(gz / 0.1))) <= 1, "rests on the ground"
 
 
 def test_supported_overhang_stays():
@@ -93,3 +95,22 @@ def test_explosion_makes_a_crater():
     ph.explode((4.8, 4.8, gz), 1.0, seed=1)
     run(ph, 30)
     assert w.height(4.8, 4.8) < gz - 0.5
+
+
+def test_rigid_body_topples_a_cut_pillar():
+    w = flat()
+    ph = VoxelPhysics(w)
+    gz = w.height(4.8, 4.8)
+    # A tall pillar with a heavy head on one side, then its foot cut: it falls over, it does not sink
+    w.edit((4.8, 4.8, gz + 1.5), (0.15, 0.15, 1.5), MI["planks"], shape="box")
+    w.edit((5.6, 4.8, gz + 3.0), (0.8, 0.2, 0.2), MI["planks"], shape="box")
+    w.edit((4.8, 4.8, gz + 0.15), (0.3, 0.3, 0.12), 0, shape="box")
+    for _ in range(40):
+        ph.step(1 / 60)
+        if ph.bodies:
+            break
+    assert ph.bodies, "the cut pillar left as a rigid body"
+    run(ph, 600)
+    blk = count(w, MI["planks"])
+    z = np.nonzero(blk)[0]
+    assert z.max() < int(gz / 0.1) + 22, "it fell over (3.3 m tall standing)"

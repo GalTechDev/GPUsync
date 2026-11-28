@@ -16,7 +16,7 @@ import numpy as np
 
 from .kernels.k3d import upload_i32
 from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill
-from .kernels.kvoxsim import vs_fall, vs_fire, vs_ignite, vs_snapshot, vs_support
+from .kernels.kvoxsim import vs_fall, vs_fire, vs_ignite, vs_loose, vs_snapshot, vs_support
 from .voxels import MATERIAL_INDEX, rules
 
 # Margins of a box around an edit (m): sideways, below, above (a tree cut at its foot is 9 m tall); the largest box (m³)
@@ -25,7 +25,7 @@ MAX_VOLUME = 19.2**3
 
 
 class _Box:
-    __slots__ = ("lo", "span", "sup", "idle", "pending", "tpl", "cols", "age", "burning")
+    __slots__ = ("lo", "span", "sup", "idle", "pending", "tpl", "cols", "age", "burning", "loose", "loose_hist")
 
     def __init__(self, lo, span):
         self.lo, self.span = np.asarray(lo, np.int32), np.asarray(span, np.int32)
@@ -34,6 +34,8 @@ class _Box:
         self.pending: list = []
         self.age = 0
         self.burning = True
+        self.loose = None
+        self.loose_hist: list = []
         shape = (int(span[2]) * 8, int(span[1]) * 8, int(span[0]) * 8)
         self.tpl = np.zeros(shape, np.int32)
         self.cols = np.zeros(shape[1:], np.int32)
@@ -51,13 +53,18 @@ class VoxelPhysics:
 
     def __init__(self, world, *, iterations: int = 4, passes: int = 1, max_boxes: int = 6) -> None:
         self.world, self.device = world, world.device
-        self.rules = upload_i32(rules(world.config.voxel), device=self.device)
+        self.rules_np = rules(world.config.voxel)
+        self.rules = upload_i32(self.rules_np, device=self.device)
         self.iterations, self.passes, self.max_boxes = iterations, passes, max_boxes
         self.boxes: list[_Box] = []
         self.frame = 0
         # Fire: mean time before a burning voxel burns out, and before it lights one given neighbour (s)
         self.burn_time, self.spread_time = 7.0, 0.4
         self.sparks = 0.25
+        # Loose solids leave as rigid bodies (True) or fall voxel by voxel (False)
+        self.rigid = True
+        self.bodies: list = []
+        self.max_bodies = 6
         world.physics = self
 
     # ── Boxes ──
@@ -133,8 +140,17 @@ class VoxelPhysics:
         return bool(self.boxes)
 
     def step(self, dt: float) -> None:
-        """One step of every active box: fire, then falls (`passes` voxels per frame at most) and slides."""
+        """One step of every active box: fire, then the support, the loose pieces leaving as rigid bodies, falls of
+        what is granular and slides; then the rigid bodies move."""
+        # The bodies leave the world while the boxes work (they would look loose themselves)
+        for body in self.bodies:
+            body.write(clear=True)
+        self._boxes(dt)
+        self._step_bodies(dt)
+
+    def _boxes(self, dt: float) -> None:
         if not self.boxes:
+            self.frame += 1
             return
         w, dev = self.world, self.device
         water = w.water
@@ -177,6 +193,17 @@ class VoxelPhysics:
             # More iterations right after things moved: a chunk that lands is known as held sooner (less sagging)
             for _ in range(self.iterations * (3 if moves else 1)):
                 box.sup = vs_support(snap, box.sup, self.rules, lo, device=dev)
+            if self.rigid:
+                # Loose solids counted last frame: they leave now, whole
+                # Loose solids, once their count has settled (the support takes a few frames to tell a whole piece)
+                count = int(box.loose.numpy()[0]) if box.loose is not None else 0
+                box.loose_hist = (box.loose_hist + [count])[-10:]
+                if count > 0 and len(box.loose_hist) == 10 and len(set(box.loose_hist)) == 1:
+                    self._extract(box, snap)
+                    box.loose_hist = []
+                    snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
+                    changed = True
+                box.loose = vs_loose(snap, box.sup, self.rules, device=dev)
             for k in range(self.passes):
                 if k:
                     snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
@@ -185,7 +212,7 @@ class VoxelPhysics:
                 for mode in (0, 1):
                     if mode:
                         snap = vs_snapshot(box.tpl, w.index, w.mat, w.dims, lo, device=dev)
-                    prm = np.array([axis, sign, (self.frame * 7919 + k * 31) & 0xFFFFFF, (q // 4) % 2, mode, 0, 0, 0], np.int32)
+                    prm = np.array([axis, sign, (self.frame * 7919 + k * 31) & 0xFFFFFF, (q // 4) % 2, mode, int(self.rigid), 0, 0], np.int32)
                     w.mat, box.sup, moved = vs_fall(box.cols, snap, w.index, w.dims, lo, self.rules, prm,
                                                     out=(w.mat, box.sup, np.zeros(1, np.int32)), device=dev)  # fmt: skip
                     box.pending.append(moved)
@@ -209,6 +236,90 @@ class VoxelPhysics:
             if water is not None:
                 water.ground_changed()
         self.frame += 1
+
+    # ── Rigid bodies ──
+
+    def _extract(self, box, snap) -> None:
+        """The loose solids of a box (read back), grouped into connected pieces: each leaves the world as a rigid body
+        (a few voxels: as debris)."""
+        from .voxbody import RigidBody, components
+        from .voxels import MATERIALS
+
+        w = self.world
+        s = snap.numpy()
+        sup = box.sup.numpy()
+        kinds = self.rules_np[:, 0]
+        solid = (s != 0) & (kinds[s] != 2)
+        loose = solid & (sup >= 255)
+        if not loose.any():
+            return
+        # The piece: the loose voxels and the solid ones joined to them whose support is far from the ground (they
+        # are on their way to being found loose too)
+        candidate = loose
+        zz, yy, xx = np.nonzero(candidate)
+        lo = box.voxel_lo
+        cells = np.stack([xx, yy, zz], 1) + lo
+        flag = loose[zz, yy, xx]
+        density = np.array([m.density for m in MATERIALS] + [2000.0] * (256 - len(MATERIALS)))
+        parts = []
+        for part in components(cells):
+            rel = part - lo
+            if loose[rel[:, 2], rel[:, 1], rel[:, 0]].any():
+                parts.append(part)
+        del flag
+        for part in parts:
+            mats = s[part[:, 2] - lo[2], part[:, 1] - lo[1], part[:, 0] - lo[0]]
+            # Out of the world first (the body is written back at its own pose)
+            block_lo = part.min(0)
+            size = part.max(0) - block_lo + 1
+            grid = np.zeros(size[::-1], np.int32)
+            rel = part - block_lo
+            grid[rel[:, 2], rel[:, 1], rel[:, 0]] = mats
+            w.clear_voxels(block_lo, grid)
+            foliage_only = (self.rules_np[mats, 4] == 0).all()
+            if len(part) < 12 or (foliage_only and len(part) < 400) or len(self.bodies) >= self.max_bodies:
+                # Too small (or too many bodies): debris
+                if w.water is not None:
+                    vs = w.config.voxel
+                    rows = np.zeros((len(part), 8), np.float32)
+                    rows[:, 0:3] = (part + 0.5) * vs
+                    rows[:, 5] = -0.5
+                    rows[:, 6] = 3.0
+                    rows[:, 7] = -mats
+                    w.water._pending.append(rows)
+                continue
+            body = RigidBody(w, part, mats, density[mats])
+            # The cut gives way: a slight turn about a horizontal axis (a balanced trunk on its stump still topples)
+            a = np.random.default_rng(self.frame + len(part)).uniform(0, 2 * np.pi)
+            body.w = np.array([np.cos(a), np.sin(a), 0.0]) * 0.25
+            body.write()
+            self.bodies.append(body)
+
+    def _step_bodies(self, dt: float) -> None:
+        if not self.bodies:
+            return
+        from .voxels import SOLID
+
+        w = self.world
+        vs = w.config.voxel
+        for body in list(self.bodies):
+            # The world around the body (its box, swept by its motion this frame)
+            prm, lo, hi = body._params(body.R, body.com, False)
+            reach = int(np.ceil((np.linalg.norm(body.v) * dt + 0.3) / vs))
+            lo = np.maximum(lo - reach, 0)
+            hi = np.minimum(hi + reach, w.dims * 8)
+            block = w.probe(lo, tuple((hi - lo)[::-1]))
+            body.step(dt, SOLID[block], lo)
+            if body.asleep:
+                body.settle(SOLID[block], lo)
+            body.write()
+            if body.asleep or body.com[2] < -2.0:
+                self.bodies.remove(body)
+                # At rest: it is part of the world again; wake the area (what it lies on may give way)
+                self.activate(body.com, 1.0)
+        w.version += 1
+        if w.water is not None:
+            w.water.ground_changed()
 
     # ── Actions ──
 
