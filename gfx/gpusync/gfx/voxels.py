@@ -170,7 +170,8 @@ class VoxelWorld:
         self.far_enabled = True  # the far relief beyond the voxels (off when a `VoxelLandscape` ring takes over)
         self.tide = 0.0  # the sea is this much above its level now (m)
         self.wind = np.array([2.0, 1.0])  # over the land (m/s): set by the weather
-        self.sway = True  # the grass bends in the gusts (view rays)
+        self.sway = True  # tufts of grass and flowers near the camera tilt in the gusts (free voxel objects)
+        self.objects = None  # their `VoxelObjects`, made at the first render
         self.landscape = None
         self.time = 0.0  # seconds of play, for what flickers
         self.version = 0  # counts the changes of the voxels (caches compare it)
@@ -594,6 +595,8 @@ class VoxelWorld:
 
     def _changed(self, lo=None, span=None) -> None:
         self.version += 1
+        if self.objects is not None:
+            self.objects.dirty = True
         if self.water is not None:
             self.water.ground_changed()
         if self.weather is not None:
@@ -696,14 +699,25 @@ class VoxelWorld:
             light["ground"] = None
         # Light sent back by the terrain around (mean albedo ≈ 0.25), not by the dark ground of the sky model
         ground = 0.25 * (light["irradiance"] * max(light["dir"][2], 0.0) + math.pi * light["down"]) / math.pi
-        prm = np.zeros(64, dtype=np.float32)
+        prm = np.zeros(80, dtype=np.float32)
         prm[0:3] = self.dims
         prm[3] = self.config.voxel
         prm[32], prm[33] = self.time, EMISSION
         prm[42], prm[43] = (0.5, 0.5) if jitter is None else jitter
         prm[59:61] = self.wind
         prm[61] = min(float(np.linalg.norm(self.wind)) / 8.0, 1.0) * 0.5 + 0.15
-        prm[62] = 1.0 if self.sway else 0.0
+        if self.sway:
+            if self.objects is None:
+                from .voxobj import VoxelObjects
+
+                self.objects = VoxelObjects(self)
+            self.objects.update(np.asarray(cam[:3], float))
+            prm[62] = 1.0
+            objs = self.objects.buffer
+        else:
+            if getattr(self, "_no_objs", None) is None:
+                self._no_objs = upload_i32(np.zeros(8, np.int32), device=self.device)
+            objs = self._no_objs
         far = self.far_terrain()
         prm[44:48] = (*far[2], self.config.sea_level + self.tide)
         if not self.far_enabled:
@@ -732,12 +746,13 @@ class VoxelWorld:
             if getattr(self, "_no_maps", None) is None:
                 self._no_maps = tuple(upload_f32(np.zeros((1, 1), np.float32), device=self.device) for _ in range(3))
             maps = self._no_maps
+        cam16 = np.asarray(cam, np.float32).ravel()[:16]
+        prm[64 : 64 + len(cam16)] = cam16
         gi = self.gi if gi is None else (self.gi if gi else None)
         if gi is not None:
             gi.params(prm)
         out = vox_render(
-            tpl, self.index, self.mat, self._palette, sky._sky, upload_f32(np.asarray(cam, np.float32), device=self.device),
-            upload_f32(prm, device=self.device), *planes, *maps, far[0], device=self.device,
+            tpl, self.index, self.mat, self._palette, sky._sky, upload_f32(prm, device=self.device), *planes, *maps, far[0], objs, device=self.device,
         )  # fmt: skip
         if gi is None:
             return out[:5]

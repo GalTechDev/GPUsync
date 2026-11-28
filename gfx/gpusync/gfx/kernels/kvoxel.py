@@ -164,8 +164,7 @@ def vox_render(
     mat: gs.u32["words"],
     palette: gs.f32["c256", "c8"],
     sky: gs.f32["sr", "sc", "c3"],
-    cam: gs.f32["c16"],
-    prm: gs.f32["c64"],
+    prm: gs.f32["c80"],
     lr: gs.f32["lz", "ly", "lx"],
     lg: gs.f32["lz", "ly", "lx"],
     lb: gs.f32["lz", "ly", "lx"],
@@ -174,6 +173,7 @@ def vox_render(
     wet: gs.f32["wy", "wx"],
     top: gs.f32["wy", "wx"],
     far: gs.f32["fy", "fx", "c2"],
+    objs: gs.i32["no"],
 ) -> (
     gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"],
     gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"],
@@ -194,13 +194,13 @@ def vox_render(
     0 to 1, `top` of each column in m: only the top of a column gets snow and rain), 40 autumn (leaves turn yellow,
     orange and red, tree by tree), 41 dry grass (summer drought, winter), 42-43 where in its pixel the ray passes
     (0.5: the centre; temporal reconstruction moves it), 44-45 corner of the far terrain (m), 46 its cell (m; 0: none),
-    47 sea level (m).
+    47 sea level (m), 64-79 the camera (position, forward, right, up, tangent of half the field of view).
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
     of the sun for its soft shadows (radians), 51 longest bounce ray (steps), 52 bounce rays in one pixel of four
     per frame (1) or in all (0), 53 brightest bounce sample (luminance), 54 sea plane at the sea level (1), 55-58 the
-    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves, 62 tufts of grass, flowers and ferns tilting as rigid blocks in the gusts (1).
+    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves, 62 free voxel objects in `objs` (1: `kernels/kvoxobj.py`; the plants of the grid they stand for are not drawn).
 
     Outputs: radiance (RGB, with the bounced light already added when 48 is 0, without it otherwise), voxel seen,
     distance; then the bounced light (the radiance arriving, to multiply by the albedo; noisy, one sample), what it
@@ -219,11 +219,11 @@ def vox_render(
     byn = int(prm[1])
     bzn = int(prm[2])
     vs = prm[3]
-    ax = ((float(px) + prm[42]) / float(ww) * 2.0 - 1.0) * float(ww) / float(hh) * cam[12]
-    ay = (1.0 - (float(py) + prm[43]) / float(hh) * 2.0) * cam[12]
-    vdx = cam[3] + cam[6] * ax + cam[9] * ay
-    vdy = cam[4] + cam[7] * ax + cam[10] * ay
-    vdz = cam[5] + cam[8] * ax + cam[11] * ay
+    ax = ((float(px) + prm[42]) / float(ww) * 2.0 - 1.0) * float(ww) / float(hh) * prm[76]
+    ay = (1.0 - (float(py) + prm[43]) / float(hh) * 2.0) * prm[76]
+    vdx = prm[67] + prm[70] * ax + prm[73] * ay
+    vdy = prm[68] + prm[71] * ax + prm[74] * ay
+    vdz = prm[69] + prm[72] * ax + prm[75] * ay
     vn = gs.sqrt(vdx * vdx + vdy * vdy + vdz * vdz)
     vdx = vdx / vn
     vdy = vdy / vn
@@ -286,9 +286,9 @@ def vox_render(
                 out_g += twinkle
                 out_b += twinkle * 1.1
     # Two walks: the view ray, then the shadow ray from the hit toward the sun
-    ox = cam[0] / vs
-    oy = cam[1] / vs
-    oz = cam[2] / vs
+    ox = prm[64] / vs
+    oy = prm[65] / vs
+    oz = prm[66] / vs
     dx = vdx
     dy = vdy
     dz = vdz
@@ -342,22 +342,22 @@ def vox_render(
     tint_r = 1.0
     tint_g = 1.0
     tint_b = 1.0
-    # Wind over the grass: direction (one voxel along the main axis of the wind), strength, threshold of the gusts
-    wsp_ = gs.sqrt(prm[59] * prm[59] + prm[60] * prm[60]) + 1e-3
-    wux = prm[59] / wsp_
-    wuy = prm[60] / wsp_
-    wsx = 0
-    wsy = 0
-    if gs.abs(wux) >= gs.abs(wuy):
-        wsx = 1 if wux > 0.0 else -1
-    else:
-        wsy = 1 if wuy > 0.0 else -1
-    sway_on = prm[62] > 0.5
-    # How far the top of a tuft leans (voxels) with the strength of the wind; the upwind neighbour steps
-    sway_amp = 0.12 + 0.3 * gs.min(wsp_ / 10.0, 1.0)  # tilt of a tuft (radians)
-    wsx_ = 1 if wux > 0.05 else (-1 if wux < -0.05 else 0)
-    wsy_ = 1 if wuy > 0.05 else (-1 if wuy < -0.05 else 0)
-    wdom_x = gs.abs(wux) >= gs.abs(wuy)
+    # Free voxel objects (tufts near the camera): the window, its cells and records (`kernels/kvoxobj.py`)
+    ob_on = prm[62] > 0.5 and objs[0] > 0
+    ob_w = objs[0]
+    ob_nc = objs[1]
+    ob_kk = objs[2]
+    ob_wox = objs[3]
+    ob_woy = objs[4]
+    ob_cb = objs[5]
+    ob_ib = objs[6]
+    ob_rec = objs[7]
+    # The object met by the view ray (-1: none), the normal of its face, its occlusion
+    p_obj = -1
+    on_x = 0.0
+    on_y = 0.0
+    on_z = 1.0
+    ob_ao = 1.0
     for walk in range(4):
         found = 0
         steps = 768 if walk < 2 else int(prm[51])
@@ -466,140 +466,16 @@ def vox_render(
                     for k in range(25):
                         word = mat[v * 128 + ((cz & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
                         m = int((word >> gs.u32((cz & 3) * 8)) & gs.u32(255))
-                        # Plants sway: each tuft (the plant voxels stacked in a column) tilts as one rigid block
-                        # around the middle of its tf_foot, downwind, in the gusts: its cubes stay square and stacked, the
-                        # tf_foot dips into the ground on the side it leans. The cell is marched in six steps against the
-                        # tuft of its own column and those of its upwind neighbours (whose tops lean into it). View rays
-                        # only; shadow and bounce rays see the plants still.
-                        tf_near = 0
-                        tf_only = 0
-                        if walk == 0 and sway_on and (m == 0 or (m >= 30 and m <= 36) or m == 46) and cz >= 1:
-                            tf_near = 1
-                            if m == 0:
-                                tf_zn = cz - 1
-                                tf_vn = index[((tf_zn >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)]
-                                if tf_vn == -1:
-                                    tf_near = 0
-                                elif tf_vn >= 0:
-                                    tf_wn = mat[tf_vn * 128 + ((tf_zn & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
-                                    if ((tf_wn >> gs.u32((tf_zn & 3) * 8)) & gs.u32(255)) == gs.u32(0):
-                                        tf_near = 0
-                                # Air above air: still near a tuft when the column upwind (along the main axis of the wind)
-                                # holds a plant at this height or the next (its tilted cubes reach over into this cell).
-                                # One word read: the four voxels of the column around this height.
-                                tf_gx2 = cx - (wsx_ if wdom_x else 0)
-                                tf_gy2 = cy - (0 if wdom_x else wsy_)
-                                if tf_near == 0 and (tf_gx2 != cx or tf_gy2 != cy) and tf_gx2 >= 0 and tf_gy2 >= 0 and tf_gx2 < bxn * 8 and tf_gy2 < byn * 8:
-                                    tf_vg = index[((cz >> 3) * byn + (tf_gy2 >> 3)) * bxn + (tf_gx2 >> 3)]
-                                    if tf_vg >= 0:
-                                        tf_wg = mat[tf_vg * 128 + ((cz & 7) >> 2) * 64 + (tf_gy2 & 7) * 8 + (tf_gx2 & 7)]
-                                        tf_sh = (cz & 3) * 8
-                                        tf_mg = int((tf_wg >> gs.u32(tf_sh)) & gs.u32(255))
-                                        tf_mg1 = int((tf_wg >> gs.u32(gs.min(tf_sh + 8, 24))) & gs.u32(255))
-                                        if (tf_mg >= 30 and tf_mg <= 36) or tf_mg == 46 or (tf_mg1 >= 30 and tf_mg1 <= 36) or tf_mg1 == 46:
-                                            tf_near = 1
-                                            tf_only = 1 if wdom_x else 2  # only that column can reach here
-                        if tf_near != 0:
-                            tf_te = gs.min(gs.min(tmx, tmy), tmz)
-                            tf_hit_c = 0
-                            tf_hit_s = 0.0
-                            tf_hit_mm = 0
-                            tf_hit_ax = 2
-                            tf_tmat = gs.local(gs.i32, 4)
-                            for tf_cand in range(3):
-                                tf_qx = cx - (wsx_ if tf_cand == 1 else 0)
-                                tf_qy = cy - (wsy_ if tf_cand == 2 else 0)
-                                tf_skip = 0
-                                if (tf_cand == 1 and wsx_ == 0) or (tf_cand == 2 and wsy_ == 0) or (tf_only != 0 and tf_cand != tf_only):
-                                    tf_skip = 1
-                                if tf_skip == 0 and tf_hit_c == 0 and tf_qx >= 0 and tf_qy >= 0 and tf_qx < bxn * 8 and tf_qy < byn * 8:
-                                    # The tuft of column q tf_near this height: from a plant voxel at cz or cz + 1 (a tilted
-                                    # block only comes lower), down to its tf_foot and up to its top (four voxels at most)
-                                    tf_start = -1
-                                    for tf_k0 in range(2):
-                                        tf_zz = cz + tf_k0
-                                        if tf_start < 0 and tf_zz < bzn * 8:
-                                            tf_vz = index[((tf_zz >> 3) * byn + (tf_qy >> 3)) * bxn + (tf_qx >> 3)]
-                                            if tf_vz >= 0:
-                                                tf_wz = mat[tf_vz * 128 + ((tf_zz & 7) >> 2) * 64 + (tf_qy & 7) * 8 + (tf_qx & 7)]
-                                                tf_mz = int((tf_wz >> gs.u32((tf_zz & 3) * 8)) & gs.u32(255))
-                                                if (tf_mz >= 30 and tf_mz <= 36) or tf_mz == 46:
-                                                    tf_start = tf_zz
-                                    if tf_start >= 0:
-                                        # Foot: go down while the voxel below is a plant
-                                        tf_foot = tf_start
-                                        for tf_k1 in range(3):
-                                            tf_zd = tf_foot - 1
-                                            if tf_zd >= 0:
-                                                tf_vd = index[((tf_zd >> 3) * byn + (tf_qy >> 3)) * bxn + (tf_qx >> 3)]
-                                                tf_md = 0
-                                                if tf_vd >= 0:
-                                                    tf_wd = mat[tf_vd * 128 + ((tf_zd & 7) >> 2) * 64 + (tf_qy & 7) * 8 + (tf_qx & 7)]
-                                                    tf_md = int((tf_wd >> gs.u32((tf_zd & 3) * 8)) & gs.u32(255))
-                                                if (tf_md >= 30 and tf_md <= 36) or tf_md == 46:
-                                                    tf_foot = tf_zd
-                                        # Its voxels from the tf_foot up (four at most)
-                                        tf_hgt = 0
-                                        for tf_k2 in range(4):
-                                            tf_zu = tf_foot + tf_k2
-                                            tf_tmat[tf_k2] = 0
-                                            if tf_zu < bzn * 8 and tf_hgt == tf_k2:
-                                                tf_vu2 = index[((tf_zu >> 3) * byn + (tf_qy >> 3)) * bxn + (tf_qx >> 3)]
-                                                if tf_vu2 >= 0:
-                                                    tf_wu2 = mat[tf_vu2 * 128 + ((tf_zu & 7) >> 2) * 64 + (tf_qy & 7) * 8 + (tf_qx & 7)]
-                                                    tf_mu2 = int((tf_wu2 >> gs.u32((tf_zu & 3) * 8)) & gs.u32(255))
-                                                    if (tf_mu2 >= 30 and tf_mu2 <= 36) or tf_mu2 == 46:
-                                                        tf_tmat[tf_k2] = tf_mu2
-                                                        tf_hgt += 1
-                                        # Its tilt: the gust over it, its own flutter; the top never leans past one voxel
-                                        tf_gx = (float(tf_qx) + 0.5) * vs
-                                        tf_gy = (float(tf_qy) + 0.5) * vs
-                                        tf_along = tf_gx * wux + tf_gy * wuy - prm[32] * (1.5 + 0.6 * wsp_)
-                                        tf_across = -tf_gx * wuy + tf_gy * wux
-                                        tf_gust = gs.sin(tf_along * 0.9 + gs.sin(tf_across * 0.37) * 1.7) * 0.6 + 0.4 * gs.sin(tf_along * 2.3 - tf_across * 0.8 + prm[32] * 1.3)
-                                        tf_hq = gs.u32(tf_qx) * gs.u32(73856093) ^ gs.u32(tf_qy) * gs.u32(19349663)
-                                        tf_hq = (tf_hq ^ (tf_hq >> gs.u32(13))) * gs.u32(1274126177)
-                                        tf_ph = float((tf_hq >> gs.u32(8)) & gs.u32(255)) * 0.0245
-                                        tf_ang = sway_amp * (0.3 + 0.7 * gs.max(tf_gust, 0.0)) + 0.06 * gs.sin(prm[32] * 3.5 + tf_ph)
-                                        if tf_tmat[0] == 46:
-                                            tf_ang = tf_ang * 0.4
-                                        tf_ang = gs.min(gs.max(tf_ang, -0.6), 0.6)
-                                        if float(tf_hgt) * gs.sin(gs.abs(tf_ang)) > 0.95:
-                                            tf_ang = 0.95 / float(tf_hgt) if tf_ang > 0.0 else -0.95 / float(tf_hgt)
-                                        tf_ca = gs.cos(tf_ang)
-                                        tf_sa = gs.sin(tf_ang)
-                                        # Pivot: the middle of the tf_foot (in this cell's frame)
-                                        tf_pvx = float(tf_qx - cx) + 0.5
-                                        tf_pvy = float(tf_qy - cy) + 0.5
-                                        tf_pvz = float(tf_foot - cz)
-                                        for tf_ss in range(6):
-                                            if tf_hit_c == 0:
-                                                tf_ts = t + (tf_te - t) * (float(tf_ss) + 0.5) / 6.0
-                                                tf_rx = ox + dx * tf_ts - float(cx) - tf_pvx
-                                                tf_ry = oy + dy * tf_ts - float(cy) - tf_pvy
-                                                tf_rz = oz + dz * tf_ts - float(cz) - tf_pvz
-                                                # Into the tuft's frame: undo the tilt in the plane of the wind
-                                                tf_al = tf_rx * wux + tf_ry * wuy
-                                                tf_pe = -tf_rx * wuy + tf_ry * wux
-                                                tf_al2 = tf_al * tf_ca - tf_rz * tf_sa
-                                                tf_zl = tf_al * tf_sa + tf_rz * tf_ca
-                                                tf_lxl = tf_al2 * wux - tf_pe * wuy
-                                                tf_lyl = tf_al2 * wuy + tf_pe * wux
-                                                if gs.abs(tf_lxl) < 0.5 and gs.abs(tf_lyl) < 0.5 and tf_zl >= 0.0 and tf_zl < float(tf_hgt):
-                                                    tf_lev = gs.min(int(tf_zl), 3)
-                                                    tf_hit_c = 1
-                                                    tf_hit_s = tf_ts
-                                                    tf_hit_mm = tf_tmat[tf_lev]
-                                                    tf_fx = 0.5 - gs.abs(tf_lxl)
-                                                    tf_fy = 0.5 - gs.abs(tf_lyl)
-                                                    tf_fz = float(tf_hgt) - tf_zl
-                                                    tf_hit_ax = 0 if (tf_fx < tf_fy and tf_fx < tf_fz) else (1 if tf_fy < tf_fz else 2)
-                            if tf_hit_c != 0:
-                                m = tf_hit_mm
-                                t = tf_hit_s
-                                last = tf_hit_ax
-                            else:
-                                m = 0
+                        if ob_on and ((m >= 30 and m <= 36) or m == 46):
+                            # A plant that is a free object in the window: drawn as that object, not here
+                            ob_ci = cx - ob_wox
+                            ob_cj = cy - ob_woy
+                            if ob_ci >= 0 and ob_cj >= 0 and ob_ci < ob_w and ob_cj < ob_w:
+                                ob_r0 = ob_ib + (ob_cj * ob_w + ob_ci) * ob_rec
+                                ob_hh = objs[ob_r0 + 14]
+                                ob_ff = objs[ob_r0 + 16]
+                                if ob_hh > 0 and cz >= ob_ff and cz < ob_ff + ob_hh:
+                                    m = 0
                         elif walk > 0 and t - walk_t0 < 1.5 and ((m >= 30 and m <= 36) or m == 46):
                             # A ray leaving a swaying plant does not meet the plants it may have left
                             m = 0
@@ -640,6 +516,158 @@ def vox_render(
                             ccz = cz
                             carry = 1
                             break
+        if ob_on and walk < 2 and t1 > t0:
+            # Free voxel objects, up to the hit in the grid: the cells of the window the ray crosses (2D, within the
+            # heights they hold), and in each the blocks it lists, met in their own frame
+            oc_ta = walk_t0
+            oc_tend = t if found != 0 else t1
+            oc_skip = p_obj if walk == 1 else -1
+            oc_best = oc_tend
+            oc_id = -1
+            oc_mm = 0
+            oc_ax = 2
+            oc_nx = 0.0
+            oc_ny = 0.0
+            oc_nz = 1.0
+            oc_hx = 0
+            oc_hy = 0
+            oc_hz = 0
+            oc_zl = 0.0
+            oc_wx0 = float(ob_wox)
+            oc_wy0 = float(ob_woy)
+            oc_wx1 = oc_wx0 + float(ob_w)
+            oc_wy1 = oc_wy0 + float(ob_w)
+            if gs.abs(dx) > 1e-9:
+                oc_ta = gs.max(oc_ta, gs.min((oc_wx0 - ox) / dx, (oc_wx1 - ox) / dx))
+                oc_tend = gs.min(oc_tend, gs.max((oc_wx0 - ox) / dx, (oc_wx1 - ox) / dx))
+            elif ox < oc_wx0 or ox >= oc_wx1:
+                oc_ta = 1e30
+            if gs.abs(dy) > 1e-9:
+                oc_ta = gs.max(oc_ta, gs.min((oc_wy0 - oy) / dy, (oc_wy1 - oy) / dy))
+                oc_tend = gs.min(oc_tend, gs.max((oc_wy0 - oy) / dy, (oc_wy1 - oy) / dy))
+            elif oy < oc_wy0 or oy >= oc_wy1:
+                oc_ta = 1e30
+            if oc_ta < oc_tend:
+                oc_px = ox - oc_wx0
+                oc_py = oy - oc_wy0
+                oc_cx = gs.min(gs.max(int(gs.floor((oc_px + dx * (oc_ta + 1e-4)) * 0.25)), 0), ob_nc - 1)
+                oc_cy = gs.min(gs.max(int(gs.floor((oc_py + dy * (oc_ta + 1e-4)) * 0.25)), 0), ob_nc - 1)
+                oc_sx = 1 if dx > 0.0 else -1
+                oc_sy = 1 if dy > 0.0 else -1
+                oc_tmx = (float((oc_cx + (1 if oc_sx > 0 else 0)) * 4) - oc_px) / dx if gs.abs(dx) > 1e-9 else 1e30
+                oc_tmy = (float((oc_cy + (1 if oc_sy > 0 else 0)) * 4) - oc_py) / dy if gs.abs(dy) > 1e-9 else 1e30
+                oc_tdx = 4.0 / gs.max(gs.abs(dx), 1e-9)
+                oc_tdy = 4.0 / gs.max(gs.abs(dy), 1e-9)
+                oc_t = oc_ta
+                for oc_it in range(200):
+                    if oc_t >= oc_tend or oc_t >= oc_best:
+                        break
+                    oc_tn = gs.min(gs.min(oc_tmx, oc_tmy), oc_tend)
+                    oc_c = ob_cb + (oc_cy * ob_nc + oc_cx) * (3 + ob_kk)
+                    oc_cnt = gs.min(objs[oc_c], ob_kk)
+                    if oc_cnt > 0:
+                        oc_z0 = oz + dz * oc_t
+                        oc_z1 = oz + dz * oc_tn
+                        if gs.min(oc_z0, oc_z1) <= float(objs[oc_c + 2]) and gs.max(oc_z0, oc_z1) >= float(objs[oc_c + 1]):
+                            for oc_k in range(56):
+                                if oc_k >= oc_cnt:
+                                    break
+                                oc_q = objs[oc_c + 3 + oc_k]
+                                if oc_q != oc_skip:
+                                    oc_r = ob_ib + oc_q * ob_rec
+                                    oc_rx = ox - float(objs[oc_r]) / 256.0
+                                    oc_ry = oy - float(objs[oc_r + 1]) / 256.0
+                                    oc_rz = oz - float(objs[oc_r + 2]) / 256.0
+                                    oc_m00 = float(objs[oc_r + 3]) / 65536.0
+                                    oc_m01 = float(objs[oc_r + 4]) / 65536.0
+                                    oc_m02 = float(objs[oc_r + 5]) / 65536.0
+                                    oc_m10 = float(objs[oc_r + 6]) / 65536.0
+                                    oc_m11 = float(objs[oc_r + 7]) / 65536.0
+                                    oc_m12 = float(objs[oc_r + 8]) / 65536.0
+                                    oc_m20 = float(objs[oc_r + 9]) / 65536.0
+                                    oc_m21 = float(objs[oc_r + 10]) / 65536.0
+                                    oc_m22 = float(objs[oc_r + 11]) / 65536.0
+                                    # Into the block: Rᵀ (o − corner), Rᵀ d
+                                    oc_lo = gs.local(gs.f32, 3)
+                                    oc_ld = gs.local(gs.f32, 3)
+                                    oc_ext = gs.local(gs.f32, 3)
+                                    oc_lo[0] = oc_m00 * oc_rx + oc_m10 * oc_ry + oc_m20 * oc_rz
+                                    oc_lo[1] = oc_m01 * oc_rx + oc_m11 * oc_ry + oc_m21 * oc_rz
+                                    oc_lo[2] = oc_m02 * oc_rx + oc_m12 * oc_ry + oc_m22 * oc_rz
+                                    oc_ld[0] = oc_m00 * dx + oc_m10 * dy + oc_m20 * dz
+                                    oc_ld[1] = oc_m01 * dx + oc_m11 * dy + oc_m21 * dz
+                                    oc_ld[2] = oc_m02 * dx + oc_m12 * dy + oc_m22 * dz
+                                    oc_ext[0] = float(objs[oc_r + 12])
+                                    oc_ext[1] = float(objs[oc_r + 13])
+                                    oc_ext[2] = float(objs[oc_r + 14])
+                                    oc_tin = -1e30
+                                    oc_tout = 1e30
+                                    oc_ea = 2
+                                    for oc_a in range(3):
+                                        if gs.abs(oc_ld[oc_a]) < 1e-9:
+                                            if oc_lo[oc_a] < 0.0 or oc_lo[oc_a] > oc_ext[oc_a]:
+                                                oc_tout = -1e30
+                                        else:
+                                            oc_t0 = (0.0 - oc_lo[oc_a]) / oc_ld[oc_a]
+                                            oc_t1 = (oc_ext[oc_a] - oc_lo[oc_a]) / oc_ld[oc_a]
+                                            if gs.min(oc_t0, oc_t1) > oc_tin:
+                                                oc_tin = gs.min(oc_t0, oc_t1)
+                                                oc_ea = oc_a
+                                            oc_tout = gs.min(oc_tout, gs.max(oc_t0, oc_t1))
+                                    # A ray starting inside a block (a shadow ray from a neighbour) is in it at once
+                                    oc_th = gs.max(oc_tin, oc_ta)
+                                    if oc_tout > oc_th and oc_th < oc_best:
+                                        oc_lz = oc_lo[2] + oc_ld[2] * oc_th
+                                        oc_lev = gs.min(gs.max(int(oc_lz), 0), objs[oc_r + 14] - 1)
+                                        oc_m = (objs[oc_r + 15] >> (8 * oc_lev)) & 255
+                                        if oc_m != 0:
+                                            oc_best = oc_th
+                                            oc_id = oc_q
+                                            oc_mm = oc_m
+                                            oc_zl = oc_lz
+                                            # Normal: the face of entry, back into the world
+                                            oc_sg = -1.0 if oc_ld[oc_ea] > 0.0 else 1.0
+                                            if oc_ea == 0:
+                                                oc_nx = oc_m00 * oc_sg
+                                                oc_ny = oc_m10 * oc_sg
+                                                oc_nz = oc_m20 * oc_sg
+                                            elif oc_ea == 1:
+                                                oc_nx = oc_m01 * oc_sg
+                                                oc_ny = oc_m11 * oc_sg
+                                                oc_nz = oc_m21 * oc_sg
+                                            else:
+                                                oc_nx = oc_m02 * oc_sg
+                                                oc_ny = oc_m12 * oc_sg
+                                                oc_nz = oc_m22 * oc_sg
+                                            oc_hx = ob_wox + oc_q % ob_w
+                                            oc_hy = ob_woy + oc_q // ob_w
+                                            oc_hz = objs[oc_r + 16] + oc_lev
+                    if oc_tmx < oc_tmy:
+                        oc_t = oc_tmx
+                        oc_tmx += oc_tdx
+                        oc_cx += oc_sx
+                    else:
+                        oc_t = oc_tmy
+                        oc_tmy += oc_tdy
+                        oc_cy += oc_sy
+                    if oc_cx < 0 or oc_cy < 0 or oc_cx >= ob_nc or oc_cy >= ob_nc:
+                        break
+            if oc_id >= 0:
+                found = 1
+                t = oc_best
+                hit_m = oc_mm
+                hx = oc_hx
+                hy = oc_hy
+                hz = oc_hz
+                oc_ax = 0 if (gs.abs(oc_nx) >= gs.abs(oc_ny) and gs.abs(oc_nx) >= gs.abs(oc_nz)) else (1 if gs.abs(oc_ny) >= gs.abs(oc_nz) else 2)
+                last = oc_ax
+                if walk == 0:
+                    p_obj = oc_id
+                    on_x = oc_nx
+                    on_y = oc_ny
+                    on_z = oc_nz
+                    # Darker toward the foot, inside the tuft
+                    ob_ao = 0.5 + 0.5 * gs.min(gs.max(oc_zl / 3.0, 0.0), 1.0)
         if walk == 0:
             far_t = 0.0
             if t1 > t0:
@@ -654,6 +682,9 @@ def vox_render(
             elif nax == 2:
                 d = dz
             nsg = -1.0 if d > 0.0 else 1.0
+            if p_obj >= 0:
+                nsg = (on_x if nax == 0 else (on_y if nax == 1 else on_z))
+                nsg = 1.0 if nsg > 0.0 else -1.0
             hit_cell = hx | (hy << 11) | (hz << 22)
             p_m = hit_m
             p_x = hx
@@ -664,6 +695,10 @@ def vox_render(
             ox = ox + dx * hit_t + (nsg * 0.01 if nax == 0 else 0.0)
             oy = oy + dy * hit_t + (nsg * 0.01 if nax == 1 else 0.0)
             oz = oz + dz * hit_t + (nsg * 0.01 if nax == 2 else 0.0)
+            if p_obj >= 0:
+                ox += on_x * 0.02
+                oy += on_y * 0.02
+                oz += on_z * 0.02
             sr = prm[50] * gs.sqrt(rn3)
             sa = 6.2831853 * rn4
             # Two directions across the sun
@@ -684,9 +719,9 @@ def vox_render(
             if not bounce:
                 break
             # Bounce ray: cosine-weighted around the normal of the face, from the primary hit
-            ox = cam[0] / vs + vdx * hit_t + (nsg * 0.01 if nax == 0 else 0.0)
-            oy = cam[1] / vs + vdy * hit_t + (nsg * 0.01 if nax == 1 else 0.0)
-            oz = cam[2] / vs + vdz * hit_t + (nsg * 0.01 if nax == 2 else 0.0)
+            ox = prm[64] / vs + vdx * hit_t + (nsg * 0.01 if nax == 0 else 0.0)
+            oy = prm[65] / vs + vdy * hit_t + (nsg * 0.01 if nax == 1 else 0.0)
+            oz = prm[66] / vs + vdz * hit_t + (nsg * 0.01 if nax == 2 else 0.0)
             cr_ = gs.sqrt(rn1)
             ca_ = 6.2831853 * rn2
             ta_ = cr_ * gs.cos(ca_)
@@ -795,6 +830,10 @@ def vox_render(
         nx = nsg if nax == 0 else 0.0
         ny = nsg if nax == 1 else 0.0
         nz = nsg if nax == 2 else 0.0
+        if p_obj >= 0:
+            nx = on_x
+            ny = on_y
+            nz = on_z
         # Ambient occlusion: the eight voxels around the face, one layer out
         occ = 0
         for s in range(8):
@@ -833,6 +872,8 @@ def vox_render(
                     if mq != 0 and not ((mq >= 30 and mq <= 36) or mq == 46):
                         occ += 1
         ao = 1.0 - 0.09 * float(occ)
+        if p_obj >= 0:
+            ao = ob_ao
         cosine = gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) * lit
         up = 0.5 + 0.5 * nz
         # Slight variation from voxel to voxel (as real materials)
@@ -1045,7 +1086,7 @@ def vox_render(
     far_hit = 0
     far_d = 0.0
     # Camera over the voxel world (seen from above, the voxels are in front) or beside it (the far terrain may hide them)
-    beside = cam[0] < 0.0 or cam[1] < 0.0 or cam[0] > lim[0] * vs or cam[1] > lim[1] * vs
+    beside = prm[64] < 0.0 or prm[65] < 0.0 or prm[64] > lim[0] * vs or prm[65] > lim[1] * vs
     if (hit_cell < 0 or beside) and prm[46] > 0.0 and vdz < 0.35:
         # Far terrain: march the height field outside the footprint of the voxel world (steps from the height above)
         fcs = prm[46]
@@ -1054,9 +1095,9 @@ def vox_render(
         for fit in range(160):
             if tm > 2500.0:
                 break
-            fqx = cam[0] + vdx * tm
-            fqy = cam[1] + vdy * tm
-            fqz = cam[2] + vdz * tm
+            fqx = prm[64] + vdx * tm
+            fqy = prm[65] + vdy * tm
+            fqz = prm[66] + vdz * tm
             if fqx >= 0.0 and fqy >= 0.0 and fqx <= lim[0] * vs and fqy <= lim[1] * vs and tm < far_t * vs:
                 # Over the voxels: they answer there
                 tm = far_t * vs + 0.01
@@ -1078,14 +1119,14 @@ def vox_render(
                 hi_t = tm
                 for fk in range(5):
                     mid = 0.5 * (lo_t + hi_t)
-                    fmx = (cam[0] + vdx * mid - prm[44]) / fcs - 0.5
-                    fmy = (cam[1] + vdy * mid - prm[45]) / fcs - 0.5
+                    fmx = (prm[64] + vdx * mid - prm[44]) / fcs - 0.5
+                    fmy = (prm[65] + vdy * mid - prm[45]) / fcs - 0.5
                     fmu = int(gs.min(gs.max(fmx, 0.0), float(far.shape[1] - 2)))
                     fmv = int(gs.min(gs.max(fmy, 0.0), float(far.shape[0] - 2)))
                     fmgu = gs.min(gs.max(fmx - float(fmu), 0.0), 1.0)
                     fmgv = gs.min(gs.max(fmy - float(fmv), 0.0), 1.0)
                     fmh = (far[fmv, fmu, 0] * (1.0 - fmgu) + far[fmv, fmu + 1, 0] * fmgu) * (1.0 - fmgv) + (far[fmv + 1, fmu, 0] * (1.0 - fmgu) + far[fmv + 1, fmu + 1, 0] * fmgu) * fmgv
-                    if cam[2] + vdz * mid <= gs.max(fmh, prm[47]):
+                    if prm[66] + vdz * mid <= gs.max(fmh, prm[47]):
                         hi_t = mid
                     else:
                         lo_t = mid
@@ -1102,8 +1143,8 @@ def vox_render(
         if far_hit != 0:
             far_d = tm
             hit_cell = -1
-            fqx = cam[0] + vdx * tm
-            fqy = cam[1] + vdy * tm
+            fqx = prm[64] + vdx * tm
+            fqy = prm[65] + vdy * tm
             ffu = gs.min(gs.max((fqx - prm[44]) / fcs - 0.5, 0.0), float(far.shape[1]) - 2.001)
             ffv = gs.min(gs.max((fqy - prm[45]) / fcs - 0.5, 0.0), float(far.shape[0]) - 2.001)
             fiu = int(ffu)
@@ -1177,15 +1218,15 @@ def vox_render(
     # Sea of a world without a water layer (the coarse ring around the detailed world): the plane at sea level, before
     # what the ray hit, outside the footprint `prm[55:59]` (x0, y0, x1, y1 in m) that has water of its own
     sea_hit = 0
-    if prm[54] > 0.0 and vdz < 0.0 and cam[2] > prm[47]:
-        ts = (prm[47] - cam[2]) / vdz
+    if prm[54] > 0.0 and vdz < 0.0 and prm[66] > prm[47]:
+        ts = (prm[47] - prm[66]) / vdz
         seen_t = 1e30
         if hit_cell >= 0:
             seen_t = hit_t * vs
         elif far_hit != 0:
             seen_t = far_d
-        sxp = cam[0] + vdx * ts
-        syp = cam[1] + vdy * ts
+        sxp = prm[64] + vdx * ts
+        syp = prm[65] + vdy * ts
         inside = sxp > prm[55] and syp > prm[56] and sxp < prm[57] and syp < prm[58]
         if ts < seen_t and not inside and ts < 2500.0:
             sea_hit = 1
@@ -1197,7 +1238,7 @@ def vox_render(
             tr_g = gs.exp(-0.10 * wdep)
             tr_b = gs.exp(-0.075 * wdep)
             # The light that lit the bottom came down through the water too
-            vdep = gs.max(prm[47] - (cam[2] + vdz * seen_t), 0.0) / gs.max(prm[6], 0.2) if seen_t < 1e29 else 60.0
+            vdep = gs.max(prm[47] - (prm[66] + vdz * seen_t), 0.0) / gs.max(prm[6], 0.2) if seen_t < 1e29 else 60.0
             bot_r = out_r * gs.exp(-0.42 * vdep) * 0.7 if seen_t < 1e29 else 0.0
             bot_g = out_g * gs.exp(-0.10 * vdep) * 0.7 if seen_t < 1e29 else 0.0
             bot_b = out_b * gs.exp(-0.075 * vdep) * 0.72 if seen_t < 1e29 else 0.0
