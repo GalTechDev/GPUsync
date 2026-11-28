@@ -56,8 +56,8 @@ class VoxelPhysics:
         self.boxes: list[_Box] = []
         self.frame = 0
         # Fire: mean time before a burning voxel burns out, and before it lights one given neighbour (s)
-        self.burn_time, self.spread_time = 7.0, 0.9
-        self.sparks = 0.10
+        self.burn_time, self.spread_time = 7.0, 0.4
+        self.sparks = 0.25
         world.physics = self
 
     # ── Boxes ──

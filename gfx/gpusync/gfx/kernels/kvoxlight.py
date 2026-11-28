@@ -20,7 +20,7 @@ def vl_gather(
     dims: gs.i32["c3"],
     origin: gs.i32["c3"],
 ) -> (gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"]):
-    """Emission (RGB, mean over the 64 voxels of the cell of emission × colour), and how much of the cell blocks light
+    """Emission (RGB, mean over the 64 voxels of the cell of emission × hue), and how much of the cell blocks light
     crossing it along x, y and z (share of the 16 lines of 4 voxels along that axis that hold a blocking voxel: a
     wall or a roof one voxel thick blocks fully; leaves and glass count by their share). `origin`: first cell."""
     k, j, i = gs.index()
@@ -41,9 +41,10 @@ def vl_gather(
             bx = palette[m, 5]
             by = palette[m, 5]
             bz = palette[m, 5]
-            er = palette[m, 3] * palette[m, 0]
-            eg = palette[m, 3] * palette[m, 1]
-            eb = palette[m, 3] * palette[m, 2]
+            top = gs.max(gs.max(palette[m, 0], palette[m, 1]), gs.max(palette[m, 2], 1e-3))
+            er = palette[m, 3] * palette[m, 0] / top
+            eg = palette[m, 3] * palette[m, 1] / top
+            eb = palette[m, 3] * palette[m, 2] / top
         elif v >= 0:
             # The cell is one octant of the brick: 4 × 4 columns of one word (4 voxels up) each
             rowx = gs.local(gs.f32, 16)
@@ -63,9 +64,12 @@ def vl_gather(
                             rowx[(c // 4) * 4 + q] = gs.max(rowx[(c // 4) * 4 + q], w)
                             rowy[(c % 4) * 4 + q] = gs.max(rowy[(c % 4) * 4 + q], w)
                             if palette[m, 3] > 0.0:
-                                er += palette[m, 3] * palette[m, 0]
-                                eg += palette[m, 3] * palette[m, 1]
-                                eb += palette[m, 3] * palette[m, 2]
+                                # The colour of the glow: the hue of the material at full strength (embers are dark
+                                # as a surface, bright as a light)
+                                ptop = gs.max(gs.max(palette[m, 0], palette[m, 1]), gs.max(palette[m, 2], 1e-3))
+                                er += palette[m, 3] * palette[m, 0] / ptop
+                                eg += palette[m, 3] * palette[m, 1] / ptop
+                                eb += palette[m, 3] * palette[m, 2] / ptop
                     bz += colz
             for c in range(16):
                 bx += rowx[c]
