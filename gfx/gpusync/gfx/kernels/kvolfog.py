@@ -73,12 +73,13 @@ def vf_shadow(
 
 @gs.kernel
 def vf_march(
-    tpl: gs.f32["qh", "qw"], dist: gs.f32["h", "w"], shadow: gs.f32["sy", "sx"], cam: gs.f32["c16"], prm: gs.f32["c32"],
+    tpl: gs.f32["qh", "qw"], dist: gs.f32["h", "w"], shadow: gs.f32["sy", "sx"], cam: gs.f32["c16"], prm: gs.f32["c40"],
 ) -> (gs.f32["qh", "qw"], gs.f32["qh", "qw"], gs.f32["qh", "qw"], gs.f32["qh", "qw"]):
     """In-scattered light (RGB) and transmittance of the air along the view ray of each quarter-resolution pixel.
     `prm`: 0-15 the shadow map (0-2 its origin point, 3-5 / 6-8 its axes, 9-11 sun direction), 16 density (1/m) at
     the ground level `prm[17]`, 18 its height scale (m), 19-21 sun irradiance, 22-24 sky radiance, 25 anisotropy,
-    26 steps, 27 frame (random offset), 28 farthest (m), 29 voxel size."""
+    26 steps, 27 frame (random offset), 28 farthest (m), 29 voxel size, 30 banks of mist (0: even fog, 1: banks with
+    clear air between), 31-32 where the frame's origin is in the land drifting with the wind (m)."""
     y, x = gs.index()
     qh = tpl.shape[0]
     qw = tpl.shape[1]
@@ -126,6 +127,31 @@ def vf_march(
         py = cam[1] + dy * t
         pz = cam[2] + dz * t
         dens = prm[16] * gs.exp(-gs.max(pz - prm[17], 0.0) / prm[18])
+        if prm[30] > 0.0:
+            # Banks of mist: value noise of 30 m across and 8 m high, in the coordinates of the land drifting with
+            # the wind (`prm[31:33]`: where this frame's origin is in it), denser in the banks, clear air between
+            # them as `prm[30]` (0: even) grows
+            nx_ = (px + prm[31]) / 30.0
+            ny_ = (py + prm[32]) / 30.0
+            nz_ = pz / 8.0
+            ix_ = int(gs.floor(nx_))
+            iy_ = int(gs.floor(ny_))
+            iz_ = int(gs.floor(nz_))
+            ux_ = nx_ - float(ix_)
+            uy_ = ny_ - float(iy_)
+            uz_ = nz_ - float(iz_)
+            ux_ = ux_ * ux_ * (3.0 - 2.0 * ux_)
+            uy_ = uy_ * uy_ * (3.0 - 2.0 * uy_)
+            uz_ = uz_ * uz_ * (3.0 - 2.0 * uz_)
+            nv = 0.0
+            for c in range(8):
+                hb_ = gs.u32(ix_ + c % 2) * gs.u32(374761393) + gs.u32(iy_ + (c // 2) % 2) * gs.u32(668265263) + gs.u32(iz_ + c // 4) * gs.u32(2147483647)
+                hb_ = (hb_ ^ (hb_ >> gs.u32(13))) * gs.u32(1274126177)
+                hb_ = hb_ ^ (hb_ >> gs.u32(16))
+                wv_ = (ux_ if c % 2 == 1 else 1.0 - ux_) * (uy_ if (c // 2) % 2 == 1 else 1.0 - uy_) * (uz_ if c // 4 == 1 else 1.0 - uz_)
+                nv += float(hb_ & gs.u32(65535)) / 65535.0 * wv_
+            patch = gs.min(gs.max(0.5 + (nv - 0.5) * 3.0, 0.0), 1.6)
+            dens = dens * (1.0 - prm[30] + prm[30] * patch)
         # Lit by the sun? Position in the map, and distance along the sun from its plane
         rx = px - prm[0]
         ry = py - prm[1]

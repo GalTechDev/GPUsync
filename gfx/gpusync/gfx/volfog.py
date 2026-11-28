@@ -25,6 +25,7 @@ class VolumetricFog:
         self.base = world.config.sea_level if base is None else base
         self.size, self.texel, self.refresh, self.steps = size, texel, refresh, steps
         self.anisotropy, self.far = anisotropy, far
+        self.banks = 0.0  # 0: even fog; up to 1: banks of mist with clear air between (set from the weather)
         self.frame = 0
         self.shadow = None
         self._prm = None
@@ -61,12 +62,18 @@ class VolumetricFog:
         qh, qw = hh // 2, ww // 2
         if self._q is None or self._q.shape != (qh, qw):
             self._q = np.zeros((qh, qw), np.float32)
-        prm = np.zeros(32, np.float32)
+        prm = np.zeros(40, np.float32)
         prm[0:16] = self._prm
         prm[16], prm[17], prm[18] = self.density, self.base, self.height
         prm[19:22] = np.asarray(light["irradiance"]) * max(float(sun[2]), 0.0) ** 0.15
         prm[22:25] = np.asarray(light["down"]) * 0.9 + np.asarray(light.get("night_sky", np.zeros(3))) * 0.5
         prm[25], prm[26], prm[27], prm[28], prm[29] = self.anisotropy, self.steps, self.frame % 1024, self.far, self.world.config.voxel * 2
+        # Banks of mist, drifting with the wind in the coordinates of the land
+        w = self.world
+        wind = np.asarray(getattr(w, "wind", (0.0, 0.0)), float)
+        self.drift = getattr(self, "drift", np.zeros(2)) + wind * 0.5 * float(getattr(self, "dt", 1.0 / 60.0))
+        prm[30] = self.banks
+        prm[31:33] = np.asarray(w.config.origin, float) - self.drift
         cam_gpu = upload_f32(np.asarray(cam, np.float32), device=self.device)
         sr, sg, sb, st = vf_march(self._q, dist, self.shadow, cam_gpu, prm, device=self.device)
         qd = vf_depth(self._q, dist, device=self.device)

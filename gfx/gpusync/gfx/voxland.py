@@ -12,6 +12,8 @@ and boulders are its own (coarser), its far relief takes over beyond it."""
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .kernels.kvoxel import vox_merge
@@ -64,6 +66,29 @@ class VoxelLandscape:
         if not busy and self.streams[1].follow(self.shift + np.array([*(self.size / 2), 0.0]), prefetch=True).any():
             self._frame()
         return offset
+
+    def ground(self, x: float, y: float) -> float | None:
+        """Height (m) of the land at (x, y) of the detailed world's frame: the detailed world, the ring, then the far
+        relief (with its woods), or None beyond them."""
+        w, ring = self.world, self.ring
+        vs = w.config.voxel
+        i, j = int(math.floor(x / vs)), int(math.floor(y / vs))
+        if 0 <= i < w.config.nx and 0 <= j < w.config.ny:
+            return float(w.heightmap[j, i])
+        rx, ry = x + self.shift[0], y + self.shift[1]
+        rvs = ring.config.voxel
+        i, j = int(math.floor(rx / rvs)), int(math.floor(ry / rvs))
+        if 0 <= i < ring.config.nx and 0 <= j < ring.config.ny:
+            return float(ring.heightmap[j, i])
+        far = ring.far_terrain()
+        key = id(far[0])
+        if getattr(self, "_far_key", None) != key:
+            self._far_h, self._far_key = far[0].numpy()[..., 0], key
+        x0, y0, cell = far[2]
+        i, j = int(math.floor((rx - x0) / cell)), int(math.floor((ry - y0) / cell))
+        if 0 <= i < self._far_h.shape[1] and 0 <= j < self._far_h.shape[0]:
+            return float(self._far_h[j, i])
+        return None
 
     BAND = 12.8  # m: the cross-fade between the two worlds along the edge of the detailed one
 
