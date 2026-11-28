@@ -739,7 +739,8 @@ def vox_render(
             if p_obj >= 0:
                 nsg = (on_x if nax == 0 else (on_y if nax == 1 else on_z))
                 nsg = 1.0 if nsg > 0.0 else -1.0
-            hit_cell = hx | (hy << 10) | (hz << 20)
+            # (heights past 2047 wrap: only worlds up to 2048 voxels tall can be picked)
+            hit_cell = hx | (hy << 10) | ((hz & 2047) << 20)
             p_m = hit_m
             p_x = hx
             p_y = hy
@@ -1173,7 +1174,9 @@ def vox_render(
             if prm[91] > 0.0:
                 fnu = (fqx - prm[89]) / prm[91] - 0.5
                 fnv = (fqy - prm[90]) / prm[91] - 0.5
-                if fnu >= 0.0 and fnv >= 0.0 and fnu < prm[93] - 1.0 and fnv < prm[93] - 1.0:
+                # Toward the edge of the fine map (its last 64 cells), more and more of the coarse one, by the dither
+                fne = gs.min(gs.min(fnu, fnv), gs.min(prm[93] - 1.0 - fnu, prm[93] - 1.0 - fnv))
+                if fnu >= 0.0 and fnv >= 0.0 and fnu < prm[93] - 1.0 and fnv < prm[93] - 1.0 and dith < fne / 64.0:
                     lv_x0 = prm[89]
                     lv_y0 = prm[90]
                     fcs = prm[91]
@@ -1284,6 +1287,17 @@ def vox_render(
                 fr = 0.72
                 fg = 0.75
                 fb = 0.80
+            # Steep slopes are bare rock, and above the snow line the ground is white (whatever the biome), except
+            # where it is too steep to hold
+            if canopy == 0 and fnz < 0.72:
+                fr = 0.33
+                fg = 0.32
+                fb = 0.31
+            if hf > prm[80] and fnz > 0.55:
+                fr = 0.80
+                fg = 0.82
+                fb = 0.86
+                canopy = 0
             if canopy != 0:
                 # Crowns: dark greens, needles darker, some lit and some in shade (autumn colours too)
                 fr = 0.045 * (1.0 - prm[40]) + 0.20 * prm[40]

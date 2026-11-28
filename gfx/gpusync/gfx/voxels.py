@@ -200,8 +200,8 @@ class VoxelWorld:
         self.config = cfg
         if cfg.nx % 8 or cfg.ny % 8 or cfg.nz % 8:
             raise ValueError("VoxelWorld: nx, ny and nz must be multiples of 8")
-        if cfg.nx > 1024 or cfg.ny > 1024 or cfg.nz > 2048:
-            raise ValueError("VoxelWorld: at most 1024 × 1024 × 2048 voxels (packed coordinates of the picked voxel)")
+        if cfg.nx > 1024 or cfg.ny > 1024 or cfg.nz > 8192:
+            raise ValueError("VoxelWorld: at most 1024 × 1024 × 8192 voxels")
         self.device = device
         self.dims = np.array([cfg.nx // 8, cfg.ny // 8, cfg.nz // 8], dtype=np.int32)
         self.bricks = int(self.dims.prod())

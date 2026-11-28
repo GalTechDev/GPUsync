@@ -32,20 +32,20 @@ class VoxelLandscape:
         n = (np.array([cfg.nx, cfg.ny]) * extent // scale) // 8 * 8
         ring_size = n * vs
         origin = (np.array(cfg.origin) + (size - ring_size) / 2.0) // (8 * vs) * (8 * vs)
-        # Tall enough for the mountains around (820 m at 40 cm), streamed up and down with the detailed world; the
-        # far relief answers above it
-        nz = max(int(np.ceil(cfg.nz * cfg.voxel / vs / 8)) * 8, 2048 if scale >= 4 else 8)
+        # Tall enough for the mountains around (2.2 km at 40 cm: no summit cut flat at its top), streamed up and down
+        # with the detailed world; the far relief answers above it
+        nz = max(int(np.ceil(cfg.nz * cfg.voxel / vs / 8)) * 8, int(np.ceil(2200.0 / vs / 8)) * 8 if scale >= 4 else 8)
         from dataclasses import replace
 
         # Simple trees (drawn by the fill kernel): from 50 m away, at 40 cm, grown branches would not show
         # Its floor: well below the detailed world's (valleys seen from the heights), on its grid of bricks
-        floor = np.floor((cfg.floor - 0.25 * nz * vs) / (8 * vs)) * (8 * vs)
+        floor = np.floor((cfg.floor - 200.0) / (8 * vs)) * (8 * vs)
         rcfg = replace(cfg, nx=int(n[0]), ny=int(n[1]), nz=nz, voxel=vs, origin=tuple(origin), erosion=0, rivers=0,
                        caves=0.0, headroom=0.05, old_trees=True, floor=float(floor))  # fmt: skip
         self.ring = VoxelWorld(rcfg, device=self.device)
         self.ring.sway = False  # its plants stand still (they are far)
         self.size = size
-        self.streams = (Streamer(world), Streamer(self.ring, height=0.25))
+        self.streams = (Streamer(world), Streamer(self.ring, height=200.0 / (nz * vs)))
         self._frame()
         world.far_enabled = False
         world.landscape = self
