@@ -200,7 +200,7 @@ def vox_render(
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
     of the sun for its soft shadows (radians), 51 longest bounce ray (steps), 52 bounce rays in one pixel of four
     per frame (1) or in all (0), 53 brightest bounce sample (luminance), 54 sea plane at the sea level (1), 55-58 the
-    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves, 62 tufts of grass, flowers and ferns swaying in the gusts (1).
+    rectangle (x0, y0, x1, y1, m) where it is not drawn, 59-60 wind (m/s), 61 how much it shows on grass and leaves, 62 tufts of grass, flowers and ferns tilting as rigid blocks in the gusts (1).
 
     Outputs: radiance (RGB, with the bounced light already added when 48 is 0, without it otherwise), voxel seen,
     distance; then the bounced light (the radiance arriving, to multiply by the albedo; noisy, one sample), what it
@@ -354,7 +354,7 @@ def vox_render(
         wsy = 1 if wuy > 0.0 else -1
     sway_on = prm[62] > 0.5
     # How far the top of a tuft leans (voxels) with the strength of the wind; the upwind neighbour steps
-    sway_amp = 0.2 + 0.4 * gs.min(wsp_ / 10.0, 1.0)
+    sway_amp = 0.12 + 0.3 * gs.min(wsp_ / 10.0, 1.0)  # tilt of a tuft (radians)
     wsx_ = 1 if wux > 0.05 else (-1 if wux < -0.05 else 0)
     wsy_ = 1 if wuy > 0.05 else (-1 if wuy < -0.05 else 0)
     for walk in range(4):
@@ -465,99 +465,122 @@ def vox_render(
                     for k in range(25):
                         word = mat[v * 128 + ((cz & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
                         m = int((word >> gs.u32((cz & 3) * 8)) & gs.u32(255))
-                        # Plants sway: each tuft of grass, flower or fern keeps its cubes, but they lean as a group
-                        # downwind by a fraction of a voxel, more at the top, in the gusts. The cell is marched in six
-                        # steps against its own cubes and those of the upwind neighbours leaning into it (view rays;
-                        # shadow and bounce rays see the plants still).
-                        near = 0
+                        # Plants sway: each tuft (the plant voxels stacked in a column) tilts as one rigid block
+                        # around the middle of its tf_foot, downwind, in the gusts: its cubes stay square and stacked, the
+                        # tf_foot dips into the ground on the side it leans. The cell is marched in six steps against the
+                        # tuft of its own column and those of its upwind neighbours (whose tops lean into it). View rays
+                        # only; shadow and bounce rays see the plants still.
+                        tf_near = 0
                         if walk == 0 and sway_on and (m == 0 or (m >= 30 and m <= 36) or m == 46) and cz >= 1:
-                            near = 1
+                            tf_near = 1
                             if m == 0:
-                                # Empty cell: only just above something (the ground or plants) can a tuft lean in
-                                zn_ = cz - 1
-                                vn_ = index[((zn_ >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)]
-                                if vn_ == -1:
-                                    near = 0
-                                elif vn_ >= 0:
-                                    wn_ = mat[vn_ * 128 + ((zn_ & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
-                                    if ((wn_ >> gs.u32((zn_ & 3) * 8)) & gs.u32(255)) == gs.u32(0):
-                                        near = 0
-                        if near != 0:
-                            te_ = gs.min(gs.min(tmx, tmy), tmz)
-                            hit_c = 0
-                            hit_s = 0.0
-                            hit_mm = 0
-                            hit_ax = 2
-                            for cand in range(3):
-                                # 0: this cell; 1-2: the cells upwind in x and in y
-                                qx_ = cx - (wsx_ if (cand == 1 or cand == 3) else 0)
-                                qy_ = cy - (wsy_ if (cand == 2 or cand == 3) else 0)
-                                skip = 0
-                                if cand == 1 and wsx_ == 0:
-                                    skip = 1
-                                if cand == 2 and wsy_ == 0:
-                                    skip = 1
-                                if cand == 3 and (wsx_ == 0 or wsy_ == 0):
-                                    skip = 1
-                                if skip == 0 and hit_c == 0 and qx_ >= 0 and qy_ >= 0 and qx_ < bxn * 8 and qy_ < byn * 8:
-                                    mq_ = m
-                                    if cand > 0:
-                                        mq_ = 0
-                                        vq_ = index[((cz >> 3) * byn + (qy_ >> 3)) * bxn + (qx_ >> 3)]
-                                        if vq_ >= 0:
-                                            wq_ = mat[vq_ * 128 + ((cz & 7) >> 2) * 64 + (qy_ & 7) * 8 + (qx_ & 7)]
-                                            mq_ = int((wq_ >> gs.u32((cz & 3) * 8)) & gs.u32(255))
-                                    if (mq_ >= 30 and mq_ <= 36) or mq_ == 46:
-                                        # Height of this cube in its tuft: the plant voxels under it (two at most)
-                                        lvl = 0.0
-                                        for dz_ in range(2):
-                                            zb_ = cz - 1 - dz_
-                                            if zb_ >= 0 and lvl >= float(dz_):
-                                                vb_ = index[((zb_ >> 3) * byn + (qy_ >> 3)) * bxn + (qx_ >> 3)]
-                                                if vb_ >= 0:
-                                                    wb_ = mat[vb_ * 128 + ((zb_ & 7) >> 2) * 64 + (qy_ & 7) * 8 + (qx_ & 7)]
-                                                    mb_ = int((wb_ >> gs.u32((zb_ & 3) * 8)) & gs.u32(255))
-                                                    if (mb_ >= 30 and mb_ <= 36) or mb_ == 46:
-                                                        lvl += 1.0
-                                        gx_ = (float(qx_) + 0.5) * vs
-                                        gy_ = (float(qy_) + 0.5) * vs
-                                        along_ = gx_ * wux + gy_ * wuy - prm[32] * (1.5 + 0.6 * wsp_)
-                                        across_ = -gx_ * wuy + gy_ * wux
-                                        gust_ = gs.sin(along_ * 0.9 + gs.sin(across_ * 0.37) * 1.7) * 0.6 + 0.4 * gs.sin(along_ * 2.3 - across_ * 0.8 + prm[32] * 1.3)
-                                        hq_ = gs.u32(qx_) * gs.u32(73856093) ^ gs.u32(qy_) * gs.u32(19349663)
-                                        hq_ = (hq_ ^ (hq_ >> gs.u32(13))) * gs.u32(1274126177)
-                                        ph_ = float((hq_ >> gs.u32(8)) & gs.u32(255)) * 0.0245
-                                        lean = sway_amp * (0.3 + 0.7 * gs.max(gust_, 0.0)) + 0.05 * gs.sin(prm[32] * 3.5 + ph_)
-                                        if mq_ == 46:
-                                            lean = lean * 0.3
-                                        for ss in range(6):
-                                            if hit_c == 0:
-                                                ts_ = t + (te_ - t) * (float(ss) + 0.5) / 6.0
-                                                lx_ = ox + dx * ts_ - float(cx)
-                                                ly_ = oy + dy * ts_ - float(cy)
-                                                lzs = gs.min(gs.max(oz + dz * ts_ - float(cz), 0.0), 1.0)
-                                                # Bent, not slid: the cube is sheared, its offset growing with the height
-                                                # in the tuft (the foot stays, the top of three voxels leans ~0.9)
-                                                hh_ = (lvl + lzs) / 3.0
-                                                bend_ = lean * 1.6 * hh_ * hh_
-                                                sh_x = gs.min(gs.max(bend_ * wux, -0.95), 0.95)
-                                                sh_y = gs.min(gs.max(bend_ * wuy, -0.95), 0.95)
-                                                x0_ = float(qx_ - cx) + sh_x
-                                                y0_ = float(qy_ - cy) + sh_y
-                                                if lx_ >= x0_ and lx_ < x0_ + 1.0 and ly_ >= y0_ and ly_ < y0_ + 1.0:
-                                                    hit_c = 1
-                                                    hit_s = ts_
-                                                    hit_mm = mq_
-                                                    # Which face: the one the ray crossed (nearest side)
-                                                    fx_ = gs.min(lx_ - x0_, x0_ + 1.0 - lx_)
-                                                    fy_ = gs.min(ly_ - y0_, y0_ + 1.0 - ly_)
-                                                    lz_ = oz + dz * ts_ - float(cz)
-                                                    fz_ = 1.0 - lz_
-                                                    hit_ax = 0 if (fx_ < fy_ and fx_ < fz_) else (1 if fy_ < fz_ else 2)
-                            if hit_c != 0:
-                                m = hit_mm
-                                t = hit_s
-                                last = hit_ax
+                                tf_zn = cz - 1
+                                tf_vn = index[((tf_zn >> 3) * byn + (cy >> 3)) * bxn + (cx >> 3)]
+                                if tf_vn == -1:
+                                    tf_near = 0
+                                elif tf_vn >= 0:
+                                    tf_wn = mat[tf_vn * 128 + ((tf_zn & 7) >> 2) * 64 + (cy & 7) * 8 + (cx & 7)]
+                                    if ((tf_wn >> gs.u32((tf_zn & 3) * 8)) & gs.u32(255)) == gs.u32(0):
+                                        tf_near = 0
+                        if tf_near != 0:
+                            tf_te = gs.min(gs.min(tmx, tmy), tmz)
+                            tf_hit_c = 0
+                            tf_hit_s = 0.0
+                            tf_hit_mm = 0
+                            tf_hit_ax = 2
+                            tf_tmat = gs.local(gs.i32, 4)
+                            for tf_cand in range(3):
+                                tf_qx = cx - (wsx_ if tf_cand == 1 else 0)
+                                tf_qy = cy - (wsy_ if tf_cand == 2 else 0)
+                                tf_skip = 0
+                                if (tf_cand == 1 and wsx_ == 0) or (tf_cand == 2 and wsy_ == 0):
+                                    tf_skip = 1
+                                if tf_skip == 0 and tf_hit_c == 0 and tf_qx >= 0 and tf_qy >= 0 and tf_qx < bxn * 8 and tf_qy < byn * 8:
+                                    # The tuft of column q tf_near this height: from a plant voxel at cz or cz + 1 (a tilted
+                                    # block only comes lower), down to its tf_foot and up to its top (four voxels at most)
+                                    tf_start = -1
+                                    for tf_k0 in range(2):
+                                        tf_zz = cz + tf_k0
+                                        if tf_start < 0 and tf_zz < bzn * 8:
+                                            tf_vz = index[((tf_zz >> 3) * byn + (tf_qy >> 3)) * bxn + (tf_qx >> 3)]
+                                            if tf_vz >= 0:
+                                                tf_wz = mat[tf_vz * 128 + ((tf_zz & 7) >> 2) * 64 + (tf_qy & 7) * 8 + (tf_qx & 7)]
+                                                tf_mz = int((tf_wz >> gs.u32((tf_zz & 3) * 8)) & gs.u32(255))
+                                                if (tf_mz >= 30 and tf_mz <= 36) or tf_mz == 46:
+                                                    tf_start = tf_zz
+                                    if tf_start >= 0:
+                                        # Foot: go down while the voxel below is a plant
+                                        tf_foot = tf_start
+                                        for tf_k1 in range(3):
+                                            tf_zd = tf_foot - 1
+                                            if tf_zd >= 0:
+                                                tf_vd = index[((tf_zd >> 3) * byn + (tf_qy >> 3)) * bxn + (tf_qx >> 3)]
+                                                tf_md = 0
+                                                if tf_vd >= 0:
+                                                    tf_wd = mat[tf_vd * 128 + ((tf_zd & 7) >> 2) * 64 + (tf_qy & 7) * 8 + (tf_qx & 7)]
+                                                    tf_md = int((tf_wd >> gs.u32((tf_zd & 3) * 8)) & gs.u32(255))
+                                                if (tf_md >= 30 and tf_md <= 36) or tf_md == 46:
+                                                    tf_foot = tf_zd
+                                        # Its voxels from the tf_foot up (four at most)
+                                        tf_hgt = 0
+                                        for tf_k2 in range(4):
+                                            tf_zu = tf_foot + tf_k2
+                                            tf_tmat[tf_k2] = 0
+                                            if tf_zu < bzn * 8 and tf_hgt == tf_k2:
+                                                tf_vu2 = index[((tf_zu >> 3) * byn + (tf_qy >> 3)) * bxn + (tf_qx >> 3)]
+                                                if tf_vu2 >= 0:
+                                                    tf_wu2 = mat[tf_vu2 * 128 + ((tf_zu & 7) >> 2) * 64 + (tf_qy & 7) * 8 + (tf_qx & 7)]
+                                                    tf_mu2 = int((tf_wu2 >> gs.u32((tf_zu & 3) * 8)) & gs.u32(255))
+                                                    if (tf_mu2 >= 30 and tf_mu2 <= 36) or tf_mu2 == 46:
+                                                        tf_tmat[tf_k2] = tf_mu2
+                                                        tf_hgt += 1
+                                        # Its tilt: the gust over it, its own flutter; the top never leans past one voxel
+                                        tf_gx = (float(tf_qx) + 0.5) * vs
+                                        tf_gy = (float(tf_qy) + 0.5) * vs
+                                        tf_along = tf_gx * wux + tf_gy * wuy - prm[32] * (1.5 + 0.6 * wsp_)
+                                        tf_across = -tf_gx * wuy + tf_gy * wux
+                                        tf_gust = gs.sin(tf_along * 0.9 + gs.sin(tf_across * 0.37) * 1.7) * 0.6 + 0.4 * gs.sin(tf_along * 2.3 - tf_across * 0.8 + prm[32] * 1.3)
+                                        tf_hq = gs.u32(tf_qx) * gs.u32(73856093) ^ gs.u32(tf_qy) * gs.u32(19349663)
+                                        tf_hq = (tf_hq ^ (tf_hq >> gs.u32(13))) * gs.u32(1274126177)
+                                        tf_ph = float((tf_hq >> gs.u32(8)) & gs.u32(255)) * 0.0245
+                                        tf_ang = sway_amp * (0.3 + 0.7 * gs.max(tf_gust, 0.0)) + 0.06 * gs.sin(prm[32] * 3.5 + tf_ph)
+                                        if tf_tmat[0] == 46:
+                                            tf_ang = tf_ang * 0.4
+                                        tf_ang = gs.min(gs.max(tf_ang, -0.6), 0.6)
+                                        if float(tf_hgt) * gs.sin(gs.abs(tf_ang)) > 0.95:
+                                            tf_ang = 0.95 / float(tf_hgt) if tf_ang > 0.0 else -0.95 / float(tf_hgt)
+                                        tf_ca = gs.cos(tf_ang)
+                                        tf_sa = gs.sin(tf_ang)
+                                        # Pivot: the middle of the tf_foot (in this cell's frame)
+                                        tf_pvx = float(tf_qx - cx) + 0.5
+                                        tf_pvy = float(tf_qy - cy) + 0.5
+                                        tf_pvz = float(tf_foot - cz)
+                                        for tf_ss in range(6):
+                                            if tf_hit_c == 0:
+                                                tf_ts = t + (tf_te - t) * (float(tf_ss) + 0.5) / 6.0
+                                                tf_rx = ox + dx * tf_ts - float(cx) - tf_pvx
+                                                tf_ry = oy + dy * tf_ts - float(cy) - tf_pvy
+                                                tf_rz = oz + dz * tf_ts - float(cz) - tf_pvz
+                                                # Into the tuft's frame: undo the tilt in the plane of the wind
+                                                tf_al = tf_rx * wux + tf_ry * wuy
+                                                tf_pe = -tf_rx * wuy + tf_ry * wux
+                                                tf_al2 = tf_al * tf_ca - tf_rz * tf_sa
+                                                tf_zl = tf_al * tf_sa + tf_rz * tf_ca
+                                                tf_lxl = tf_al2 * wux - tf_pe * wuy
+                                                tf_lyl = tf_al2 * wuy + tf_pe * wux
+                                                if gs.abs(tf_lxl) < 0.5 and gs.abs(tf_lyl) < 0.5 and tf_zl >= 0.0 and tf_zl < float(tf_hgt):
+                                                    tf_lev = gs.min(int(tf_zl), 3)
+                                                    tf_hit_c = 1
+                                                    tf_hit_s = tf_ts
+                                                    tf_hit_mm = tf_tmat[tf_lev]
+                                                    tf_fx = 0.5 - gs.abs(tf_lxl)
+                                                    tf_fy = 0.5 - gs.abs(tf_lyl)
+                                                    tf_fz = float(tf_hgt) - tf_zl
+                                                    tf_hit_ax = 0 if (tf_fx < tf_fy and tf_fx < tf_fz) else (1 if tf_fy < tf_fz else 2)
+                            if tf_hit_c != 0:
+                                m = tf_hit_mm
+                                t = tf_hit_s
+                                last = tf_hit_ax
                             else:
                                 m = 0
                         elif walk > 0 and t - walk_t0 < 1.5 and ((m >= 30 and m <= 36) or m == 46):
