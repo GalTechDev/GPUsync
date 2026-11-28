@@ -1,136 +1,13 @@
-"""Micro-voxel world: generation, editing and ray traversal, all on the GPU.
+"""Micro-voxel world: editing and ray traversal, on the GPU (generation: `kvoxgen.py`).
 
 Layout. The world is `nx × ny × nz` voxels (multiples of 8), cut into bricks of 8³. `index[b]` (brick
 `b = (bz · by_count + by) · bx_count + bx`) is -1 for air, `-2 - m` for a brick filled with material `m` alone, or
 the slot of a stored brick. A stored brick is 128 words of `mat`: word `(lz // 4) · 64 + ly · 8 + lx` holds the four
-voxels `lz = 4 (lz // 4) … +3` of that column, one byte each (0 = air). `prm` of the generation kernels: 0-2 brick
-counts (x, y, z), 3 seed, 4 base height (voxels), 5 relief amplitude, 6 horizontal scale (voxels), 7 dirt depth,
-8 snow height."""
+voxels `lz = 4 (lz // 4) … +3` of that column, one byte each (0 = air)."""
 
 import gpusync as gs
 
 GRASS, DIRT, STONE, SAND, SNOW, WOOD, LEAVES, BRICK = 1, 2, 3, 4, 5, 6, 7, 8
-
-
-# ───────────────────────── Generation ─────────────────────────
-
-
-@gs.kernel(grid="bricks")
-def vox_classify(
-    bricks: gs.i32["nb"],
-    prm: gs.f32["c16"],
-    index: gs.Out[gs.i32["nb"]],
-    counter: gs.Out[gs.i32[1]],
-    owner: gs.Out[gs.i32["nb"]],
-):
-    """Air, uniform stone or stored brick, from the relief over the footprint; stored bricks get a slot."""
-    b = gs.index()
-    bxn = int(prm[0])
-    byn = int(prm[1])
-    bx = b % bxn
-    by = (b // bxn) % byn
-    bz = b // (bxn * byn)
-    lo = 1e9
-    hi = -1e9
-    corner = gs.local(gs.f32, 4)
-    for s in range(9):
-        x = float(bx * 8) + float(s % 3) * 4.0
-        y = float(by * 8) + float(s // 3) * 4.0
-        # Relief: fBm of value noise (five octaves)
-        hgt = 0.0
-        amp = 1.0
-        freq = 1.0 / prm[6]
-        norm = 0.0
-        for o in range(5):
-            u = x * freq
-            v = y * freq
-            iu = int(gs.floor(u))
-            iv = int(gs.floor(v))
-            fu = u - float(iu)
-            fv = v - float(iv)
-            fu = fu * fu * (3.0 - 2.0 * fu)
-            fv = fv * fv * (3.0 - 2.0 * fv)
-            for c in range(4):
-                hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + c // 2) * gs.u32(668265263) + gs.u32(int(prm[3]) + o * 7919)
-                hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
-                hh = hh ^ (hh >> gs.u32(16))
-                corner[c] = float(hh & gs.u32(65535)) / 65535.0
-            val = (corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv
-            hgt += amp * val
-            norm += amp
-            amp *= 0.5
-            freq *= 2.0
-        hgt = prm[4] + prm[5] * (hgt / norm - 0.5) * 2.0
-        lo = gs.min(lo, hgt)
-        hi = gs.max(hi, hgt)
-    z0 = float(bz * 8)
-    if z0 >= hi + 6.0:
-        gs.write(index, b, -1)
-    elif z0 + 8.0 <= lo - prm[7] - 6.0:
-        gs.write(index, b, -2 - 3)
-    else:
-        slot = gs.atomic_add(counter, 0, 1)
-        gs.write(index, b, slot)
-        gs.write(owner, slot, b)
-
-
-@gs.kernel(grid="owner")
-def vox_fill(owner: gs.i32["nb"], count: gs.i32, prm: gs.f32["c16"], mat: gs.Out[gs.u32["words"]]):
-    """The 512 voxels of each stored brick, from the relief: grass on top, dirt, stone; snow high up."""
-    s = gs.index()
-    if s < count:
-        b = owner[s]
-        bxn = int(prm[0])
-        byn = int(prm[1])
-        bx = b % bxn
-        by = (b // bxn) % byn
-        bz = b // (bxn * byn)
-        corner = gs.local(gs.f32, 4)
-        for col in range(64):
-            lx = col % 8
-            ly = col // 8
-            x = float(bx * 8 + lx) + 0.5
-            y = float(by * 8 + ly) + 0.5
-            hgt = 0.0
-            amp = 1.0
-            freq = 1.0 / prm[6]
-            norm = 0.0
-            for o in range(5):
-                u = x * freq
-                v = y * freq
-                iu = int(gs.floor(u))
-                iv = int(gs.floor(v))
-                fu = u - float(iu)
-                fv = v - float(iv)
-                fu = fu * fu * (3.0 - 2.0 * fu)
-                fv = fv * fv * (3.0 - 2.0 * fv)
-                for c in range(4):
-                    hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + c // 2) * gs.u32(668265263) + gs.u32(int(prm[3]) + o * 7919)
-                    hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
-                    hh = hh ^ (hh >> gs.u32(16))
-                    corner[c] = float(hh & gs.u32(65535)) / 65535.0
-                val = (corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv
-                hgt += amp * val
-                norm += amp
-                amp *= 0.5
-                freq *= 2.0
-            hgt = prm[4] + prm[5] * (hgt / norm - 0.5) * 2.0
-            top = int(gs.floor(hgt))
-            for half in range(2):
-                word = gs.u32(0)
-                for k in range(4):
-                    z = bz * 8 + half * 4 + k
-                    m = 0
-                    if z < top - int(prm[7]):
-                        m = 3
-                    elif z < top:
-                        m = 2
-                    elif z == top:
-                        m = 1
-                        if float(z) > prm[8]:
-                            m = 5
-                    word = word | (gs.u32(m) << gs.u32(k * 8))
-                gs.write(mat, s * 128 + half * 64 + col, word)
 
 
 # ───────────────────────── Editing ─────────────────────────
@@ -250,7 +127,7 @@ def vox_render(
     tpl: gs.f32["h", "w"],
     index: gs.i32["nb"],
     mat: gs.u32["words"],
-    palette: gs.f32["c16", "c4"],
+    palette: gs.f32["c256", "c4"],
     sky: gs.f32["sr", "sc", "c3"],
     cam: gs.f32["c16"],
     prm: gs.f32["c32"],
@@ -575,3 +452,42 @@ def vox_render(
     if hit_cell >= 0:
         dist = hit_t * vs
     return out_r, out_g, out_b, hit_cell, dist
+
+
+# ───────────────────────── Undo ─────────────────────────
+
+
+@gs.kernel(grid="cells")
+def vox_gather(
+    cells: gs.i32["n"], index: gs.i32["nb"], mat: gs.u32["words"], lo: gs.i32["c3"], span: gs.i32["c3"], dims: gs.i32["c3"],
+    saved: gs.Out[gs.i32["n"]], words: gs.Out[gs.u32["nw"]],
+):
+    """Copy of the bricks of a box (index entry, and the 128 words of the stored ones), to undo an edit."""
+    i = gs.index()
+    bx = lo[0] + i % span[0]
+    by = lo[1] + (i // span[0]) % span[1]
+    bz = lo[2] + i // (span[0] * span[1])
+    b = (bz * dims[1] + by) * dims[0] + bx
+    v = index[b]
+    gs.write(saved, i, v)
+    if v >= 0:
+        for w in range(128):
+            gs.write(words, i * 128 + w, mat[v * 128 + w])
+
+
+@gs.kernel(grid="saved")
+def vox_restore(
+    saved: gs.i32["n"], words: gs.u32["nw"], lo: gs.i32["c3"], span: gs.i32["c3"], dims: gs.i32["c3"],
+    index: gs.Out[gs.i32["nb"]], mat: gs.Out[gs.u32["mw"]],
+):
+    """Puts back bricks copied by `vox_gather` (in place: `out=` the index and the voxels of the world)."""
+    i = gs.index()
+    bx = lo[0] + i % span[0]
+    by = lo[1] + (i // span[0]) % span[1]
+    bz = lo[2] + i // (span[0] * span[1])
+    b = (bz * dims[1] + by) * dims[0] + bx
+    v = saved[i]
+    gs.write(index, b, v)
+    if v >= 0:
+        for w in range(128):
+            gs.write(mat, v * 128 + w, words[i * 128 + w])

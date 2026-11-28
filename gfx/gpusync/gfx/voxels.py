@@ -15,55 +15,87 @@ import numpy as np
 import gpusync as gs
 
 from .kernels.k3d import upload_f32
-from .kernels.kvoxel import (
-    vox_classify,
-    vox_edit_alloc,
-    vox_edit_fill,
-    vox_edit_sphere,
-    vox_fill,
-    vox_probe,
-    vox_render,
-)
+from .kernels.k3d import upload_i32, upload_u32
+from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore
+from .kernels.kvoxgen import vox_classify_map, vox_columns, vox_fill_map
 from .procedural import sky_light
 
-MATERIALS = ("air", "grass", "dirt", "stone", "sand", "snow", "wood", "leaves", "brick")
-# Albedo of each material (linear RGB), index = material number
-PALETTE = np.array(
-    [
-        (0.0, 0.0, 0.0),
-        (0.20, 0.34, 0.09),
-        (0.28, 0.19, 0.11),
-        (0.36, 0.36, 0.38),
-        (0.66, 0.58, 0.42),
-        (0.86, 0.88, 0.92),
-        (0.33, 0.21, 0.11),
-        (0.10, 0.26, 0.07),
-        (0.50, 0.19, 0.14),
-    ]
-)
+
+@dataclass(frozen=True)
+class Material:
+    """A material: linear albedo, light emitted (radiance relative to the sun's irradiance), physical properties for
+    the simulations (`density` in kg/m³, `hardness` 0 = removed at once, `granular`: falls and slides like sand)."""
+
+    name: str
+    albedo: tuple[float, float, float]
+    emission: float = 0.0
+    density: float = 2000.0
+    hardness: float = 1.0
+    granular: bool = False
+    transparent: bool = False
+    flammable: bool = False
+
+
+# Material number = index (0 is air); 256 at most (one byte per voxel)
+MATERIALS: list[Material] = [
+    Material("air", (0.0, 0.0, 0.0), density=1.2, hardness=0.0),
+    Material("grass", (0.09, 0.17, 0.05), density=1400.0, hardness=0.4),
+    Material("dirt", (0.20, 0.14, 0.09), density=1500.0, hardness=0.4),
+    Material("stone", (0.36, 0.36, 0.38), density=2600.0, hardness=1.5),
+    Material("sand", (0.46, 0.40, 0.29), density=1600.0, hardness=0.3, granular=True),
+    Material("snow", (0.82, 0.85, 0.90), density=300.0, hardness=0.1, granular=True),
+    Material("wood", (0.13, 0.09, 0.06), density=700.0, hardness=0.8, flammable=True),
+    Material("leaves", (0.06, 0.14, 0.04), density=200.0, hardness=0.1, flammable=True),
+    Material("brick", (0.50, 0.19, 0.14), density=1900.0, hardness=1.2),
+    Material("gravel", (0.42, 0.40, 0.37), density=1800.0, hardness=0.4, granular=True),
+    Material("clay", (0.52, 0.44, 0.38), density=1800.0, hardness=0.5),
+    Material("coal ore", (0.16, 0.16, 0.17), density=2200.0, hardness=1.6),
+    Material("iron ore", (0.47, 0.36, 0.30), density=3500.0, hardness=1.8),
+    Material("gold ore", (0.68, 0.55, 0.22), density=4000.0, hardness=1.8),
+    Material("granite", (0.48, 0.42, 0.40), density=2700.0, hardness=2.0),
+    Material("basalt", (0.18, 0.18, 0.19), density=2900.0, hardness=2.0),
+    Material("glass", (0.85, 0.90, 0.92), density=2500.0, hardness=0.3, transparent=True),
+    Material("lamp", (0.95, 0.85, 0.60), emission=0.8, density=2000.0, hardness=0.3),
+    Material("lava", (0.80, 0.25, 0.05), emission=2.0, density=3100.0, hardness=0.0),
+    Material("planks", (0.48, 0.34, 0.20), density=600.0, hardness=0.6, flammable=True),
+    Material("cobblestone", (0.33, 0.33, 0.34), density=2400.0, hardness=1.3),
+    Material("ice", (0.70, 0.80, 0.90), density=917.0, hardness=0.6, transparent=True),
+    Material("pine needles", (0.04, 0.10, 0.05), density=200.0, hardness=0.1, flammable=True),
+    Material("dry grass", (0.26, 0.24, 0.10), density=1400.0, hardness=0.4, flammable=True),
+    Material("moss", (0.15, 0.30, 0.10), density=1200.0, hardness=0.3),
+]
+MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
 
 
 @dataclass
 class VoxelConfig:
-    """Size in voxels (multiples of 8), voxel size and relief, in metres."""
+    """Size in voxels (multiples of 8), voxel size, and the landscape, in metres."""
 
     nx: int = 1024
     ny: int = 1024
     nz: int = 256
     voxel: float = 0.1
-    seed: int = 1
-    base_height: float = 10.0
-    relief: float = 8.0
-    scale: float = 40.0  # horizontal size of the largest hills
+    seed: int = 5  # a world with a lake, plains, a forest and wooded mountains
+    sea_level: float = 7.0
+    base_height: float = 8.5
+    hills: float = 3.5  # amplitude of the hills
+    mountains: float = 9.0  # extra height of the ridged mountains
+    scale: float = 40.0  # horizontal size of the hills
+    continents: float = 180.0  # size of the large highs and lows
+    moisture_scale: float = 60.0  # size of the forests and dry areas
+    snow_line: float = 18.0
     dirt_depth: float = 0.6
-    snow_height: float = 17.0
+    caves: float = 0.012  # threshold of the cave noise (larger: more caves)
+    cave_scale: float = 6.0
+    cave_depth: float = 1.5  # no cave closer to the surface
+    trees: bool = True
     headroom: float = 0.5  # extra stored bricks for edits, as a share of the generated ones
 
 
 class VoxelWorld:
-    """A voxel world on the GPU: `generate`, `edit_sphere`, `probe`, `render`."""
+    """A voxel world on the GPU: `generate`, `edit_sphere`, `probe`, `render`, `save` / `load`, `undo`."""
 
-    def __init__(self, config: VoxelConfig | None = None, *, device: str | None = None) -> None:
+    def __init__(self, config: VoxelConfig | None = None, *, device: str | None = None, generate: bool = True) -> None:
         self.config = cfg = config or VoxelConfig()
         if cfg.nx % 8 or cfg.ny % 8 or cfg.nz % 8:
             raise ValueError("VoxelWorld: nx, ny and nz must be multiples of 8")
@@ -72,27 +104,86 @@ class VoxelWorld:
         self.device = device
         self.dims = np.array([cfg.nx // 8, cfg.ny // 8, cfg.nz // 8], dtype=np.int32)
         self.bricks = int(self.dims.prod())
-        self._palette = upload_f32(_palette16(), device=device)
-        self.generate()
+        self._palette = upload_f32(palette(), device=device)
+        self.undo_stack: list = []
+        self.redo_stack: list = []
+        if generate:
+            self.generate()
 
     # ── Generation ──
 
     def _gen_params(self) -> np.ndarray:
         cfg, vs = self.config, self.config.voxel
-        prm = np.zeros(16, dtype=np.float32)
+        prm = np.zeros(32, dtype=np.float32)
         prm[0:3] = self.dims
-        prm[3:9] = (cfg.seed, cfg.base_height / vs, cfg.relief / vs, cfg.scale / vs, cfg.dirt_depth / vs, cfg.snow_height / vs)
+        prm[3:12] = (cfg.seed, cfg.sea_level / vs, cfg.base_height / vs, cfg.hills / vs, cfg.mountains / vs, cfg.scale / vs,
+                     cfg.continents / vs, cfg.moisture_scale / vs, cfg.snow_line / vs)  # fmt: skip
+        prm[12:16] = (cfg.caves, cfg.cave_scale / vs, cfg.cave_depth / vs, cfg.dirt_depth / vs)
         return prm
 
+    def _trees(self, height: np.ndarray, biome: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Trees on a jittered grid of 5 m, by biome: broadleaf in forests and plains, conifers in the taiga and the
+        mountains. Returns the tree table and, per brick column, the trees that reach it and the top of the tallest."""
+        cfg, vs = self.config, self.config.voxel
+        rng = np.random.default_rng(cfg.seed * 7 + 3)
+        cell = int(round(5.0 / vs))
+        chance = {0: 0.08, 1: 0.9, 2: 0.03, 3: 0.0, 4: 0.05, 5: 0.6}
+        rows = []
+        if cfg.trees:
+            for cy in range(0, cfg.ny - cell + 1, cell):
+                for cx in range(0, cfg.nx - cell + 1, cell):
+                    x = cx + rng.uniform(0.2, 0.8) * cell
+                    y = cy + rng.uniform(0.2, 0.8) * cell
+                    i, j = int(x), int(y)
+                    kind = int(biome[j, i])
+                    if rng.random() >= chance[kind] or height[j, i] < cfg.sea_level / vs + 3.0:
+                        continue
+                    base = math.floor(height[j, i]) + 1.0
+                    conifer = kind in (4, 5)
+                    if conifer:
+                        trunk, radius, crown, crown_h = rng.uniform(55, 95), rng.uniform(1.4, 1.9), rng.uniform(14, 22), 0.0
+                    else:
+                        trunk, radius, crown, crown_h = rng.uniform(35, 60), rng.uniform(1.5, 2.3), rng.uniform(17, 28), rng.uniform(26, 40)
+                    top = base + trunk + crown_h * 0.65 + 2
+                    if top >= cfg.nz - 2:
+                        continue
+                    rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
+        trees = np.array(rows, dtype=np.float32).reshape(-1, 8)
+        bx, by = self.dims[0], self.dims[1]
+        cells = np.full((by, bx, 4), -1, dtype=np.int32)
+        fill = np.zeros((by, bx), dtype=np.int32)
+        treetop = np.zeros((by, bx), dtype=np.float32)
+        for t, (x, y, base, trunk, radius, crown, crown_h, kind) in enumerate(rows):
+            reach = max(crown, radius) + 1.0
+            top = base + trunk + (crown_h * 0.65 if kind < 0.5 else 0.0) + 2.0
+            for j in range(max(int((y - reach) // 8), 0), min(int((y + reach) // 8), by - 1) + 1):
+                for i in range(max(int((x - reach) // 8), 0), min(int((x + reach) // 8), bx - 1) + 1):
+                    if fill[j, i] < 4:
+                        cells[j, i, fill[j, i]] = t
+                        fill[j, i] += 1
+                        treetop[j, i] = max(treetop[j, i], top)
+        if not rows:
+            trees = np.zeros((1, 8), dtype=np.float32)
+        return trees, cells, treetop
+
     def generate(self) -> None:
-        """Builds the world from the relief: brick classification, slot allocation, then the stored bricks."""
-        dev, prm = self.device, self._gen_params()
-        bricks = np.zeros(self.bricks, dtype=np.int32)
-        self.index, counter, owner = vox_classify(bricks, prm, out=(np.full(self.bricks, -1, np.int32), np.zeros(1, np.int32), np.zeros(self.bricks, np.int32)), device=dev)
+        """Builds the world: map of the columns, trees, brick classification and slots, then the stored bricks."""
+        dev, prm, cfg = self.device, self._gen_params(), self.config
+        height, biome, moisture = vox_columns(np.zeros((cfg.ny, cfg.nx), np.float32), prm, device=dev)
+        h, bm = height.numpy(), biome.numpy()
+        self.heightmap, self.biome = h * cfg.voxel, bm
+        trees, cells, treetop = self._trees(h, bm)
+        self.tree_count = int((trees[:, 3] > 0).sum())
+        self.index, counter, owner = vox_classify_map(
+            np.zeros(self.bricks, np.int32), height, treetop, prm,
+            out=(np.full(self.bricks, -1, np.int32), np.zeros(1, np.int32), np.zeros(self.bricks, np.int32)), device=dev,
+        )  # fmt: skip
         self.stored = int(counter.numpy()[0])
-        self.capacity = min(self.bricks, int(self.stored * (1.0 + self.config.headroom)) + 1024)
+        self.capacity = min(self.bricks, int(self.stored * (1.0 + cfg.headroom)) + 1024)
         self._counter = counter
-        self.mat = vox_fill(owner, self.stored, prm, out=np.zeros(self.capacity * 128, np.uint32), device=dev)
+        self.mat = vox_fill_map(owner, self.stored, height, biome, trees, cells, prm, out=np.zeros(self.capacity * 128, np.uint32), device=dev)
+        self.undo_stack.clear()
+        self.redo_stack.clear()
 
     @property
     def size(self) -> np.ndarray:
@@ -127,6 +218,8 @@ class VoxelWorld:
         if (span <= 0).any():
             return 0
         n = int(span.prod())
+        self._snapshot(lo, span, self.undo_stack)
+        self.redo_stack.clear()
         before = self.stored
         self.index, self._counter, fresh = vox_edit_alloc(
             np.zeros(n, np.int32), lo, span, self.dims, int(material != 0),
@@ -141,6 +234,63 @@ class VoxelWorld:
         centre4 = np.array([*c, r], dtype=np.float32)
         self.mat = vox_edit_sphere(np.zeros(words, np.int32), self.index, lo, span, self.dims, centre4, int(material), out=self.mat, device=dev)
         return self.stored - before
+
+    # ── Undo, save ──
+
+    UNDO_DEPTH = 64
+
+    def _snapshot(self, lo, span, stack: list) -> None:
+        """Copy (kept on the GPU) of the bricks of a box, before it changes."""
+        n = int(np.prod(span))
+        saved, words = vox_gather(
+            np.zeros(n, np.int32), self.index, self.mat, np.asarray(lo, np.int32), np.asarray(span, np.int32), self.dims,
+            out=(np.zeros(n, np.int32), np.zeros(n * 128, np.uint32)), device=self.device,
+        )  # fmt: skip
+        stack.append((np.asarray(lo, np.int32), np.asarray(span, np.int32), saved, words))
+        if len(stack) > self.UNDO_DEPTH:
+            del stack[0]
+
+    def _swap(self, src: list, dst: list) -> bool:
+        if not src:
+            return False
+        lo, span, saved, words = src.pop()
+        self._snapshot(lo, span, dst)
+        self.index, self.mat = vox_restore(saved, words, lo, span, self.dims, out=(self.index, self.mat), device=self.device)
+        return True
+
+    def undo(self) -> bool:
+        """Undoes the last edit (up to `UNDO_DEPTH`); False if there is nothing to undo."""
+        return self._swap(self.undo_stack, self.redo_stack)
+
+    def redo(self) -> bool:
+        return self._swap(self.redo_stack, self.undo_stack)
+
+    def save(self, path) -> None:
+        """Writes the world (compressed npz): configuration, brick index and stored voxels."""
+        import json
+        from dataclasses import asdict
+
+        np.savez_compressed(
+            path, config=json.dumps(asdict(self.config)), index=self.index.numpy(), mat=self.mat.numpy()[: self.stored * 128],
+            stored=self.stored, heightmap=self.heightmap.astype(np.float32), biome=self.biome.astype(np.int8),
+        )  # fmt: skip
+
+    @classmethod
+    def load(cls, path, *, device: str | None = None) -> VoxelWorld:
+        """A world written by `save`, ready to edit."""
+        import json
+
+        with np.load(path) as d:
+            w = cls(VoxelConfig(**json.loads(str(d["config"]))), device=device, generate=False)
+            w.stored = int(d["stored"])
+            w.capacity = min(w.bricks, int(w.stored * (1.0 + w.config.headroom)) + 1024)
+            mat = np.zeros(w.capacity * 128, np.uint32)
+            mat[: w.stored * 128] = d["mat"]
+            w.index, w.mat = upload_i32(d["index"], device=device), upload_u32(mat, device=device)
+            w._counter = upload_i32(np.array([w.stored], np.int32), device=device)
+            w.heightmap, w.biome = d["heightmap"].astype(np.float64), d["biome"].astype(np.int32)
+            w.tree_count = 0
+        return w
 
     # ── Queries ──
 
@@ -178,9 +328,12 @@ class VoxelWorld:
         )  # fmt: skip
 
 
-def _palette16() -> np.ndarray:
-    p = np.zeros((16, 4), dtype=np.float32)
-    p[: len(PALETTE), :3] = PALETTE
+def palette() -> np.ndarray:
+    """`(256, 4)`: albedo and emission of each material number."""
+    p = np.zeros((256, 4), dtype=np.float32)
+    p[:, :3] = 0.4
+    for i, m in enumerate(MATERIALS):
+        p[i, :3], p[i, 3] = m.albedo, m.emission
     return p
 
 

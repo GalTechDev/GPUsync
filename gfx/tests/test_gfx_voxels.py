@@ -9,7 +9,7 @@ from gpusync.gfx.voxels import VoxelConfig, VoxelWorld, picked
 
 @pytest.fixture(scope="module")
 def world():
-    return VoxelWorld(VoxelConfig(nx=256, ny=256, nz=128, base_height=5.0, relief=3.0, scale=10.0))
+    return VoxelWorld(VoxelConfig(nx=256, ny=256, nz=128, sea_level=3.0, base_height=5.0, hills=2.0, mountains=3.0, snow_line=11.0))
 
 
 @pytest.fixture(scope="module")
@@ -19,11 +19,30 @@ def sky():
 
 
 def test_generation_layers_and_storage(world):
-    """Grass on top, dirt then stone below; only the bricks around the surface are stored."""
-    col = world.probe((100, 100, 0), (128, 1, 1))[:, 0, 0]
-    top = np.flatnonzero(col)[-1]
-    assert col[top] == 1 and (col[top - 3 : top] == 2).all() and col[0] == 3 and not col[top + 1 :].any()
+    """Ground layers under the surface, stone deep down; only the bricks around the surface (and caves, trees) are
+    stored; the biomes all come from the column map."""
+    for x, y in ((20, 30), (100, 100), (200, 60)):
+        col = world.probe((x, y, 0), (128, 1, 1))[:, 0, 0]
+        top = np.flatnonzero(col)
+        assert len(top)
+        surface = top[top <= world.heightmap[y, x] / 0.1 + 1][-1]
+        assert col[surface] in (1, 3, 4, 5, 9, 23) and col[0] == 3
     assert 0 < world.stored < world.bricks // 2
+    assert set(np.unique(world.biome)) <= set(range(6))
+
+
+def test_undo_redo_and_save_load(world, tmp_path):
+    x, y = 6.0, 20.0
+    z = world.height(x, y)
+    world.edit_sphere([x, y, z], 0.5, 0)
+    dug = world.height(x, y)
+    assert dug < z - 0.3
+    assert world.undo() and world.height(x, y) == pytest.approx(z)
+    assert world.redo() and world.height(x, y) == pytest.approx(dug)
+    world.save(tmp_path / "w.npz")
+    other = VoxelWorld.load(tmp_path / "w.npz")
+    assert other.height(x, y) == pytest.approx(dug)
+    assert (other.probe((40, 40, 0), (60, 8, 8)) == world.probe((40, 40, 0), (60, 8, 8))).all()
 
 
 def test_dig_and_build_in_place(world):
