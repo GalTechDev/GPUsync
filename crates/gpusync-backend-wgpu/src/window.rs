@@ -14,11 +14,11 @@ use std::time::Duration;
 use gpusync_runtime::BackendError;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent as WinitEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent as WinitEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use crate::exec::{WgBuffer, WgDevice};
 
@@ -33,6 +33,8 @@ pub enum WindowEvent {
     MouseUp { button: String },
     MouseMove { x: f64, y: f64, dx: f64, dy: f64 },
     MouseWheel { dx: f64, dy: f64 },
+    /// Raw motion of the mouse (not bound by the window or the screen): for a captured mouse.
+    MouseMotion { dx: f64, dy: f64 },
 }
 
 const BLIT_WGSL: &str = r#"
@@ -109,6 +111,7 @@ struct AppState {
     mouse_pos: (f64, f64),
     has_mouse_pos: bool,
     create_err: Option<String>,
+    captured: bool,
 }
 
 impl AppState {
@@ -141,6 +144,14 @@ impl ApplicationHandler for AppState {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.ensure_window(event_loop);
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.captured {
+                self.events.push(WindowEvent::MouseMotion { dx: delta.0, dy: delta.1 });
+            }
+        }
     }
 
     fn window_event(
@@ -329,6 +340,7 @@ impl WgWindow {
             mouse_buttons: HashSet::new(),
             mouse_pos: (0.0, 0.0),
             has_mouse_pos: false,
+            captured: false,
             create_err: None,
         };
 
@@ -513,6 +525,23 @@ impl WgWindow {
             self.config.present_mode = pick_present_mode(&caps.present_modes, vsync);
             surface.configure(&self.dev.device, &self.config);
         }
+    }
+
+    /// Captures the mouse (locked in place, hidden; its raw motion comes as `MouseMotion`) or lets it go.
+    pub fn set_mouse_capture(&mut self, on: bool) {
+        if let Some(win) = &self.app.window {
+            if on {
+                let _ = win.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined));
+            } else {
+                let _ = win.set_cursor_grab(CursorGrabMode::None);
+            }
+            win.set_cursor_visible(!on);
+        }
+        self.app.captured = on;
+    }
+
+    pub fn mouse_captured(&self) -> bool {
+        self.app.captured
     }
 
     pub fn set_title(&self, title: &str) {

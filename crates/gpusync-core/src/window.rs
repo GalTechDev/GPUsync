@@ -73,6 +73,15 @@ impl Window {
         self.inner.set_title(title);
     }
 
+    /// Captures the mouse (locked, hidden; raw motion as `WindowEvent::MouseMotion`) or lets it go.
+    pub fn set_mouse_capture(&mut self, on: bool) {
+        self.inner.set_mouse_capture(on);
+    }
+
+    pub fn mouse_captured(&self) -> bool {
+        self.inner.mouse_captured()
+    }
+
     pub fn last_zero_copy(&self) -> bool {
         self.last_zero_copy
     }

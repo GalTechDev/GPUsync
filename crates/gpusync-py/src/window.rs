@@ -67,6 +67,16 @@ impl PyWindow {
         self.inner.set_title(title);
     }
 
+    /// Captures the mouse (locked, hidden; its motion comes as `mouse_motion` events with dx, dy) or lets it go.
+    fn set_mouse_capture(&mut self, on: bool) {
+        self.inner.set_mouse_capture(on);
+    }
+
+    #[getter]
+    fn mouse_captured(&self) -> bool {
+        self.inner.mouse_captured()
+    }
+
     #[getter]
     fn mouse_pos(&self) -> (f64, f64) {
         self.inner.mouse_pos()
@@ -127,6 +137,11 @@ impl PyWindow {
                     d.set_item("type", "mouse_move")?;
                     d.set_item("x", x)?;
                     d.set_item("y", y)?;
+                    d.set_item("dx", dx)?;
+                    d.set_item("dy", dy)?;
+                }
+                WindowEvent::MouseMotion { dx, dy } => {
+                    d.set_item("type", "mouse_motion")?;
                     d.set_item("dx", dx)?;
                     d.set_item("dy", dy)?;
                 }

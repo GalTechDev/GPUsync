@@ -83,6 +83,15 @@ class Window:
     def set_title(self, title: str) -> None:
         self._win.set_title(str(title))
 
+    def set_mouse_capture(self, on: bool) -> None:
+        """Captures the mouse (locked in place and hidden, its raw motion coming as `mouse_motion` events with `dx`,
+        `dy`) for first-person controls, or lets it go."""
+        self._win.set_mouse_capture(bool(on))
+
+    @property
+    def mouse_captured(self) -> bool:
+        return bool(self._win.mouse_captured)
+
     @property
     def mouse_pos(self) -> tuple[float, float]:
         return self._win.mouse_pos
