@@ -96,14 +96,19 @@ def obj_clear(cells: gs.i32["nc"], hdr: gs.i32["c8"], objs: gs.Out[gs.i32["no"]]
 def obj_tufts(
     tfoot: gs.i32["n"],
     tmat: gs.i32["n"],
+    state: gs.f32["n2"],
     hdr: gs.i32["c8"],
-    prm: gs.f32["c8"],
+    prm: gs.f32["c16"],
     objs: gs.Out[gs.i32["no"]],
+    nstate: gs.Out[gs.f32["n2"]],
 ):
-    """Pose of each tuft this frame and its place in the cells. A tuft tilts as one rigid block around the middle of
-    its foot, downwind, more in the gusts (its foot dips into the ground on the side it leans); away from the camera
-    the tilt fades out (beyond, the plants of the grid stand still). `prm`: 0 time (s), 1-2 wind (m/s), 3 voxel size
-    (m), 4-5 camera (m), 6 distance (m) where the tilt is gone."""
+    """Pose of each tuft this frame and its place in the cells. A tuft is a damped spring: the wind pushes it toward a
+    tilt (more in the gusts), it gets there with its inertia and swings back past upright when the gust drops, each
+    at its own pace (tall tufts slower). It tilts as one rigid block around the middle of its foot, downwind (its foot
+    dips into the ground on the side it leans); away from the camera the tilt fades out (beyond, the plants of the
+    grid stand still). `state`: tilt and its rate (rad, rad/s) of each column last frame, `nstate` this frame's.
+    `prm`: 0 time (s), 1-2 wind (m/s), 3 voxel size (m), 4-5 camera (m), 6 distance (m) where the tilt is gone,
+    7 time step (s), 8-9 how far (columns) the window moved since `state`, 10 state usable (1)."""
     q = gs.index()
     w = hdr[0]
     nc = hdr[1]
@@ -116,6 +121,8 @@ def obj_tufts(
     foot = fh & 65535
     gs.write(objs, r + 14, hgt)
     gs.write(objs, r + 16, foot)
+    th = 0.0
+    om = 0.0
     if hgt > 0:
         vs = prm[3]
         wsp = gs.sqrt(prm[1] * prm[1] + prm[2] * prm[2]) + 1e-3
@@ -125,17 +132,38 @@ def obj_tufts(
         qy = hdr[4] + j
         gx = (float(qx) + 0.5) * vs
         gy = (float(qy) + 0.5) * vs
-        # Gusts: bands of wind running downwind; each tuft its own phase of flutter
+        # Gusts: bands of wind running downwind
         along = gx * wux + gy * wuy - prm[0] * (1.5 + 0.6 * wsp)
         across = -gx * wuy + gy * wux
         gust = gs.sin(along * 0.9 + gs.sin(across * 0.37) * 1.7) * 0.6 + 0.4 * gs.sin(along * 2.3 - across * 0.8 + prm[0] * 1.3)
         hq = gs.u32(qx) * gs.u32(73856093) ^ gs.u32(qy) * gs.u32(19349663)
         hq = (hq ^ (hq >> gs.u32(13))) * gs.u32(1274126177)
         ph = float((hq >> gs.u32(8)) & gs.u32(255)) * 0.0245
+        rnd = float((hq >> gs.u32(16)) & gs.u32(255)) / 255.0
+        # Where the wind pushes it: a steady lean, more in a gust (smooth, never below the lean), a slight flutter
         amp = 0.12 + 0.3 * gs.min(wsp / 10.0, 1.0)
-        ang = amp * (0.3 + 0.7 * gs.max(gust, 0.0)) + 0.07 * gs.sin(prm[0] * 3.5 + ph)
+        push = gs.log(1.0 + gs.exp(4.0 * gust)) * 0.25
+        target = amp * (0.3 + 0.7 * gs.min(push, 1.2)) + 0.03 * gs.sin(prm[0] * 3.1 + ph)
         if (tmat[q] & 255) == 46:
-            ang = ang * 0.4
+            target = target * 0.4
+        # Its spring: about 1.5 Hz for a tuft of three voxels, slower when taller; under-damped (it swings back)
+        wn = 9.5 * gs.sqrt(3.0 / float(hgt)) * (0.85 + 0.3 * rnd)
+        zeta = 0.3
+        # Last frame's state, from where this column was in the window then
+        pi_ = i + int(prm[8])
+        pj = j + int(prm[9])
+        th = target
+        om = 0.0
+        if prm[10] > 0.5 and pi_ >= 0 and pj >= 0 and pi_ < w and pj < w:
+            th = state[2 * (pj * w + pi_)]
+            om = state[2 * (pj * w + pi_) + 1]
+            # Four steps of semi-implicit Euler within the frame
+            hs = gs.min(prm[7], 0.1) * 0.25
+            for sub in range(4):
+                om += (wn * wn * (target - th) - 2.0 * zeta * wn * om) * hs
+                th += om * hs
+            th = gs.min(gs.max(th, -0.7), 0.7)
+        ang = th
         ang = gs.min(gs.max(ang, -0.6), 0.6)
         if float(hgt) * gs.sin(gs.abs(ang)) > 1.5:
             sl = 1.5 / float(hgt)
@@ -214,3 +242,5 @@ def obj_tufts(
                     gs.write(objs, cb + 3 + slot, q)
                 gs.atomic_min(objs, cb + 1, zlo)
                 gs.atomic_max(objs, cb + 2, zhi)
+    gs.write(nstate, 2 * q, th)
+    gs.write(nstate, 2 * q + 1, om)
