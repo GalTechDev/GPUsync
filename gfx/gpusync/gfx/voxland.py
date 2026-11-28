@@ -65,3 +65,27 @@ class VoxelLandscape:
         self.ring.sea_footprint = self.footprint
         r2, g2, b2, _, dist2 = self.ring.render(sky, rcam, width, height, gi=False, **kw2)
         return vox_merge(r, g, b, cell, dist, r2, g2, b2, dist2, device=self.device)
+
+    def probe(self, origin, shape) -> np.ndarray:
+        """Materials of a block of voxels `(z, y, x)` from voxel `origin`, in the detailed world's voxels: the detailed
+        world inside its footprint, the ring's (coarser) voxels outside it. For collisions beyond the edge."""
+        w = self.world
+        block = w.probe(origin, shape)
+        o = np.asarray(origin)
+        n = np.array([w.config.nx, w.config.ny])
+        zz, yy, xx = np.indices(shape)
+        gx, gy = xx + o[0], yy + o[1]
+        out = (gx < 0) | (gy < 0) | (gx >= n[0]) | (gy >= n[1])
+        if not out.any():
+            return block
+        vs, rvs = w.config.voxel, self.ring.config.voxel
+        # Centres of the cells in the ring's voxels
+        cx = np.floor(((gx + 0.5) * vs + self.shift[0]) / rvs).astype(int)
+        cy = np.floor(((gy + 0.5) * vs + self.shift[1]) / rvs).astype(int)
+        cz = np.floor(((zz + o[2] + 0.5) * vs) / rvs).astype(int)
+        lo = np.array([cx[out].min(), cy[out].min(), cz[out].min()])
+        hi = np.array([cx[out].max(), cy[out].max(), cz[out].max()]) + 1
+        rb = self.ring.probe(lo, tuple((hi - lo)[::-1]))
+        block = block.copy()
+        block[out] = rb[cz[out] - lo[2], cy[out] - lo[1], cx[out] - lo[0]]
+        return block
