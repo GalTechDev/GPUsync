@@ -530,18 +530,20 @@ def vox_render(
                                         lean = sway_amp * (0.3 + 0.7 * gs.max(gust_, 0.0)) + 0.05 * gs.sin(prm[32] * 3.5 + ph_)
                                         if mq_ == 46:
                                             lean = lean * 0.3
-                                        # The top of a tuft leans the most (to about half a voxel)
-                                        w_ = (lvl + 1.0) / 3.0
-                                        sh_x = gs.min(gs.max(lean * w_ * wux, -0.5), 0.5)
-                                        sh_y = gs.min(gs.max(lean * w_ * wuy, -0.5), 0.5)
-                                        # The cube's span in this cell's frame
-                                        x0_ = float(qx_ - cx) + sh_x
-                                        y0_ = float(qy_ - cy) + sh_y
                                         for ss in range(6):
                                             if hit_c == 0:
                                                 ts_ = t + (te_ - t) * (float(ss) + 0.5) / 6.0
                                                 lx_ = ox + dx * ts_ - float(cx)
                                                 ly_ = oy + dy * ts_ - float(cy)
+                                                lzs = gs.min(gs.max(oz + dz * ts_ - float(cz), 0.0), 1.0)
+                                                # Bent, not slid: the cube is sheared, its offset growing with the height
+                                                # in the tuft (the foot stays, the top of three voxels leans ~0.9)
+                                                hh_ = (lvl + lzs) / 3.0
+                                                bend_ = lean * 1.6 * hh_ * hh_
+                                                sh_x = gs.min(gs.max(bend_ * wux, -0.95), 0.95)
+                                                sh_y = gs.min(gs.max(bend_ * wuy, -0.95), 0.95)
+                                                x0_ = float(qx_ - cx) + sh_x
+                                                y0_ = float(qy_ - cy) + sh_y
                                                 if lx_ >= x0_ and lx_ < x0_ + 1.0 and ly_ >= y0_ and ly_ < y0_ + 1.0:
                                                     hit_c = 1
                                                     hit_s = ts_
