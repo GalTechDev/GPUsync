@@ -49,6 +49,7 @@ class VoxelWater:
         self.spring_rate = 0.08  # m³/s of each spring (a brook)
         self.reground = 2  # frames between two searches of the ground (water entering hollows)
         self.tide = 0.0  # sea level offset at the edges of the world (m): the tide, set by the weather
+        self.waves = 1.0  # the sea's swell and its breakers on the shores (0: calm; the weather may raise it)
         dev, shape = self.device, self.shape
         zero = np.zeros(shape, np.float32)
         if ground is not None:
@@ -128,6 +129,19 @@ class VoxelWater:
             self.h = vw_displace(self.h, self.ground, new, device=self.device)
         self.ground = new
         self._surface = None
+        self._shore = None
+
+    def shore(self):
+        """The depth of the sea (m, up to 4) smoothed over 3 m: the waves of the shore run along it (the steps of the
+        voxels of the bottom would break their crests into dashes). Made again when the ground changes."""
+        if getattr(self, "_shore", None) is None:
+            d = np.clip(self.world.sea_local + self.tide - self.ground.numpy(), 0.0, 4.0).astype(np.float64)
+            for axis in (0, 1, 0, 1):
+                r = 15
+                c = np.cumsum(np.pad(d, [(r + 1, r) if a == axis else (0, 0) for a in range(2)], mode="edge"), axis=axis)
+                d = (np.take(c, range(2 * r + 1, c.shape[axis]), axis=axis) - np.take(c, range(0, c.shape[axis] - 2 * r - 1), axis=axis)) / (2 * r + 1)
+            self._shore = upload_f32(d.astype(np.float32), device=self.device)
+        return self._shore
 
     @property
     def volume(self) -> float:
@@ -243,6 +257,7 @@ class VoxelWater:
         prm[24], prm[25], prm[26], prm[27], prm[28] = self.ripples, 400.0, self.caustics, self.foam, 1.0
         prm[29] = 8.0  # flames: a little brighter than a white surface in full sun
         # The open sea beyond the layer (the coarse ring around has none of its own)
+        prm[38] = self.waves
         prm[36], prm[37] = self.world.sea_local + self.tide, 1.0 if self.world.landscape is not None else 0.0
         prm[30] = self.reflections
         light = self.world.light
@@ -254,4 +269,5 @@ class VoxelWater:
                 self._no_ls = upload_f32(np.ones((1, 1, 1), np.float32), device=dev)
             ls = self._no_ls
         prm[31] = self.raindrops
-        return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), ls, device=dev)
+        return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), ls,
+                         self.shore(), device=dev)  # fmt: skip

@@ -509,6 +509,7 @@ def vw_render(
     cam: gs.f32["c16"],
     prm: gs.f32["c48"],
     ls: gs.f32["lz", "ly", "lx"],
+    sea_d: gs.f32["ny", "nx"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"]):
     """The image with the water: radiance (RGB) and distance (m) of what each pixel sees first.
 
@@ -521,7 +522,7 @@ def vw_render(
     15-17 night sky, 18-20 extinction of the water (1/m, RGB), 21-23 albedo of the water body (scattering), 24 ripple
     strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames, 30 weight of the reflections of the terrain (screen space), 31 rain on the surface (rings, 0 to 1), 32-34 first cell of
     the light volume `ls` (sky openness), 35 its cell size (m; 0: none): in a tunnel or a cave the surface mirrors
-    no sky and gets no sun; 36 sea level (m), 37 open sea beyond the grid (1)."""
+    no sky and gets no sun; 36 sea level (m), 37 open sea beyond the grid (1), 38 waves of the sea (0: calm; 1: a swell, breakers on its shores)."""
     py, px = gs.index()
     hh = r.shape[0]
     ww = r.shape[1]
@@ -692,6 +693,7 @@ def vw_render(
     sky_rr = 0.0
     sky_rg = 0.0
     sky_rb = 0.0
+    surf = 0.0
     # Beyond the grid of the layer: the open sea at its level (`prm[36]`), the same water (no current, no foam of
     # the layer): the coarse land around has no sea of its own
     open_sea = 0
@@ -790,8 +792,36 @@ def vw_render(
                     rgx += ring * ddx / dd
                     rgy += ring * ddy / dd
             fade = prm[24] * gs.min(wdepth / 0.05, 1.0)
-            nrm_x = -(gsx + rgx * fade)
-            nrm_y = -(gsy + rgy * fade)
+            # The sea (its surface at the sea level; not the lakes): a long swell offshore, and near the shore waves
+            # running in along the lines of equal depth (the bottom slows them), steeper and breaking in the shallows
+            wvx_ = 0.0
+            wvy_ = 0.0
+            if gs.abs(hz - prm[36]) < 0.15 and prm[38] > 0.0:
+                sw_ph = (hx * 0.55 + hy * 0.22) * 0.9 - prm[3] * 1.1
+                sw_a = 0.035 * prm[38] * gs.min(wdepth / 3.0, 1.0)
+                wvx_ = sw_a * 0.55 * 0.9 * gs.cos(sw_ph)
+                wvy_ = sw_a * 0.22 * 0.9 * gs.cos(sw_ph)
+                # (`sea_d`: the depth of the sea smoothed over a few metres: the waves follow it, not the steps of
+                # the voxels of the bottom)
+                sdep = (sea_d[bv0, bu0] * (1.0 - bfu) + sea_d[bv0, bu0 + 1] * bfu) * (1.0 - bfv) + (sea_d[bv0 + 1, bu0] * (1.0 - bfu) + sea_d[bv0 + 1, bu0 + 1] * bfu) * bfv
+                if open_sea == 0 and sdep < 4.0 and sdep > 0.0:
+                    gdx_ = ((sea_d[bv0, bu0 + 1] - sea_d[bv0, bu0]) * (1.0 - bfv) + (sea_d[bv0 + 1, bu0 + 1] - sea_d[bv0 + 1, bu0]) * bfv) / l
+                    gdy_ = ((sea_d[bv0 + 1, bu0] - sea_d[bv0, bu0]) * (1.0 - bfu) + (sea_d[bv0 + 1, bu0 + 1] - sea_d[bv0, bu0 + 1]) * bfu) / l
+                    gl_ = gs.sqrt(gdx_ * gdx_ + gdy_ * gdy_)
+                    if gl_ > 1e-4:
+                        # Phase in distance from the shore (depth over slope): crests 8 m apart, running in at 2 m/s
+                        sh_ph = sdep / gs.max(gl_, 0.012) * 0.785 + prm[3] * 1.6
+                        # Where the bottom rises toward a beach (a flat lagoon stays calm)
+                        rise = gs.min(gs.max((gl_ - 0.015) / 0.05, 0.0), 1.0)
+                        sh_a = 0.12 * prm[38] * gs.min(sdep / 1.2, 1.0) * gs.min((4.0 - sdep) / 1.5, 1.0) * rise
+                        # Slope of the wave along the depth's gradient (its height: sh_a sin(phase))
+                        wvx_ += sh_a * 0.785 * gs.cos(sh_ph) * gdx_ / gl_
+                        wvy_ += sh_a * 0.785 * gs.cos(sh_ph) * gdy_ / gl_
+                        # Breaking crests in the shallows
+                        crest = gs.min(gs.max((gs.sin(sh_ph) - 0.86) / 0.14, 0.0), 1.0)
+                        surf = crest * rise * gs.min(gs.max((1.4 - sdep) / 0.9, 0.0), 1.0) * gs.min(wdepth / 0.06, 1.0)
+            nrm_x = -(gsx + rgx * fade + wvx_)
+            nrm_y = -(gsy + rgy * fade + wvy_)
             nn = gs.sqrt(nrm_x * nrm_x + nrm_y * nrm_y + 1.0)
             nrm_x = nrm_x / nn
             nrm_y = nrm_y / nn
@@ -1044,6 +1074,8 @@ def vw_render(
                 foam = gs.min(gs.max((gs.max(shore, rush) * 1.2 - (1.0 - nsum) * 1.2), 0.0), 1.0) * 0.8 * prm[27]
                 # Not on a film of a few millimetres over the sand (speckled outlines)
                 foam = foam * gs.min(gs.max((wdepth - 0.01) / 0.03, 0.0), 1.0)
+                # The breaking waves of the sea on its shores
+                foam = gs.max(foam, gs.min(surf * (0.6 + 0.8 * nsum), 1.0) * prm[27])
                 light_r = (prm[7] * ndl + 3.14159265 * prm[10]) * 0.75 / 3.14159265
                 light_g = (prm[8] * ndl + 3.14159265 * prm[11]) * 0.75 / 3.14159265
                 light_b = (prm[9] * ndl + 3.14159265 * prm[12]) * 0.75 / 3.14159265
