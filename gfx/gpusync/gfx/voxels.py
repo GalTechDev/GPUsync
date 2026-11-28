@@ -31,6 +31,7 @@ class Material:
     name: str
     albedo: tuple[float, float, float]
     emission: float = 0.0
+    texture: tuple[float, float] = (0.0, 0.0)  # size of its patches (m) and how much they vary (0: plain)
     density: float = 2000.0
     hardness: float = 1.0
     granular: bool = False
@@ -51,30 +52,30 @@ class Material:
 # Material number = index (0 is air); 256 at most (one byte per voxel)
 MATERIALS: list[Material] = [
     Material("air", (0.0, 0.0, 0.0), density=1.2, hardness=0.0),
-    Material("grass", (0.09, 0.17, 0.05), density=1400.0, hardness=0.4, span=6),
-    Material("dirt", (0.20, 0.14, 0.09), density=1500.0, hardness=0.4, span=6),
-    Material("stone", (0.36, 0.36, 0.38), density=2600.0, hardness=1.5, span=30),
-    Material("sand", (0.46, 0.40, 0.29), density=1600.0, hardness=0.3, granular=True),
-    Material("snow", (0.82, 0.85, 0.90), density=300.0, hardness=0.1, granular=True),
-    Material("wood", (0.13, 0.09, 0.06), density=700.0, hardness=0.8, span=60, burns="burning wood", ashes="charcoal"),
-    Material("leaves", (0.06, 0.14, 0.04), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
+    Material("grass", (0.09, 0.17, 0.05), texture=(1.6, 0.5), density=1400.0, hardness=0.4, span=6),
+    Material("dirt", (0.20, 0.14, 0.09), texture=(0.5, 0.3), density=1500.0, hardness=0.4, span=6),
+    Material("stone", (0.36, 0.36, 0.38), texture=(0.8, 0.35), density=2600.0, hardness=1.5, span=30),
+    Material("sand", (0.46, 0.40, 0.29), texture=(0.9, 0.25), density=1600.0, hardness=0.3, granular=True),
+    Material("snow", (0.82, 0.85, 0.90), texture=(1.5, 0.06), density=300.0, hardness=0.1, granular=True),
+    Material("wood", (0.13, 0.09, 0.06), texture=(0.15, 0.3), density=700.0, hardness=0.8, span=60, burns="burning wood", ashes="charcoal"),
+    Material("leaves", (0.06, 0.14, 0.04), texture=(0.6, 0.45), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
     Material("brick", (0.50, 0.19, 0.14), density=1900.0, hardness=1.2, span=30),
-    Material("gravel", (0.42, 0.40, 0.37), density=1800.0, hardness=0.4, granular=True),
-    Material("clay", (0.52, 0.44, 0.38), density=1800.0, hardness=0.5, span=8),
+    Material("gravel", (0.42, 0.40, 0.37), texture=(0.12, 0.45), density=1800.0, hardness=0.4, granular=True),
+    Material("clay", (0.52, 0.44, 0.38), texture=(0.7, 0.2), density=1800.0, hardness=0.5, span=8),
     Material("coal ore", (0.16, 0.16, 0.17), density=2200.0, hardness=1.6, span=30),
     Material("iron ore", (0.47, 0.36, 0.30), density=3500.0, hardness=1.8, span=30),
     Material("gold ore", (0.68, 0.55, 0.22), density=4000.0, hardness=1.8, span=30),
-    Material("granite", (0.48, 0.42, 0.40), density=2700.0, hardness=2.0, span=40),
-    Material("basalt", (0.18, 0.18, 0.19), density=2900.0, hardness=2.0, span=40),
+    Material("granite", (0.48, 0.42, 0.40), texture=(0.15, 0.4), density=2700.0, hardness=2.0, span=40),
+    Material("basalt", (0.18, 0.18, 0.19), texture=(0.6, 0.3), density=2900.0, hardness=2.0, span=40),
     Material("glass", (0.70, 0.86, 0.84), density=2500.0, hardness=0.3, transparent=True, span=15),
     Material("lamp", (0.95, 0.85, 0.60), emission=0.8, density=2000.0, hardness=0.3, span=10),
     Material("lava", (0.80, 0.25, 0.05), emission=2.0, density=3100.0, hardness=0.0, span=4),
-    Material("planks", (0.48, 0.34, 0.20), density=600.0, hardness=0.6, span=40, burns="burning wood", ashes="charcoal"),
-    Material("cobblestone", (0.33, 0.33, 0.34), density=2400.0, hardness=1.3, span=30),
+    Material("planks", (0.48, 0.34, 0.20), texture=(0.2, 0.25), density=600.0, hardness=0.6, span=40, burns="burning wood", ashes="charcoal"),
+    Material("cobblestone", (0.33, 0.33, 0.34), texture=(0.25, 0.45), density=2400.0, hardness=1.3, span=30),
     Material("ice", (0.70, 0.80, 0.90), density=917.0, hardness=0.6, transparent=True, span=15),
-    Material("pine needles", (0.04, 0.10, 0.05), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
-    Material("dry grass", (0.26, 0.24, 0.10), density=1400.0, hardness=0.4, span=6, burns="burning grass", ashes="ash"),
-    Material("moss", (0.15, 0.30, 0.10), density=1200.0, hardness=0.3, span=6),
+    Material("pine needles", (0.04, 0.10, 0.05), texture=(0.5, 0.3), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
+    Material("dry grass", (0.26, 0.24, 0.10), texture=(1.0, 0.35), density=1400.0, hardness=0.4, span=6, burns="burning grass", ashes="ash"),
+    Material("moss", (0.15, 0.30, 0.10), texture=(0.4, 0.4), density=1200.0, hardness=0.3, span=6),
     Material("ash", (0.20, 0.19, 0.18), density=500.0, hardness=0.05, granular=True),
     Material("charcoal", (0.035, 0.03, 0.03), density=400.0, hardness=0.3, span=15),
     Material("burning wood", (0.10, 0.03, 0.01), emission=1.6, density=600.0, hardness=0.3, span=40, ashes="charcoal"),
@@ -506,6 +507,7 @@ def palette() -> np.ndarray:
     for i, m in enumerate(MATERIALS):
         p[i, :3], p[i, 3], p[i, 4] = m.albedo, m.emission, float(m.transparent)
         p[i, 5] = 0.0 if i == 0 else 0.1 if m.transparent else 0.6 if "leaves" in m.name or "needles" in m.name else 1.0
+        p[i, 6], p[i, 7] = (max(m.texture[0], 1e-3), m.texture[1])
     return p
 
 

@@ -685,6 +685,51 @@ def vox_render(
         alb_r = palette[hit_m, 0] * jitter
         alb_g = palette[hit_m, 1] * jitter
         alb_b = palette[hit_m, 2] * jitter
+        # Texture of the material, in metres of the world (the same at any voxel size): value noise of two octaves
+        # at the scale `palette[m, 6]`, its strength `palette[m, 7]`, a hue shift by kind
+        if palette[hit_m, 7] > 0.0:
+            tsc = palette[hit_m, 6]
+            wpx = (float(hx) + 0.5) * vs / tsc
+            wpy = (float(hy) + 0.5) * vs / tsc
+            wpz = (float(hz) + 0.5) * vs / tsc
+            # Stone and rock: strata, flattened along z
+            if hit_m == 3 or hit_m == 14 or hit_m == 15 or hit_m == 20:
+                wpz = wpz * 3.0
+                wpx = wpx * 0.5
+                wpy = wpy * 0.5
+            tex = 0.0
+            tamp = 0.62
+            for to in range(2):
+                tix = int(gs.floor(wpx))
+                tiy = int(gs.floor(wpy))
+                tiz = int(gs.floor(wpz))
+                tfx = wpx - float(tix)
+                tfy = wpy - float(tiy)
+                tfz = wpz - float(tiz)
+                tfx = tfx * tfx * (3.0 - 2.0 * tfx)
+                tfy = tfy * tfy * (3.0 - 2.0 * tfy)
+                tfz = tfz * tfz * (3.0 - 2.0 * tfz)
+                tacc = 0.0
+                for tc in range(8):
+                    th = gs.u32(tix + tc % 2) * gs.u32(73856093) ^ gs.u32(tiy + (tc // 2) % 2) * gs.u32(19349663) ^ gs.u32(tiz + tc // 4) * gs.u32(83492791) ^ gs.u32(hit_m * 977 + to * 131)
+                    th = (th ^ (th >> gs.u32(13))) * gs.u32(1274126177)
+                    tval = float((th >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                    tw_ = (tfx if tc % 2 == 1 else 1.0 - tfx) * (tfy if (tc // 2) % 2 == 1 else 1.0 - tfy) * (tfz if tc // 4 == 1 else 1.0 - tfz)
+                    tacc += tval * tw_
+                tex += tamp * tacc
+                wpx = wpx * 2.7 + 5.3
+                wpy = wpy * 2.7 - 2.1
+                wpz = wpz * 2.7 + 1.7
+                tamp = tamp * 0.38
+            tex = (tex / 0.855 - 0.5) * 2.0 * palette[hit_m, 7]
+            # Lighter and darker, and a little warmer where lighter (dry) and cooler where darker (damp)
+            alb_r = alb_r * (1.0 + tex * 1.1)
+            alb_g = alb_g * (1.0 + tex)
+            alb_b = alb_b * (1.0 + tex * 0.85)
+            # Grass: patches of yellower and darker grass
+            if hit_m == 1 or hit_m == 23:
+                alb_r = alb_r * (1.0 + tex * 0.9)
+                alb_b = alb_b * (1.0 - tex * 0.5)
         # Seasons: the leaves of each tree turn their own colour in autumn; grass dries
         if hit_m == 7 and prm[40] > 0.0:
             tree_cell = gs.max(int(3.2 / vs), 1)
