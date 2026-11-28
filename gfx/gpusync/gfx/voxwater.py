@@ -91,7 +91,10 @@ class VoxelWater:
         mv = np.array([dx, dy, 0.0, 0.0], np.float32)
         self.h = vox_move_map(self.h, np.array([dx, dy, 0.0, 1.0], np.float32), device=dev)
         self.sources = vox_move_map(self.sources, mv, device=dev)
-        self.ground = vox_move_map(self.ground, mv, device=dev)
+        # The ground of the cells that came in: searched down from the top of the world (from 0 m, the search from
+        # their level would stay there, and the sea would stand on it as a wall)
+        top = float(w.dims[2] * 8 * w.config.voxel)
+        self.ground = vox_move_map(self.ground, np.array([dx, dy, top, 0.0], np.float32), device=dev)
         self.ground_changed(displace=False)
         rl = getattr(w, "river_level", None)
         if rl is None:

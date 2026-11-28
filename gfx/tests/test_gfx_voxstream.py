@@ -40,3 +40,17 @@ def test_streamer_keeps_the_player_in_the_middle():
     walked = np.array(w.config.origin) + pos[:2] - start
     assert np.allclose(walked, (60.0, -30.0), atol=1e-6)
     assert (abs(pos[:2] - 12.8) < 6.4 + 0.11).all()
+
+
+def test_water_of_the_strips_that_come_in_lies_on_their_ground():
+    """The sea and rivers of a strip that came in lie on its ground (not a wall of sea standing on 0 m)."""
+    from gpusync.gfx.voxwater import VoxelWater
+
+    cfg = VoxelConfig(nx=512, ny=512, nz=384, origin=(-80.0, 360.0))  # a shore
+    w = VoxelWorld(cfg)
+    VoxelWater(w)
+    for _ in range(6):
+        w.shift(8, 0)
+    ref = VoxelWorld(replace(cfg, origin=w.config.origin))
+    VoxelWater(ref)
+    assert np.abs(w.water.h.numpy() - ref.water.h.numpy()).max() < 0.35
