@@ -25,16 +25,73 @@ def vw_ground(
     prm: gs.f32["c4"],
 ) -> gs.f32["ny", "nx"]:
     """Ground under the water (m): top of the highest voxel that stops water, below a reference height. `prm`: 0 voxel
-    size (m), 1 full (1: from the top of the world, at generation; 0: from the water level or the former ground, plus
-    the margin `prm[2]` (m): a bridge over a lake is not its bottom)."""
+    size (m), 1 full (1: from the top of the world, at generation; 0: from the highest water level or ground of the
+    cell and of its wet neighbours, plus the margin `prm[2]` (m)). Searched from the neighbours' water, the ground of a
+    cell under a roof is the floor of the hollow under it: water enters tunnels and caves open to it, one cell per
+    pass (and a bridge over a lake is not its bottom)."""
     j, i = gs.index()
+    ny = ground.shape[0]
+    nx = ground.shape[1]
     vs = prm[0]
     nzv = dims[2] * 8
     top = nzv
+    floor_near = 1e9
     if prm[1] < 0.5:
-        top = gs.min(int((ground[j, i] + depth[j, i] + prm[2]) / vs) + 1, nzv)
+        # A wet cell: its own level. A dry one: the highest level of its wet neighbours (its own former ground could
+        # be a roof over a hollow the water may enter), or its own ground when none is wet
+        ref = ground[j, i] + depth[j, i]
+        wet_near = -1e9
+        for n in range(9):
+            qi = gs.min(gs.max(i + n % 3 - 1, 0), nx - 1)
+            qj = gs.min(gs.max(j + n // 3 - 1, 0), ny - 1)
+            if depth[qj, qi] > prm[3]:
+                wet_near = gs.max(wet_near, ground[qj, qi] + depth[qj, qi])
+                floor_near = gs.min(floor_near, ground[qj, qi])
+        if depth[j, i] > prm[3]:
+            floor_near = gs.min(floor_near, ground[j, i])
+        if depth[j, i] <= prm[3] and wet_near > -1e8:
+            ref = wet_near
+        elif wet_near > ref:
+            ref = wet_near
+        top = gs.min(int((ref + prm[2]) / vs) + 1, nzv)
     z = top - 1
     found = 0
+    for it in range(600):
+        if z < 0 or found != 0:
+            break
+        b = ((z >> 3) * dims[1] + (j >> 3)) * dims[0] + (i >> 3)
+        v = index[b]
+        if v == -1:
+            z = (z >> 3) * 8 - 1
+        elif v <= -2:
+            m = -2 - v
+            if m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
+                found = 1
+            else:
+                z = (z >> 3) * 8 - 1
+        else:
+            word = mat[v * 128 + ((z & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
+            m = int((word >> gs.u32((z & 3) * 8)) & gs.u32(255))
+            if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 36):
+                found = 1
+            else:
+                z -= 1
+    # A dry cell beside water whose ground stays above that water's floor: is it open at that floor (a tunnel or a
+    # cave mouth under a roof, maybe under water)? Then its ground is the floor of that opening
+    if found != 0 and floor_near < 1e8 and float(z + 1) * vs > floor_near + 0.15:
+        zf = int((floor_near + 0.05) / vs)
+        if zf >= 0 and zf < nzv:
+            bf = ((zf >> 3) * dims[1] + (j >> 3)) * dims[0] + (i >> 3)
+            vf = index[bf]
+            mf = 0
+            if vf <= -2:
+                mf = -2 - vf
+            elif vf >= 0:
+                wf = mat[vf * 128 + ((zf & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
+                mf = int((wf >> gs.u32((zf & 3) * 8)) & gs.u32(255))
+            if mf == 0 or mf == WOOD or mf == LEAVES or mf == PINE or (mf >= 30 and mf <= 36):
+                z = zf
+                found = 0
     for it in range(600):
         if z < 0 or found != 0:
             break
@@ -451,6 +508,7 @@ def vw_render(
     sky: gs.f32["sr", "sc", "c3"],
     cam: gs.f32["c16"],
     prm: gs.f32["c48"],
+    ls: gs.f32["lz", "ly", "lx"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"]):
     """The image with the water: radiance (RGB) and distance (m) of what each pixel sees first.
 
@@ -461,7 +519,9 @@ def vw_render(
     the fast water; spray on top. `prm`: 0 cell size (m), 1 tile size (cells), 2 wet depth, 3 time (s), 4-6 direction of
     the main light, 7-9 its irradiance, 10-12 sky radiance from above, 13 haze distance, 14 scale of the sky table,
     15-17 night sky, 18-20 extinction of the water (1/m, RGB), 21-23 albedo of the water body (scattering), 24 ripple
-    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames, 30 weight of the reflections of the terrain (screen space), 31 rain on the surface (rings, 0 to 1)."""
+    strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames, 30 weight of the reflections of the terrain (screen space), 31 rain on the surface (rings, 0 to 1), 32-34 first cell of
+    the light volume `ls` (sky openness), 35 its cell size (m; 0: none): in a tunnel or a cave the surface mirrors
+    no sky and gets no sun."""
     py, px = gs.index()
     hh = r.shape[0]
     ww = r.shape[1]
@@ -762,11 +822,22 @@ def vw_render(
                 sky_rr = cr * prm[14] + prm[15]
                 sky_rg = cg * prm[14] + prm[16]
                 sky_rb = cb * prm[14] + prm[17]
+        # How open the surface is to the sky (light volume): a tunnel, a cave, a roof
+        openness = 1.0
+        if prm[35] > 0.0:
+            lu_ = int(gs.floor(hx / prm[35] - prm[32]))
+            lv_ = int(gs.floor(hy / prm[35] - prm[33]))
+            lw_ = int(gs.floor((hz + 0.15) / prm[35] - prm[34]))
+            if lu_ >= 0 and lv_ >= 0 and lw_ >= 0 and lu_ < ls.shape[2] and lv_ < ls.shape[1] and lw_ < ls.shape[0]:
+                openness = gs.min(ls[lw_, lv_, lu_], 1.0)
+        sky_rr = sky_rr * openness
+        sky_rg = sky_rg * openness
+        sky_rb = sky_rb * openness
         # Light inside the water body: sun and sky scattered by the water (its own colour, seen in the depths)
-        lz = gs.max(prm[6], 0.0)
-        e_r = prm[7] * lz + 3.14159265 * prm[10]
-        e_g = prm[8] * lz + 3.14159265 * prm[11]
-        e_b = prm[9] * lz + 3.14159265 * prm[12]
+        lz = gs.max(prm[6], 0.0) * openness
+        e_r = (prm[7] * lz + 3.14159265 * prm[10]) * openness
+        e_g = (prm[8] * lz + 3.14159265 * prm[11]) * openness
+        e_b = (prm[9] * lz + 3.14159265 * prm[12]) * openness
         deep_r = prm[21] * e_r / 3.14159265
         deep_g = prm[22] * e_g / 3.14159265
         deep_b = prm[23] * e_b / 3.14159265
@@ -905,7 +976,7 @@ def vw_render(
             ndh = gs.max((lhx * nrm_x + lhy * nrm_y + lhz * nrm_z) / lhn, 0.0)
             ndl = gs.max(prm[4] * nrm_x + prm[5] * nrm_y + prm[6] * nrm_z, 0.0)
             shine = 900.0 / (1.0 + tw / 30.0)
-            glint = (shine + 8.0) / 25.13274 * gs.pow(ndh, shine) * ndl * 0.25
+            glint = (shine + 8.0) / 25.13274 * gs.pow(ndh, shine) * ndl * 0.25 * openness
             col_r = body_r * (1.0 - fres) + (sky_rr + prm[7] * glint) * fres
             col_g = body_g * (1.0 - fres) + (sky_rg + prm[8] * glint) * fres
             col_b = body_b * (1.0 - fres) + (sky_rb + prm[9] * glint) * fres

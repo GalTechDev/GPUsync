@@ -59,6 +59,7 @@ class VoxelWeather:
         self.drops = drops
         self.follow_weather = None
         self.warp = 1.0  # game time runs `warp` times faster than usual (the water layer is stepped in real time)
+        self.tide = 0.3  # half range of the tide (m)
         shape = (world.config.ny, world.config.nx)
         zero = np.zeros(shape, np.float32)
         self.snow = upload_f32(zero, device=self.device)
@@ -155,6 +156,12 @@ class VoxelWeather:
     def _surfaces(self, game: float, dt: float) -> None:
         w = self.world
         water = w.water
+        # Tide: two highs a day (12 h 25 min), `tide` metres up and down around the sea level
+        self.game_time = getattr(self, "game_time", 0.0) + game
+        level = self.tide * np.sin(2.0 * np.pi * self.game_time / (12.42 * 3600.0))
+        w.tide = float(level)
+        if w.landscape is not None:
+            w.landscape.ring.tide = float(level)
         rain_ms = self.rain * 1e-3 / 3600.0  # m of water per game second
         sun = max(self.cycle.daylight, 0.0) * (1.0 - self.cover)
         snowfall = rain_ms * 10.0 if self.snowing else 0.0  # fresh snow: ten times the water
@@ -170,6 +177,7 @@ class VoxelWeather:
             depth = self._no_water
         self.snow, self.wet = wx_cover(self.snow, self.wet, depth, prm, device=self.device)
         if water is not None:
+            water.tide = w.tide
             liquid = 0.0 if self.snowing else rain_ms
             water.rain = liquid * self.cycle.speed
             water.infiltration = 6e-3 / 3600.0 * self.cycle.speed * self.warp

@@ -152,6 +152,7 @@ class VoxelWorld:
         self.weather = None  # a `VoxelWeather` (snow cover, wet ground, seasons), read by `render`
         self.gi = None  # a `VoxelGI` (bounced light traced and denoised), used by `render`
         self.far_enabled = True  # the far relief beyond the voxels (off when a `VoxelLandscape` ring takes over)
+        self.tide = 0.0  # the sea is this much above its level now (m)
         self.landscape = None
         self.time = 0.0  # seconds of play, for what flickers
         self.version = 0  # counts the changes of the voxels (caches compare it)
@@ -613,7 +614,7 @@ class VoxelWorld:
         prm[32], prm[33] = self.time, EMISSION
         prm[42], prm[43] = (0.5, 0.5) if jitter is None else jitter
         far = self.far_terrain()
-        prm[44:48] = (*far[2], self.config.sea_level)
+        prm[44:48] = (*far[2], self.config.sea_level + self.tide)
         if not self.far_enabled:
             prm[46] = 0.0
         fp = getattr(self, "sea_footprint", None)

@@ -46,6 +46,8 @@ class VoxelWater:
         # in; `raindrops` (0 to 1) draws the rings of the drops on the surface
         self.rain, self.infiltration, self.raindrops, self.evaporation = 0.0, 0.0, 0.0, 0.0
         self.spring_rate = 0.08  # m³/s of each spring (a brook)
+        self.reground = 2  # frames between two searches of the ground (water entering hollows)
+        self.tide = 0.0  # sea level offset at the edges of the world (m): the tide, set by the weather
         dev, shape = self.device, self.shape
         zero = np.zeros(shape, np.float32)
         if ground is not None:
@@ -76,16 +78,17 @@ class VoxelWater:
         world.water = self
 
     def _ground_prm(self, full: bool) -> np.ndarray:
-        return np.array([self.cell, 1.0 if full else 0.0, 0.3, 0.0], np.float32)
+        return np.array([self.cell, 1.0 if full else 0.0, 0.3, WET], np.float32)
 
     # ── Terrain ──
 
-    def ground_changed(self) -> None:
+    def ground_changed(self, displace: bool = True) -> None:
         """The voxels changed: recompute the ground under the water (it flows into new holes; blocks built in it push it
         away, the volume they take is removed)."""
         w = self.world
         new = vw_ground(self.ground, w.index, w.mat, w.dims, self.ground, self.h, self._ground_prm(full=False), device=self.device)
-        self.h = vw_displace(self.h, self.ground, new, device=self.device)
+        if displace:
+            self.h = vw_displace(self.h, self.ground, new, device=self.device)
         self.ground = new
         self._surface = None
 
@@ -144,7 +147,7 @@ class VoxelWater:
         n = max(1, int(math.ceil(dt / self.max_dt - 1e-6)))
         sub = dt / n
         prm = np.zeros(16, np.float32)
-        prm[:10] = (sub, 9.81, self.cell, self.damping, 1.0, WET, self.rain, self.infiltration, self.evaporation, self.world.config.sea_level)
+        prm[:10] = (sub, 9.81, self.cell, self.damping, 1.0, WET, self.rain, self.infiltration, self.evaporation, self.world.config.sea_level + self.tide)
         # Particles: they land (their volume goes into `dv`), then the new ones are put in
         pprm = np.array([dt, self.cell, w.config.voxel, 9.81, 0.4, WET, 0.0, 0.0], np.float32)
         srf = self.surface
@@ -163,6 +166,9 @@ class VoxelWater:
         self.time += dt
         self.frame += 1
         self._surface = None
+        # Now and then, the ground again: water creeps into hollows open to it (tunnels, caves) without an edit
+        if self.frame % self.reground == 0:
+            self.ground_changed(displace=False)
 
     @property
     def surface(self):
@@ -200,5 +206,13 @@ class VoxelWater:
         prm[24], prm[25], prm[26], prm[27], prm[28] = self.ripples, 400.0, self.caustics, self.foam, 1.0
         prm[29] = 8.0  # flames: a little brighter than a white surface in full sun
         prm[30] = self.reflections
+        light = self.world.light
+        if light is not None and light.planes is not None:
+            prm[32:35], prm[35] = light.origin, 4 * self.world.config.voxel
+            ls = light.planes[3]
+        else:
+            if getattr(self, "_no_ls", None) is None:
+                self._no_ls = upload_f32(np.ones((1, 1, 1), np.float32), device=dev)
+            ls = self._no_ls
         prm[31] = self.raindrops
-        return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), device=dev)
+        return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), ls, device=dev)

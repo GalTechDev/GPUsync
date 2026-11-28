@@ -97,3 +97,24 @@ def test_render_shows_water(world):
     centre = d2.numpy()[24, 32]
     assert abs(centre - 3.0) < 0.2, "the first thing seen is the surface, 3 m below"
     assert dist.numpy()[24, 32] > centre
+
+
+def test_water_enters_a_tunnel_open_to_it():
+    w = VoxelWorld(VoxelConfig(nx=128, ny=64, nz=64, trees=False, caves=0.0, sea_level=-10.0, base_height=2.0, hills=0.0,
+                               mountains=0.0, erosion=0, rivers=0))  # fmt: skip
+    water = VoxelWater(w, fill=False)
+    top = float(water.ground.numpy()[32, 64])
+    # A pool dug in the open (x 1-4 m), then a tunnel from it into the ground (x 4-10 m), roofed by 40 cm of soil
+    w.edit((2.5, 3.2, top - 0.75), (1.5, 1.0, 0.75), 0, shape="box")
+    w.edit((7.0, 3.2, top - 1.05), (3.0, 0.5, 0.45), 0, shape="box")
+    from gpusync.gfx.kernels.k3d import upload_f32
+
+    h = water.h.numpy()
+    g = water.ground.numpy()
+    pool = (np.arange(128)[None, :] * 0.1 < 4.0) & (g < top - 1.0)
+    h[pool] = (top - 0.4) - g[pool]
+    water.h = upload_f32(h.astype(np.float32))
+    for _ in range(1200):
+        water.step(1 / 60)
+    h = water.h.numpy()
+    assert h[32, 60] > 0.05, "the water reached 2 m into the tunnel, under its roof"
