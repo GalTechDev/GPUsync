@@ -93,7 +93,12 @@ def grow(species: Species, base: np.ndarray, rng: np.random.Generator, material:
             off = rng.normal(0.0, size * 0.55, 3)
             off[2] = abs(off[2]) * 0.4 + size * 0.15
             r = rng.uniform(*sp.tuft) * scale
-            tufts.append((*(p + off + d * size * 0.3), r, sp.flatten, sp.density, leaf, int(rng.integers(0, 2**30))))
+            # The twig stays inside the solid core of its tuft (no tuft floats beside its branch)
+            v = off + d * size * 0.3
+            reach = math.sqrt(v[0] ** 2 + v[1] ** 2 + (v[2] / max(sp.flatten, 0.3)) ** 2)
+            if reach > 0.4 * r:
+                v = v * (0.4 * r / reach)
+            tufts.append((*(p + v), r, sp.flatten, sp.density, leaf, int(rng.integers(0, 2**30))))
 
     def branch(p: np.ndarray, d: np.ndarray, length: float, radius: float, level: int) -> None:
         # A branch in 3 bending segments

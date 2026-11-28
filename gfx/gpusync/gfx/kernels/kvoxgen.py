@@ -573,8 +573,10 @@ def vox_stamp_tufts(
     tufts: gs.f32["n", "c8"], index: gs.i32["nb"], dims: gs.i32["c3"], prm: gs.f32["c4"], mat: gs.Out[gs.u32["words"]]
 ):
     """Tufts of leaves into the air (never over ground or bark): `tufts` (x, y, z, radius in voxels, vertical
-    flattening, density, material, seed), one thread per tuft. Inside, leaves gather in clumps of `prm[0]` voxels with
-    holes between, thinner toward the edge. All tufts of a call have the same material (no mixed bytes)."""
+    flattening, density, material, seed), one thread per tuft. A tuft is a lumpy blob, star-shaped around its centre
+    (how far it reaches depends on the direction only, from a few waves of the seed): every leaf sees the centre
+    through leaves, so no piece of a tuft floats apart. Lower density, deeper lumps. All tufts of a call have the same
+    material (no mixed bytes). `prm` is unused (kept for the call)."""
     t = gs.index()
     cx = tufts[t, 0]
     cy = tufts[t, 1]
@@ -587,7 +589,13 @@ def vox_stamp_tufts(
     x0 = int(gs.floor(cx)) - n // 2
     y0 = int(gs.floor(cy)) - n // 2
     z0 = int(gs.floor(cz)) - n // 2
-    cl = gs.max(int(prm[0]), 1)
+    # Waves of the reach over the directions: three random directions and phases from the seed
+    hs = (sd ^ (sd >> gs.u32(15))) * gs.u32(2246822519)
+    wv = gs.local(gs.f32, 12)
+    for q in range(12):
+        hs = (hs ^ (hs >> gs.u32(13))) * gs.u32(3266489917) + gs.u32(q * 7919)
+        wv[q] = float((hs >> gs.u32(8)) & gs.u32(65535)) / 65535.0 * 2.0 - 1.0
+    depth = 0.25 + 0.4 * (1.0 - gs.min(tufts[t, 5], 1.0))
     for k in range(9261):
         if k >= n * n * n:
             break
@@ -599,14 +607,15 @@ def vox_stamp_tufts(
         ez = (float(z) + 0.5 - cz) / (r * fl)
         e = ex * ex + ey * ey + ez * ez
         if e < 1.0 and x >= 0 and y >= 0 and z >= 0 and x < dims[0] * 8 and y < dims[1] * 8 and z < dims[2] * 8:
-            hc = gs.u32(x // cl) * gs.u32(73856093) ^ gs.u32(y // cl) * gs.u32(19349663) ^ gs.u32(z // cl) * gs.u32(83492791) ^ sd
-            hc = (hc ^ (hc >> gs.u32(13))) * gs.u32(1274126177)
-            clump = float((hc >> gs.u32(8)) & gs.u32(255)) / 255.0
-            hv = gs.u32(x) * gs.u32(2654435761) ^ gs.u32(y) * gs.u32(2246822519) ^ gs.u32(z) * gs.u32(3266489917)
-            hv = (hv ^ (hv >> gs.u32(15))) * gs.u32(2246822519)
-            fine = float(hv & gs.u32(255)) / 255.0
-            keep = tufts[t, 5] * (1.0 - 0.55 * e)
-            if clump < keep + 0.15 and fine < 0.6 + 0.4 * keep:
+            el = gs.sqrt(e) + 1e-6
+            ux = ex / el
+            uy = ey / el
+            uz = ez / el
+            wave = 0.0
+            for q in range(3):
+                wave += gs.sin((wv[q * 4] * ux + wv[q * 4 + 1] * uy + wv[q * 4 + 2] * uz) * (2.5 + 2.0 * float(q)) + wv[q * 4 + 3] * 3.14159) / (1.0 + float(q))
+            reach = 1.0 - depth * (0.5 + 0.35 * wave)
+            if el < reach or el < 0.45:
                 slot = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)]
                 if slot >= 0:
                     w = slot * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
@@ -624,7 +633,7 @@ def vox_stamp_segments(
 ):
     """Bark: tapered capsules `segs` (x0, y0, z0, x1, y1, z1, r0, r1 in voxels, material), one thread per segment,
     written over air, leaves and plants (not over the ground: roots go into it unseen). A branch thinner than
-    `prm[0]` voxels is skipped (coarse worlds), thinner than half a voxel drawn half a voxel thick. All segments of a
+    `prm[0]` voxels is skipped (coarse worlds); one thinner than a voxel is the line of voxels it crosses, face to face. All segments of a
     call have the same material."""
     s = gs.index()
     ax = segs[s, 0]
@@ -636,7 +645,51 @@ def vox_stamp_segments(
     ra = segs[s, 6]
     rb = segs[s, 7]
     m = int(segs[s, 8])
-    if gs.max(ra, rb) >= prm[0]:
+    if gs.max(ra, rb) >= prm[0] and gs.max(ra, rb) < 0.87:
+        # A twig thinner than a voxel: the voxels the line crosses, one after the other through their faces (a
+        # sphere test would leave gaps and corner-only contacts along a diagonal)
+        gx = int(gs.floor(ax))
+        gy = int(gs.floor(ay))
+        gz = int(gs.floor(az))
+        ex = int(gs.floor(bx))
+        ey = int(gs.floor(by))
+        ez = int(gs.floor(bz))
+        ddx = bx - ax
+        ddy = by - ay
+        ddz = bz - az
+        stx = 1 if ddx > 0.0 else -1
+        sty = 1 if ddy > 0.0 else -1
+        stz = 1 if ddz > 0.0 else -1
+        tmx = (float(gx + (1 if stx > 0 else 0)) - ax) / ddx if gs.abs(ddx) > 1e-7 else 1e30
+        tmy = (float(gy + (1 if sty > 0 else 0)) - ay) / ddy if gs.abs(ddy) > 1e-7 else 1e30
+        tmz = (float(gz + (1 if stz > 0 else 0)) - az) / ddz if gs.abs(ddz) > 1e-7 else 1e30
+        tdx = 1.0 / gs.max(gs.abs(ddx), 1e-7)
+        tdy = 1.0 / gs.max(gs.abs(ddy), 1e-7)
+        tdz = 1.0 / gs.max(gs.abs(ddz), 1e-7)
+        for k in range(512):
+            if gx >= 0 and gy >= 0 and gz >= 0 and gx < dims[0] * 8 and gy < dims[1] * 8 and gz < dims[2] * 8:
+                slot_t = index[((gz >> 3) * dims[1] + (gy >> 3)) * dims[0] + (gx >> 3)]
+                if slot_t >= 0:
+                    w_t = slot_t * 128 + ((gz & 7) >> 2) * 64 + (gy & 7) * 8 + (gx & 7)
+                    old_t = gs.atomic_or(mat, w_t, gs.u32(0))
+                    cur_t = int((old_t >> gs.u32((gz & 3) * 8)) & gs.u32(255))
+                    if cur_t == 0 or cur_t == 6 or cur_t == 7 or cur_t == 22 or (cur_t >= 30 and cur_t <= 46) or cur_t >= 48:
+                        gs.atomic_and(mat, w_t, ~(gs.u32(255) << gs.u32((gz & 3) * 8)))
+                        gs.atomic_or(mat, w_t, gs.u32(m) << gs.u32((gz & 3) * 8))
+            if gx == ex and gy == ey and gz == ez:
+                break
+            if tmx > 1.0 and tmy > 1.0 and tmz > 1.0:
+                break
+            if tmx < tmy and tmx < tmz:
+                tmx += tdx
+                gx += stx
+            elif tmy < tmz:
+                tmy += tdy
+                gy += sty
+            else:
+                tmz += tdz
+                gz += stz
+    elif gs.max(ra, rb) >= prm[0]:
         rmax = gs.max(gs.max(ra, rb), 0.55)
         x0 = int(gs.floor(gs.min(ax, bx) - rmax))
         y0 = int(gs.floor(gs.min(ay, by) - rmax))
