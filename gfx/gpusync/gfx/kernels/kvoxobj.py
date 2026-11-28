@@ -3,18 +3,20 @@ of the world (tufts of grass and flowers that tilt in the wind as rigid stacks o
 
 Everything lives in one i32 buffer `objs` (fixed point), read by `vox_render`:
 
-    header (8)   W (window, columns), NC (cells per side), K (slots per cell), window corner x, y (voxels),
-                 first cell word, first object word, words per object
+    header (12)  W (window, columns), NC (cells per side), K (slots per cell), window corner x, y (voxels),
+                 first cell word, first object word, words per object, first word of the models, models placed
     cells        NC × NC cells of 4 × 4 columns: count, lowest z, highest z (voxels), then K object ids
     objects      one record per column of the window (id = row · W + column): corner of the block (voxels × 256),
                  rotation block → world (row-major, × 65536), size (voxels), its voxels (one byte each, from the
-                 bottom: stacks of one column), foot (voxel z)
+                 bottom: stacks of one column), foot (voxel z); after the W × W tufts, the models placed (an
+                 animal's body, its legs: any block of voxels), their voxels given by −1 − their first word
+    models       the voxels of the models, one byte each, four to a word, x fastest
 
 A ray walks the cells it crosses (2D, within the heights they hold) and meets the blocks of each in their own frame."""
 
 import gpusync as gs
 
-HEADER = 8
+HEADER = 16
 SLOTS = 56
 RECORD = 20
 
@@ -25,7 +27,7 @@ def obj_extract(
     index: gs.i32["nb"],
     mat: gs.u32["words"],
     dims: gs.i32["c3"],
-    hdr: gs.i32["c8"],
+    hdr: gs.i32["c16"],
 ) -> (gs.i32["n"], gs.i32["n"]):
     """The tuft of each column of the window: the first stack of plant voxels from the top (grass, flowers, ferns,
     clover), as `foot | height << 16` (height 0: none, at most 4) and its materials (one byte each, from the foot)."""
@@ -80,13 +82,15 @@ def obj_extract(
 
 
 @gs.kernel(grid="cells")
-def obj_clear(cells: gs.i32["nc"], hdr: gs.i32["c8"], objs: gs.Out[gs.i32["no"]]):
+def obj_clear(cells: gs.i32["nc"], hdr: gs.i32["c16"], objs: gs.Out[gs.i32["no"]]):
     """Empties the cells (one thread each); the first also writes the header."""
     c = gs.index()
     if c == 0:
-        for h in range(8):
+        for h in range(16):
             gs.write(objs, h, hdr[h])
     cb = hdr[5] + c * (3 + hdr[2])
+    if c >= hdr[1] * hdr[1]:
+        cb = hdr[13] + (c - hdr[1] * hdr[1]) * (3 + hdr[15])
     gs.write(objs, cb, 0)
     gs.write(objs, cb + 1, 1 << 30)
     gs.write(objs, cb + 2, -(1 << 30))
@@ -97,7 +101,7 @@ def obj_tufts(
     tfoot: gs.i32["n"],
     tmat: gs.i32["n"],
     state: gs.f32["n2"],
-    hdr: gs.i32["c8"],
+    hdr: gs.i32["c16"],
     prm: gs.f32["c16"],
     objs: gs.Out[gs.i32["no"]],
     nstate: gs.Out[gs.f32["n2"]],
@@ -244,3 +248,73 @@ def obj_tufts(
                 gs.atomic_max(objs, cb + 2, zhi)
     gs.write(nstate, 2 * q, th)
     gs.write(nstate, 2 * q + 1, om)
+
+
+@gs.kernel(grid="params")
+def obj_models(params: gs.f32["n", "c16"], hdr: gs.i32["c16"], objs: gs.Out[gs.i32["no"]]):
+    """The models placed this frame (after the tufts' records) and their places in the cells. `params` of each: 0-2
+    its corner (voxels, the world's frame), 3-11 its rotation block → world (row-major), 12-14 its size (voxels; 0:
+    none), 15 the first word of its voxels in the models."""
+    i, col = gs.index()
+    if col == 0:
+        w = hdr[0]
+        q = w * w + i
+        r = hdr[6] + q * hdr[7]
+        sx = int(params[i, 12])
+        sy = int(params[i, 13])
+        sz = int(params[i, 14])
+        gs.write(objs, r + 14, sz)
+        gs.write(objs, r + 16, 0)
+        if sx > 0 and sy > 0 and sz > 0:
+            for k in range(3):
+                gs.write(objs, r + k, int(gs.floor(params[i, k] * 256.0 + 0.5)))
+            for k in range(9):
+                gs.write(objs, r + 3 + k, int(gs.floor(params[i, 3 + k] * 65536.0 + 0.5)))
+            gs.write(objs, r + 12, sx)
+            gs.write(objs, r + 13, sy)
+            gs.write(objs, r + 15, -1 - int(params[i, 15]))
+            lx = 1e30
+            ly = 1e30
+            lz = 1e30
+            hx = -1e30
+            hy = -1e30
+            hz = -1e30
+            for k in range(8):
+                ea = float(sx) if (k & 1) != 0 else 0.0
+                eb = float(sy) if (k & 2) != 0 else 0.0
+                ec = float(sz) if (k & 4) != 0 else 0.0
+                px = params[i, 0] + params[i, 3] * ea + params[i, 4] * eb + params[i, 5] * ec
+                py = params[i, 1] + params[i, 6] * ea + params[i, 7] * eb + params[i, 8] * ec
+                pz = params[i, 2] + params[i, 9] * ea + params[i, 10] * eb + params[i, 11] * ec
+                lx = gs.min(lx, px)
+                ly = gs.min(ly, py)
+                lz = gs.min(lz, pz)
+                hx = gs.max(hx, px)
+                hy = gs.max(hy, py)
+                hz = gs.max(hz, pz)
+            # Into the models' grid (cells of hdr[14] voxels, hdr[12] on a side, from hdr[10:12])
+            cs = float(hdr[14])
+            c0x = int(gs.floor((lx - float(hdr[10])) / cs))
+            c1x = int(gs.floor((hx - float(hdr[10])) / cs))
+            c0y = int(gs.floor((ly - float(hdr[11])) / cs))
+            c1y = int(gs.floor((hy - float(hdr[11])) / cs))
+            zlo = int(gs.floor(lz))
+            zhi = int(gs.ceil(hz))
+            mnc = hdr[12]
+            for k in range(16):
+                ci = c0x + k % 4
+                cj = c0y + k // 4
+                if ci <= c1x and cj <= c1y and ci >= 0 and cj >= 0 and ci < mnc and cj < mnc:
+                    cb = hdr[13] + (cj * mnc + ci) * (3 + hdr[15])
+                    slot = gs.atomic_add(objs, cb, 1)
+                    if slot < hdr[15]:
+                        gs.write(objs, cb + 3 + slot, q)
+                    gs.atomic_min(objs, cb + 1, zlo)
+                    gs.atomic_max(objs, cb + 2, zhi)
+
+
+@gs.kernel(grid="words")
+def obj_put_words(words: gs.i32["n"], base: gs.i32, objs: gs.Out[gs.i32["no"]]):
+    """Writes `words` into `objs` from word `base` (the voxels of a model, once)."""
+    i = gs.index()
+    gs.write(objs, base + i, words[i])

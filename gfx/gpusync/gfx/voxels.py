@@ -109,6 +109,35 @@ MATERIALS += [
     Material("mushroom stem", (0.72, 0.68, 0.60), density=300.0, hardness=0.05, span=6, passable=True),
     Material("brown cap", (0.30, 0.18, 0.09), density=300.0, hardness=0.05, span=6, passable=True),
 ]
+# Animals (voxanimals.py): their coats, drawn on free objects (not in the grid)
+MATERIALS += [
+    Material(name, albedo, texture=tex, density=1000.0, hardness=0.3, span=10)
+    for name, albedo, tex in (
+        ("wool", (0.56, 0.54, 0.49), (0.15, 0.25)),
+        ("dark wool", (0.07, 0.06, 0.05), (0.0, 0.0)),
+        ("cow hide", (0.52, 0.50, 0.46), (0.0, 0.0)),
+        ("black hide", (0.035, 0.03, 0.028), (0.0, 0.0)),
+        ("pig skin", (0.52, 0.28, 0.26), (0.0, 0.0)),
+        ("horse coat", (0.09, 0.045, 0.022), (0.0, 0.0)),
+        ("mane", (0.05, 0.035, 0.025), (0.0, 0.0)),
+        ("deer coat", (0.17, 0.09, 0.04), (0.0, 0.0)),
+        ("reindeer coat", (0.20, 0.16, 0.12), (0.0, 0.0)),
+        ("pale fur", (0.45, 0.40, 0.33), (0.0, 0.0)),
+        ("white fur", (0.66, 0.66, 0.64), (0.0, 0.0)),
+        ("fox fur", (0.36, 0.11, 0.02), (0.0, 0.0)),
+        ("rabbit fur", (0.19, 0.15, 0.11), (0.0, 0.0)),
+        ("goat coat", (0.34, 0.31, 0.28), (0.0, 0.0)),
+        ("camel coat", (0.33, 0.23, 0.13), (0.0, 0.0)),
+        ("bear fur", (0.07, 0.04, 0.022), (0.0, 0.0)),
+        ("feathers", (0.62, 0.60, 0.55), (0.0, 0.0)),
+        ("comb", (0.60, 0.04, 0.03), (0.0, 0.0)),
+        ("beak", (0.70, 0.45, 0.05), (0.0, 0.0)),
+        ("horn", (0.48, 0.43, 0.36), (0.0, 0.0)),
+        ("hoof", (0.06, 0.05, 0.045), (0.0, 0.0)),
+        ("eye", (0.01, 0.01, 0.01), (0.0, 0.0)),
+        ("snout", (0.42, 0.24, 0.24), (0.0, 0.0)),
+    )
+]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
 # Voxels that stop a body (not air, not plants)
 SOLID = np.array([i > 0 and not MATERIALS[i].passable for i in range(len(MATERIALS))] + [True] * (256 - len(MATERIALS)))
@@ -854,7 +883,7 @@ class VoxelWorld:
         prm[42], prm[43] = (0.5, 0.5) if jitter is None else jitter
         prm[59:61] = self.wind
         prm[61] = min(float(np.linalg.norm(self.wind)) / 8.0, 1.0) * 0.5 + 0.15
-        if self.sway:
+        if self.sway or self.objects is not None:
             if self.objects is None:
                 from .voxobj import VoxelObjects
 
@@ -864,7 +893,7 @@ class VoxelWorld:
             objs = self.objects.buffer
         else:
             if getattr(self, "_no_objs", None) is None:
-                self._no_objs = upload_i32(np.zeros(8, np.int32), device=self.device)
+                self._no_objs = upload_i32(np.zeros(16, np.int32), device=self.device)
             objs = self._no_objs
         far = self.far_terrain()
         prm[44:48] = (*far[2], self.sea_local + self.tide)

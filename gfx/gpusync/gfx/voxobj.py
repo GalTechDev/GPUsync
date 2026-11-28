@@ -10,7 +10,11 @@ over into the cells next to it, and its shadow tilts with it. Beyond the window 
     world.render(...)                      # traces them (`objects.buffer`)
 
 The tufts are read back from the grid when the window moves, when the world is edited, and every second (fire,
-falling sand)."""
+falling sand).
+
+Models: blocks of voxels made once (`add_model`) and placed anywhere each frame with any rotation (`placed`): the
+parts of the animals (`voxanimals.py`). They are listed in a grid of their own, wider and coarser than the tufts'
+window (154 m around the camera, cells of 1.6 m)."""
 
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ import numpy as np
 
 from .kernels.k3d import upload_f32, upload_i32
 
-from .kernels.kvoxobj import HEADER, RECORD, SLOTS, obj_clear, obj_extract, obj_tufts
+from .kernels.kvoxobj import HEADER, RECORD, SLOTS, obj_clear, obj_extract, obj_models, obj_put_words, obj_tufts
 
 
 class VoxelObjects:
@@ -36,10 +40,18 @@ class VoxelObjects:
         n_cells = self.cells * self.cells
         self.cell_base = HEADER
         self.object_base = HEADER + n_cells * (3 + SLOTS)
+        # After the tufts: up to MODELS models placed (animals' bodies and legs, …), the cells of their own wider grid
+        # (MODEL_CELLS² cells of MODEL_CELL voxels around the camera), then their voxels
+        self.model_cell_base = self.object_base + (self.size * self.size + self.MODELS) * RECORD
+        self.model_base = self.model_cell_base + self.MODEL_CELLS**2 * (3 + self.MODEL_SLOTS)
+        self.model_origin = np.zeros(2, np.int32)
         dev = world.device
-        self.buffer = upload_i32(np.zeros(self.object_base + self.size * self.size * RECORD, np.int32), device=dev)
+        self.buffer = upload_i32(np.zeros(self.model_base + self.MODEL_WORDS, np.int32), device=dev)
+        self.models: list = []  # (first word, size x y z) of each model
+        self._model_top = 0
+        self.placed: list = []  # this frame: (model, corner (voxels), rotation 3 × 3)
         self._cols = np.zeros(self.size * self.size, np.int32)
-        self._cells = np.zeros(n_cells, np.int32)
+        self._cells = np.zeros(n_cells + self.MODEL_CELLS**2, np.int32)
         self._tufts = None
         # Tilt and rate of each tuft (a damped spring), carried from frame to frame
         self.state = upload_f32(np.zeros(self.size * self.size * 2, np.float32), device=dev)
@@ -55,8 +67,29 @@ class VoxelObjects:
             self.origin = (self.origin - np.array([dx, dy])).astype(np.int32)
         self.dirty = True
 
+    MODELS = 512  # models placed at once
+    MODEL_CELLS = 96  # the models' grid: cells on a side (154 m at 10 cm)
+    MODEL_CELL = 16  # voxels on a side of a cell
+    MODEL_SLOTS = 24  # models listed in a cell
+    MODEL_WORDS = 1 << 17  # their voxels (four to a word)
+
+    def add_model(self, voxels: np.ndarray) -> int:
+        """A block of voxels (materials, `(z, y, x)`, 0 air) to place as a free object (`placed`): its number."""
+        v = np.ascontiguousarray(voxels, np.uint8)
+        flat = v.reshape(-1)
+        flat = np.concatenate([flat, np.zeros((-len(flat)) % 4, np.uint8)])
+        words = flat.view(np.uint32).astype(np.int64).astype(np.int32) if flat.size else np.zeros(1, np.int32)
+        if self._model_top + len(words) > self.MODEL_WORDS:
+            raise ValueError("VoxelObjects: no room left for models")
+        self.buffer = obj_put_words(words, int(self.model_base + self._model_top), out=self.buffer, device=self.world.device)
+        self.models.append((self._model_top, (v.shape[2], v.shape[1], v.shape[0])))
+        self._model_top += len(words)
+        return len(self.models) - 1
+
     def _header(self) -> np.ndarray:
-        return np.array([self.size, self.cells, SLOTS, self.origin[0], self.origin[1], self.cell_base, self.object_base, RECORD], np.int32)
+        return np.array([self.size, self.cells, SLOTS, self.origin[0], self.origin[1], self.cell_base, self.object_base, RECORD,
+                         self.model_base, len(self.placed), self.model_origin[0], self.model_origin[1], self.MODEL_CELLS,
+                         self.model_cell_base, self.MODEL_CELL, self.MODEL_SLOTS], np.int32)  # fmt: skip
 
     def update(self, eye) -> None:
         """Moves the window under the camera (in steps of 1.6 m), reads the tufts again if needed, poses them."""
@@ -72,6 +105,8 @@ class VoxelObjects:
             self.dirty = True
         if w.time - self._last > self.refresh or w.time < self._last:
             self.dirty = True
+        mc = self.MODEL_CELL
+        self.model_origin = (np.floor(np.asarray(eye[:2], float) / vs / mc).astype(int) - self.MODEL_CELLS // 2) * mc
         hdr = self._header()
         if self.dirty or self._tufts is None:
             self._tufts = obj_extract(self._cols, w.index, w.mat, w.dims, hdr, device=w.device)
@@ -97,6 +132,18 @@ class VoxelObjects:
         self._spare = old  # two buffers, one read and one written, swapped each frame
         self._time, self._state_ok = w.time, True
         self._shift[:] = 0
+        # The models placed this frame (and a record of size 0 where one was last frame and is not now)
+        n = max(len(self.placed), getattr(self, "_placed_last", 0))
+        if n:
+            prm = np.zeros((min(n, self.MODELS), 16), np.float32)
+            for k, (model, corner, rot) in enumerate(self.placed[: self.MODELS]):
+                word, size = self.models[model]
+                prm[k, 0:3] = corner
+                prm[k, 3:12] = np.asarray(rot, np.float32).reshape(-1)
+                prm[k, 12:15] = size
+                prm[k, 15] = word
+            self.buffer = obj_models(prm, hdr, out=self.buffer, device=w.device)
+        self._placed_last = len(self.placed)
 
     def count(self) -> int:
         """Tufts in the window (read back: for tests)."""

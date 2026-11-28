@@ -576,10 +576,8 @@ def vox_render(
         if ob_on and walk < 2 and t1 > t0 and (walk == 0 or hit_t * vs < 14.0):
             # Free voxel objects, up to the hit in the grid: the cells of the window the ray crosses (2D, within the
             # heights they hold), and in each the blocks it lists, met in their own frame
-            oc_ta = walk_t0
-            oc_tend = t if found != 0 else t1
             oc_skip = p_obj if walk == 1 else -1
-            oc_best = oc_tend
+            oc_best = t if found != 0 else t1
             oc_id = -1
             oc_mm = 0
             oc_ax = 2
@@ -590,125 +588,186 @@ def vox_render(
             oc_hy = 0
             oc_hz = 0
             oc_zl = 0.0
-            oc_wx0 = float(ob_wox)
-            oc_wy0 = float(ob_woy)
-            oc_wx1 = oc_wx0 + float(ob_w)
-            oc_wy1 = oc_wy0 + float(ob_w)
-            if gs.abs(dx) > 1e-9:
-                oc_ta = gs.max(oc_ta, gs.min((oc_wx0 - ox) / dx, (oc_wx1 - ox) / dx))
-                oc_tend = gs.min(oc_tend, gs.max((oc_wx0 - ox) / dx, (oc_wx1 - ox) / dx))
-            elif ox < oc_wx0 or ox >= oc_wx1:
-                oc_ta = 1e30
-            if gs.abs(dy) > 1e-9:
-                oc_ta = gs.max(oc_ta, gs.min((oc_wy0 - oy) / dy, (oc_wy1 - oy) / dy))
-                oc_tend = gs.min(oc_tend, gs.max((oc_wy0 - oy) / dy, (oc_wy1 - oy) / dy))
-            elif oy < oc_wy0 or oy >= oc_wy1:
-                oc_ta = 1e30
-            if oc_ta < oc_tend:
-                oc_px = ox - oc_wx0
-                oc_py = oy - oc_wy0
-                oc_cx = gs.min(gs.max(int(gs.floor((oc_px + dx * (oc_ta + 1e-4)) * 0.25)), 0), ob_nc - 1)
-                oc_cy = gs.min(gs.max(int(gs.floor((oc_py + dy * (oc_ta + 1e-4)) * 0.25)), 0), ob_nc - 1)
-                oc_sx = 1 if dx > 0.0 else -1
-                oc_sy = 1 if dy > 0.0 else -1
-                oc_tmx = (float((oc_cx + (1 if oc_sx > 0 else 0)) * 4) - oc_px) / dx if gs.abs(dx) > 1e-9 else 1e30
-                oc_tmy = (float((oc_cy + (1 if oc_sy > 0 else 0)) * 4) - oc_py) / dy if gs.abs(dy) > 1e-9 else 1e30
-                oc_tdx = 4.0 / gs.max(gs.abs(dx), 1e-9)
-                oc_tdy = 4.0 / gs.max(gs.abs(dy), 1e-9)
-                oc_t = oc_ta
-                for oc_it in range(200):
-                    if oc_t >= oc_tend or oc_t >= oc_best:
-                        break
-                    oc_tn = gs.min(gs.min(oc_tmx, oc_tmy), oc_tend)
-                    oc_c = ob_cb + (oc_cy * ob_nc + oc_cx) * (3 + ob_kk)
-                    oc_cnt = gs.min(objs[oc_c], ob_kk)
-                    if oc_cnt > 0:
-                        oc_z0 = oz + dz * oc_t
-                        oc_z1 = oz + dz * oc_tn
-                        if gs.min(oc_z0, oc_z1) <= float(objs[oc_c + 2]) and gs.max(oc_z0, oc_z1) >= float(objs[oc_c + 1]):
-                            for oc_k in range(56):
-                                if oc_k >= oc_cnt:
-                                    break
-                                oc_q = objs[oc_c + 3 + oc_k]
-                                if oc_q != oc_skip:
-                                    oc_r = ob_ib + oc_q * ob_rec
-                                    oc_rx = ox - float(objs[oc_r]) / 256.0
-                                    oc_ry = oy - float(objs[oc_r + 1]) / 256.0
-                                    oc_rz = oz - float(objs[oc_r + 2]) / 256.0
-                                    oc_m00 = float(objs[oc_r + 3]) / 65536.0
-                                    oc_m01 = float(objs[oc_r + 4]) / 65536.0
-                                    oc_m02 = float(objs[oc_r + 5]) / 65536.0
-                                    oc_m10 = float(objs[oc_r + 6]) / 65536.0
-                                    oc_m11 = float(objs[oc_r + 7]) / 65536.0
-                                    oc_m12 = float(objs[oc_r + 8]) / 65536.0
-                                    oc_m20 = float(objs[oc_r + 9]) / 65536.0
-                                    oc_m21 = float(objs[oc_r + 10]) / 65536.0
-                                    oc_m22 = float(objs[oc_r + 11]) / 65536.0
-                                    # Into the block: Rᵀ (o − corner), Rᵀ d
-                                    oc_lo = gs.local(gs.f32, 3)
-                                    oc_ld = gs.local(gs.f32, 3)
-                                    oc_ext = gs.local(gs.f32, 3)
-                                    oc_lo[0] = oc_m00 * oc_rx + oc_m10 * oc_ry + oc_m20 * oc_rz
-                                    oc_lo[1] = oc_m01 * oc_rx + oc_m11 * oc_ry + oc_m21 * oc_rz
-                                    oc_lo[2] = oc_m02 * oc_rx + oc_m12 * oc_ry + oc_m22 * oc_rz
-                                    oc_ld[0] = oc_m00 * dx + oc_m10 * dy + oc_m20 * dz
-                                    oc_ld[1] = oc_m01 * dx + oc_m11 * dy + oc_m21 * dz
-                                    oc_ld[2] = oc_m02 * dx + oc_m12 * dy + oc_m22 * dz
-                                    oc_ext[0] = float(objs[oc_r + 12])
-                                    oc_ext[1] = float(objs[oc_r + 13])
-                                    oc_ext[2] = float(objs[oc_r + 14])
-                                    oc_tin = -1e30
-                                    oc_tout = 1e30
-                                    oc_ea = 2
-                                    for oc_a in range(3):
-                                        if gs.abs(oc_ld[oc_a]) < 1e-9:
-                                            if oc_lo[oc_a] < 0.0 or oc_lo[oc_a] > oc_ext[oc_a]:
-                                                oc_tout = -1e30
-                                        else:
-                                            oc_t0 = (0.0 - oc_lo[oc_a]) / oc_ld[oc_a]
-                                            oc_t1 = (oc_ext[oc_a] - oc_lo[oc_a]) / oc_ld[oc_a]
-                                            if gs.min(oc_t0, oc_t1) > oc_tin:
-                                                oc_tin = gs.min(oc_t0, oc_t1)
-                                                oc_ea = oc_a
-                                            oc_tout = gs.min(oc_tout, gs.max(oc_t0, oc_t1))
-                                    # A ray starting inside a block (a shadow ray from a neighbour) is in it at once
-                                    oc_th = gs.max(oc_tin, oc_ta)
-                                    if oc_tout > oc_th and oc_th < oc_best:
-                                        oc_lz = oc_lo[2] + oc_ld[2] * oc_th
-                                        oc_lev = gs.min(gs.max(int(oc_lz), 0), objs[oc_r + 14] - 1)
-                                        oc_m = (objs[oc_r + 15] >> (8 * oc_lev)) & 255
-                                        if oc_m != 0:
-                                            oc_best = oc_th
-                                            oc_id = oc_q
-                                            oc_mm = oc_m
-                                            oc_zl = oc_lz
-                                            # Normal: the face of entry, back into the world
-                                            oc_sg = -1.0 if oc_ld[oc_ea] > 0.0 else 1.0
-                                            if oc_ea == 0:
-                                                oc_nx = oc_m00 * oc_sg
-                                                oc_ny = oc_m10 * oc_sg
-                                                oc_nz = oc_m20 * oc_sg
-                                            elif oc_ea == 1:
-                                                oc_nx = oc_m01 * oc_sg
-                                                oc_ny = oc_m11 * oc_sg
-                                                oc_nz = oc_m21 * oc_sg
+            # Two grids of cells: the tufts' window (cells of 4 voxels), then the models' (wider, coarser cells)
+            for oc_pass in range(2):
+                oc_gx = float(ob_wox) if oc_pass == 0 else float(objs[10])
+                oc_gy = float(ob_woy) if oc_pass == 0 else float(objs[11])
+                oc_gnc = ob_nc if oc_pass == 0 else objs[12]
+                oc_gcs = 4.0 if oc_pass == 0 else float(objs[14])
+                oc_gw = float(ob_w) if oc_pass == 0 else float(objs[12] * objs[14])
+                oc_gcb = ob_cb if oc_pass == 0 else objs[13]
+                oc_gkk = ob_kk if oc_pass == 0 else objs[15]
+                # (the models' grid only when some are placed)
+                oc_ta = walk_t0 if (oc_pass == 0 or objs[9] > 0) else 1e30
+                oc_tend = t if found != 0 else t1
+                oc_wx0 = oc_gx
+                oc_wy0 = oc_gy
+                oc_wx1 = oc_wx0 + oc_gw
+                oc_wy1 = oc_wy0 + oc_gw
+                if gs.abs(dx) > 1e-9:
+                    oc_ta = gs.max(oc_ta, gs.min((oc_wx0 - ox) / dx, (oc_wx1 - ox) / dx))
+                    oc_tend = gs.min(oc_tend, gs.max((oc_wx0 - ox) / dx, (oc_wx1 - ox) / dx))
+                elif ox < oc_wx0 or ox >= oc_wx1:
+                    oc_ta = 1e30
+                if gs.abs(dy) > 1e-9:
+                    oc_ta = gs.max(oc_ta, gs.min((oc_wy0 - oy) / dy, (oc_wy1 - oy) / dy))
+                    oc_tend = gs.min(oc_tend, gs.max((oc_wy0 - oy) / dy, (oc_wy1 - oy) / dy))
+                elif oy < oc_wy0 or oy >= oc_wy1:
+                    oc_ta = 1e30
+                if oc_ta < oc_tend:
+                    oc_px = ox - oc_wx0
+                    oc_py = oy - oc_wy0
+                    oc_cx = gs.min(gs.max(int(gs.floor((oc_px + dx * (oc_ta + 1e-4)) / oc_gcs)), 0), oc_gnc - 1)
+                    oc_cy = gs.min(gs.max(int(gs.floor((oc_py + dy * (oc_ta + 1e-4)) / oc_gcs)), 0), oc_gnc - 1)
+                    oc_sx = 1 if dx > 0.0 else -1
+                    oc_sy = 1 if dy > 0.0 else -1
+                    oc_tmx = (float(oc_cx + (1 if oc_sx > 0 else 0)) * oc_gcs - oc_px) / dx if gs.abs(dx) > 1e-9 else 1e30
+                    oc_tmy = (float(oc_cy + (1 if oc_sy > 0 else 0)) * oc_gcs - oc_py) / dy if gs.abs(dy) > 1e-9 else 1e30
+                    oc_tdx = oc_gcs / gs.max(gs.abs(dx), 1e-9)
+                    oc_tdy = oc_gcs / gs.max(gs.abs(dy), 1e-9)
+                    oc_t = oc_ta
+                    for oc_it in range(200):
+                        if oc_t >= oc_tend or oc_t >= oc_best:
+                            break
+                        oc_tn = gs.min(gs.min(oc_tmx, oc_tmy), oc_tend)
+                        oc_c = oc_gcb + (oc_cy * oc_gnc + oc_cx) * (3 + oc_gkk)
+                        oc_cnt = gs.min(objs[oc_c], oc_gkk)
+                        if oc_cnt > 0:
+                            oc_z0 = oz + dz * oc_t
+                            oc_z1 = oz + dz * oc_tn
+                            if gs.min(oc_z0, oc_z1) <= float(objs[oc_c + 2]) and gs.max(oc_z0, oc_z1) >= float(objs[oc_c + 1]):
+                                for oc_k in range(56):
+                                    if oc_k >= oc_cnt:
+                                        break
+                                    oc_q = objs[oc_c + 3 + oc_k]
+                                    if oc_q != oc_skip:
+                                        oc_r = ob_ib + oc_q * ob_rec
+                                        oc_rx = ox - float(objs[oc_r]) / 256.0
+                                        oc_ry = oy - float(objs[oc_r + 1]) / 256.0
+                                        oc_rz = oz - float(objs[oc_r + 2]) / 256.0
+                                        oc_m00 = float(objs[oc_r + 3]) / 65536.0
+                                        oc_m01 = float(objs[oc_r + 4]) / 65536.0
+                                        oc_m02 = float(objs[oc_r + 5]) / 65536.0
+                                        oc_m10 = float(objs[oc_r + 6]) / 65536.0
+                                        oc_m11 = float(objs[oc_r + 7]) / 65536.0
+                                        oc_m12 = float(objs[oc_r + 8]) / 65536.0
+                                        oc_m20 = float(objs[oc_r + 9]) / 65536.0
+                                        oc_m21 = float(objs[oc_r + 10]) / 65536.0
+                                        oc_m22 = float(objs[oc_r + 11]) / 65536.0
+                                        # Into the block: Rᵀ (o − corner), Rᵀ d
+                                        oc_lo = gs.local(gs.f32, 3)
+                                        oc_ld = gs.local(gs.f32, 3)
+                                        oc_ext = gs.local(gs.f32, 3)
+                                        oc_lo[0] = oc_m00 * oc_rx + oc_m10 * oc_ry + oc_m20 * oc_rz
+                                        oc_lo[1] = oc_m01 * oc_rx + oc_m11 * oc_ry + oc_m21 * oc_rz
+                                        oc_lo[2] = oc_m02 * oc_rx + oc_m12 * oc_ry + oc_m22 * oc_rz
+                                        oc_ld[0] = oc_m00 * dx + oc_m10 * dy + oc_m20 * dz
+                                        oc_ld[1] = oc_m01 * dx + oc_m11 * dy + oc_m21 * dz
+                                        oc_ld[2] = oc_m02 * dx + oc_m12 * dy + oc_m22 * dz
+                                        oc_ext[0] = float(objs[oc_r + 12])
+                                        oc_ext[1] = float(objs[oc_r + 13])
+                                        oc_ext[2] = float(objs[oc_r + 14])
+                                        oc_tin = -1e30
+                                        oc_tout = 1e30
+                                        oc_ea = 2
+                                        for oc_a in range(3):
+                                            if gs.abs(oc_ld[oc_a]) < 1e-9:
+                                                if oc_lo[oc_a] < 0.0 or oc_lo[oc_a] > oc_ext[oc_a]:
+                                                    oc_tout = -1e30
                                             else:
-                                                oc_nx = oc_m02 * oc_sg
-                                                oc_ny = oc_m12 * oc_sg
-                                                oc_nz = oc_m22 * oc_sg
-                                            oc_hx = ob_wox + oc_q % ob_w
-                                            oc_hy = ob_woy + oc_q // ob_w
-                                            oc_hz = objs[oc_r + 16] + oc_lev
-                    if oc_tmx < oc_tmy:
-                        oc_t = oc_tmx
-                        oc_tmx += oc_tdx
-                        oc_cx += oc_sx
-                    else:
-                        oc_t = oc_tmy
-                        oc_tmy += oc_tdy
-                        oc_cy += oc_sy
-                    if oc_cx < 0 or oc_cy < 0 or oc_cx >= ob_nc or oc_cy >= ob_nc:
-                        break
+                                                oc_t0 = (0.0 - oc_lo[oc_a]) / oc_ld[oc_a]
+                                                oc_t1 = (oc_ext[oc_a] - oc_lo[oc_a]) / oc_ld[oc_a]
+                                                if gs.min(oc_t0, oc_t1) > oc_tin:
+                                                    oc_tin = gs.min(oc_t0, oc_t1)
+                                                    oc_ea = oc_a
+                                                oc_tout = gs.min(oc_tout, gs.max(oc_t0, oc_t1))
+                                        # A ray starting inside a block (a shadow ray from a neighbour) is in it at once
+                                        oc_th = gs.max(oc_tin, oc_ta)
+                                        if oc_tout > oc_th and oc_th < oc_best:
+                                            if objs[oc_r + 15] < 0:
+                                                # A model (an animal's body, a leg): walked voxel by voxel inside its box
+                                                oc_mo = objs[8] - 1 - objs[oc_r + 15]
+                                                oc_mc = gs.local(gs.i32, 3)
+                                                oc_mst = gs.local(gs.i32, 3)
+                                                oc_mtm = gs.local(gs.f32, 3)
+                                                oc_mtd = gs.local(gs.f32, 3)
+                                                oc_tt = oc_th + 1e-4
+                                                for oc_a in range(3):
+                                                    oc_mc[oc_a] = gs.min(gs.max(int(gs.floor(oc_lo[oc_a] + oc_ld[oc_a] * oc_tt)), 0), int(oc_ext[oc_a]) - 1)
+                                                    oc_mst[oc_a] = 1 if oc_ld[oc_a] > 0.0 else -1
+                                                    oc_mtd[oc_a] = 1.0 / gs.max(gs.abs(oc_ld[oc_a]), 1e-9)
+                                                    oc_mtm[oc_a] = (float(oc_mc[oc_a] + (1 if oc_ld[oc_a] > 0.0 else 0)) - oc_lo[oc_a]) / oc_ld[oc_a] if gs.abs(oc_ld[oc_a]) > 1e-9 else 1e30
+                                                oc_ax_ = oc_ea
+                                                oc_tc = oc_th
+                                                for oc_k2 in range(48):
+                                                    if oc_tc >= oc_tout or oc_tc >= oc_best:
+                                                        break
+                                                    oc_vi = (oc_mc[2] * objs[oc_r + 13] + oc_mc[1]) * objs[oc_r + 12] + oc_mc[0]
+                                                    oc_m = (objs[oc_mo + oc_vi // 4] >> (8 * (oc_vi % 4))) & 255
+                                                    if oc_m != 0:
+                                                        oc_best = oc_tc
+                                                        oc_id = oc_q
+                                                        oc_mm = oc_m
+                                                        oc_zl = 2.4
+                                                        oc_sg = -1.0 if oc_ld[oc_ax_] > 0.0 else 1.0
+                                                        if oc_ax_ == 0:
+                                                            oc_nx = oc_m00 * oc_sg
+                                                            oc_ny = oc_m10 * oc_sg
+                                                            oc_nz = oc_m20 * oc_sg
+                                                        elif oc_ax_ == 1:
+                                                            oc_nx = oc_m01 * oc_sg
+                                                            oc_ny = oc_m11 * oc_sg
+                                                            oc_nz = oc_m21 * oc_sg
+                                                        else:
+                                                            oc_nx = oc_m02 * oc_sg
+                                                            oc_ny = oc_m12 * oc_sg
+                                                            oc_nz = oc_m22 * oc_sg
+                                                        oc_hx = int(gs.floor(ox + dx * oc_tc))
+                                                        oc_hy = int(gs.floor(oy + dy * oc_tc))
+                                                        oc_hz = int(gs.floor(oz + dz * oc_tc))
+                                                        break
+                                                    oc_ax_ = 0 if (oc_mtm[0] < oc_mtm[1] and oc_mtm[0] < oc_mtm[2]) else (1 if oc_mtm[1] < oc_mtm[2] else 2)
+                                                    oc_tc = oc_mtm[oc_ax_]
+                                                    oc_mtm[oc_ax_] += oc_mtd[oc_ax_]
+                                                    oc_mc[oc_ax_] += oc_mst[oc_ax_]
+                                                    if oc_mc[oc_ax_] < 0 or oc_mc[oc_ax_] >= int(oc_ext[oc_ax_]):
+                                                        break
+                                            else:
+                                                oc_lz = oc_lo[2] + oc_ld[2] * oc_th
+                                                oc_lev = gs.min(gs.max(int(oc_lz), 0), objs[oc_r + 14] - 1)
+                                                oc_m = (objs[oc_r + 15] >> (8 * oc_lev)) & 255
+                                                if oc_m != 0:
+                                                    oc_best = oc_th
+                                                    oc_id = oc_q
+                                                    oc_mm = oc_m
+                                                    oc_zl = oc_lz
+                                                    # Normal: the face of entry, back into the world
+                                                    oc_sg = -1.0 if oc_ld[oc_ea] > 0.0 else 1.0
+                                                    if oc_ea == 0:
+                                                        oc_nx = oc_m00 * oc_sg
+                                                        oc_ny = oc_m10 * oc_sg
+                                                        oc_nz = oc_m20 * oc_sg
+                                                    elif oc_ea == 1:
+                                                        oc_nx = oc_m01 * oc_sg
+                                                        oc_ny = oc_m11 * oc_sg
+                                                        oc_nz = oc_m21 * oc_sg
+                                                    else:
+                                                        oc_nx = oc_m02 * oc_sg
+                                                        oc_ny = oc_m12 * oc_sg
+                                                        oc_nz = oc_m22 * oc_sg
+                                                    oc_hx = ob_wox + oc_q % ob_w
+                                                    oc_hy = ob_woy + oc_q // ob_w
+                                                    oc_hz = objs[oc_r + 16] + oc_lev
+                        if oc_tmx < oc_tmy:
+                            oc_t = oc_tmx
+                            oc_tmx += oc_tdx
+                            oc_cx += oc_sx
+                        else:
+                            oc_t = oc_tmy
+                            oc_tmy += oc_tdy
+                            oc_cy += oc_sy
+                        if oc_cx < 0 or oc_cy < 0 or oc_cx >= oc_gnc or oc_cy >= oc_gnc:
+                            break
             if oc_id >= 0:
                 found = 1
                 t = oc_best
