@@ -16,7 +16,7 @@ import gpusync as gs
 
 from .kernels.k3d import upload_f32
 from .kernels.k3d import upload_i32, upload_u32
-from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore
+from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore, vox_write
 from .kernels.kvoxgen import vox_classify_map, vox_columns, vox_fill_map
 from .procedural import sky_light
 
@@ -233,12 +233,21 @@ class VoxelWorld:
 
     # ── Editing ──
 
+    SHAPES = {"sphere": 0, "box": 1, "cylinder": 2}
+    MODES = {"set": 0, "paint": 1, "fill": 2}
+
     def edit_sphere(self, centre, radius: float, material: int) -> int:
         """Sets the voxels within `radius` (m) of `centre` (m) to `material` (0: removes them). Returns the number of
         bricks stored for the edit. The arrays change in place on the GPU."""
+        return self.edit(centre, (radius, radius, radius), material)
+
+    def edit(self, centre, size, material: int, *, shape: str = "sphere", mode: str = "set") -> int:
+        """Brush: the voxels inside `shape` ("sphere": an ellipsoid of half sizes `size`, "box", "cylinder" standing
+        on z) centred on `centre` (m) take `material`; `mode` "set" all of them, "paint" only solid ones, "fill" only
+        air. Undoable. Returns the number of bricks stored for it."""
         vs, dev = self.config.voxel, self.device
         c = np.asarray(centre, dtype=np.float64) / vs
-        r = radius / vs
+        r = np.asarray(size, dtype=np.float64) / vs * np.ones(3)
         lo = np.floor((c - r) / 8.0).astype(np.int32)
         hi = np.floor((c + r) / 8.0).astype(np.int32)
         lo, hi = np.maximum(lo, 0), np.minimum(hi, self.dims - 1)
@@ -249,8 +258,9 @@ class VoxelWorld:
         self._snapshot(lo, span, self.undo_stack)
         self.redo_stack.clear()
         before = self.stored
+        adding = int(material != 0 and mode != "paint")
         self.index, self._counter, fresh = vox_edit_alloc(
-            np.zeros(n, np.int32), lo, span, self.dims, int(material != 0),
+            np.zeros(n, np.int32), lo, span, self.dims, adding,
             out=(self.index, self._counter, np.zeros(2 * n, np.int32)), device=dev,
         )  # fmt: skip
         self.stored = int(self._counter.numpy()[0])
@@ -258,10 +268,46 @@ class VoxelWorld:
         if self.stored > before:
             self.mat = vox_edit_fill(fresh, self.capacity, out=self.mat, device=dev)
         words = int(span[0] * 8 * span[1] * 8 * span[2] * 2)
-        centre4 = np.array([*c, r], dtype=np.float32)
-        self.mat = vox_edit_sphere(np.zeros(words, np.int32), self.index, lo, span, self.dims, centre4, int(material), out=self.mat, device=dev)
+        prm = np.array([*c, *r, self.SHAPES[shape], self.MODES[mode]], dtype=np.float32)
+        self.mat = vox_edit_sphere(np.zeros(words, np.int32), self.index, lo, span, self.dims, prm, int(material), out=self.mat, device=dev)
         self._changed(lo, span)
         return self.stored - before
+
+    def copy(self, a, b) -> np.ndarray:
+        """The voxels of the box between corners `a` and `b` (m, included): materials `(z, y, x)`, to `paste`."""
+        vs = self.config.voxel
+        lo = np.floor(np.minimum(a, b) / vs).astype(int)
+        hi = np.floor(np.maximum(a, b) / vs).astype(int)
+        lo = np.maximum(lo, 0)
+        hi = np.minimum(hi, self.dims * 8 - 1)
+        shape = tuple((hi - lo + 1)[::-1])
+        return self.probe(lo, shape)
+
+    def paste(self, block: np.ndarray, origin, *, air: bool = False) -> None:
+        """Writes `block` (from `copy`, maybe rotated) with its lowest corner at `origin` (m); its air is written only
+        if `air`. Undoable."""
+        vs, dev = self.config.voxel, self.device
+        block = np.ascontiguousarray(block, dtype=np.int32)
+        o = np.floor(np.asarray(origin) / vs).astype(np.int32)
+        size = np.array(block.shape[::-1])
+        lo = np.maximum(o // 8, 0).astype(np.int32)
+        hi = np.minimum((o + size - 1) // 8, self.dims - 1).astype(np.int32)
+        span = (hi - lo + 1).astype(np.int32)
+        if (span <= 0).any():
+            return
+        n = int(span.prod())
+        self._snapshot(lo, span, self.undo_stack)
+        self.redo_stack.clear()
+        before = self.stored
+        self.index, self._counter, fresh = vox_edit_alloc(
+            np.zeros(n, np.int32), lo, span, self.dims, 1, out=(self.index, self._counter, np.zeros(2 * n, np.int32)), device=dev,
+        )  # fmt: skip
+        self.stored = int(self._counter.numpy()[0])
+        self.ensure_capacity()
+        if self.stored > before:
+            self.mat = vox_edit_fill(fresh, self.capacity, out=self.mat, device=dev)
+        self.mat = vox_write(block, self.index, o, self.dims, int(air), out=self.mat, device=dev)
+        self._changed(lo, span)
 
     def ensure_capacity(self) -> None:
         """Grows the storage of the voxels when the stored bricks outnumber its slots (one copy of the world)."""

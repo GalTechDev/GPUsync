@@ -68,12 +68,13 @@ def vox_edit_sphere(
     lo: gs.i32["c3"],
     span: gs.i32["c3"],
     dims: gs.i32["c3"],
-    centre: gs.f32["c4"],
+    shape: gs.f32["c8"],
     material: gs.i32,
     mat: gs.Out[gs.u32["words"]],
 ):
-    """Third pass, one thread per voxel word (4 voxels) of the box: voxels within the sphere `centre` (x, y, z,
-    radius, in voxels) take `material` (0 removes). Bricks still not stored are skipped (nothing to change)."""
+    """Third pass, one thread per voxel word (4 voxels) of the box: voxels inside the shape take `material`. `shape`:
+    0-2 centre, 3-5 half sizes (voxels), 6 kind (0 sphere or ellipsoid, 1 box, 2 cylinder standing on z), 7 mode
+    (0 every voxel, 1 paint: only solid voxels, 2 fill: only air). Bricks still not stored are skipped."""
     i = gs.index()
     words_x = span[0] * 8
     words_y = span[1] * 8
@@ -88,15 +89,49 @@ def vox_edit_sphere(
         slot = index[b]
         if slot >= 0:
             w = slot * 128 + ((z0 & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
-            r2 = centre[3] * centre[3]
-            ex = float(x) + 0.5 - centre[0]
-            ey = float(y) + 0.5 - centre[1]
+            ex = (float(x) + 0.5 - shape[0]) / gs.max(shape[3], 1e-3)
+            ey = (float(y) + 0.5 - shape[1]) / gs.max(shape[4], 1e-3)
             for k in range(4):
-                ez = float(z0 + k) + 0.5 - centre[2]
-                if ex * ex + ey * ey + ez * ez <= r2:
+                ez = (float(z0 + k) + 0.5 - shape[2]) / gs.max(shape[5], 1e-3)
+                inside = 0
+                if shape[6] < 0.5:
+                    inside = 1 if ex * ex + ey * ey + ez * ez <= 1.0 else 0
+                elif shape[6] < 1.5:
+                    inside = 1 if gs.abs(ex) <= 1.0 and gs.abs(ey) <= 1.0 and gs.abs(ez) <= 1.0 else 0
+                else:
+                    inside = 1 if ex * ex + ey * ey <= 1.0 and gs.abs(ez) <= 1.0 else 0
+                if inside != 0:
                     keep = ~(gs.u32(255) << gs.u32(k * 8))
-                    gs.atomic_and(mat, w, keep)
-                    gs.atomic_or(mat, w, gs.u32(material) << gs.u32(k * 8))
+                    if shape[7] < 0.5:
+                        gs.atomic_and(mat, w, keep)
+                        gs.atomic_or(mat, w, gs.u32(material) << gs.u32(k * 8))
+                    else:
+                        # Paint or fill: look at the voxel first (read through an atomic)
+                        old = gs.atomic_or(mat, w, gs.u32(0))
+                        cur = (old >> gs.u32(k * 8)) & gs.u32(255)
+                        if (shape[7] < 1.5 and cur != gs.u32(0)) or (shape[7] >= 1.5 and cur == gs.u32(0)):
+                            gs.atomic_and(mat, w, keep)
+                            gs.atomic_or(mat, w, gs.u32(material) << gs.u32(k * 8))
+
+
+@gs.kernel(grid="block")
+def vox_write(
+    block: gs.i32["bz", "by", "bx"], index: gs.i32["nb"], origin: gs.i32["c3"], dims: gs.i32["c3"], air: gs.i32,
+    mat: gs.Out[gs.u32["words"]],
+):
+    """Writes a block of materials at voxel `origin` (pasting); air in the block is written only if `air` is 1. The
+    bricks must be stored (`vox_edit_alloc` first)."""
+    k, j, i = gs.index()
+    m = block[k, j, i]
+    x = origin[0] + i
+    y = origin[1] + j
+    z = origin[2] + k
+    if (m != 0 or air != 0) and x >= 0 and y >= 0 and z >= 0 and x < dims[0] * 8 and y < dims[1] * 8 and z < dims[2] * 8:
+        slot = index[((z >> 3) * dims[1] + (y >> 3)) * dims[0] + (x >> 3)]
+        if slot >= 0:
+            w = slot * 128 + ((z & 7) >> 2) * 64 + (y & 7) * 8 + (x & 7)
+            gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
+            gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
 
 
 @gs.kernel
