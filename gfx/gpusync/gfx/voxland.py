@@ -65,13 +65,23 @@ class VoxelLandscape:
             self._frame()
         return offset
 
+    BAND = 12.8  # m: the cross-fade between the two worlds along the edge of the detailed one
+
     def render(self, sky, cam, width: int, height: int, **kw) -> tuple:
-        """Both worlds seen by the same camera (the ring without bounced light), merged by distance."""
+        """Both worlds seen by the same camera (the ring without bounced light), merged by distance. Along the edge of
+        the detailed world they cross-fade over `BAND` (each pixel takes one or the other by a dither that changes each
+        frame; the temporal reconstruction averages it)."""
+        self._frame_no = getattr(self, "_frame_no", 0) + 1
+        for w_ in (self.world, self.ring):
+            w_.dither_frame = self._frame_no % 4096
+        self.world.band, self.ring.hole_band = self.BAND, self.BAND
         r, g, b, cell, dist = self.world.render(sky, cam, width, height, **kw)
         rcam = np.array(cam, np.float32).copy()
         rcam[0:3] += self.shift
         kw2 = {k: v for k, v in kw.items() if k in ("light", "haze", "jitter")}
         self.ring.sea_footprint = self.footprint
+        # Its sea: the water layer's (drawn over both worlds), or a plane of its own if there is none
+        self.ring.sea_plane = self.world.water is None
         r2, g2, b2, _, dist2 = self.ring.render(sky, rcam, width, height, gi=False, **kw2)
         return vox_merge(r, g, b, cell, dist, r2, g2, b2, dist2, device=self.device)
 

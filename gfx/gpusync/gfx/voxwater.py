@@ -236,6 +236,8 @@ class VoxelWater:
         prm[18:21], prm[21:24] = self.extinction, self.colour
         prm[24], prm[25], prm[26], prm[27], prm[28] = self.ripples, 400.0, self.caustics, self.foam, 1.0
         prm[29] = 8.0  # flames: a little brighter than a white surface in full sun
+        # The open sea beyond the layer (the coarse ring around has none of its own)
+        prm[36], prm[37] = self.world.config.sea_level + self.tide, 1.0 if self.world.landscape is not None else 0.0
         prm[30] = self.reflections
         light = self.world.light
         if light is not None and light.planes is not None:

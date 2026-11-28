@@ -253,7 +253,7 @@ class VoxelWorld:
             # afar: the same places, species, sizes and colours as the grown ones
             from .voxtrees import simple_forest
 
-            for row in simple_forest(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad):
+            for row in simple_forest(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad, sea=cfg.sea_level):
                 if row[2] + row[3] + row[6] < cfg.nz - 2:
                     rows.append(row)
         if cfg.trees:
@@ -487,7 +487,7 @@ class VoxelWorld:
             from .voxtrees import forest
 
             ox_, oy_ = self._origin_vox()
-            segs, tufts, trunks = forest(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad))
+            segs, tufts, trunks = forest(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad), sea=cfg.sea_level)
             # Back into this world's frame (trees of the margin reach in; what falls outside is not drawn)
             segs[:, [0, 1, 3, 4]] -= pad
             tufts[:, [0, 1]] -= pad
@@ -825,6 +825,9 @@ class VoxelWorld:
         prm = np.zeros(96, dtype=np.float32)
         prm[80] = self.config.snow_line
         prm[81] = self.ceiling()
+        prm[82] = 0.0 if getattr(self, "sea_plane", True) else 1.0
+        # Cross-fade with the coarser world around (as the finer one) or the finer one inside (as the coarser one)
+        prm[83], prm[84], prm[85] = getattr(self, "band", 0.0), getattr(self, "dither_frame", 0), getattr(self, "hole_band", 0.0)
         prm[0:3] = self.dims
         prm[3] = self.config.voxel
         prm[32], prm[33] = self.time, EMISSION
@@ -849,7 +852,7 @@ class VoxelWorld:
             prm[46] = 0.0
         fp = getattr(self, "sea_footprint", None)
         if fp is not None:
-            prm[54], prm[55:59] = 1.0, fp
+            prm[54], prm[55:59] = (1.0 if getattr(self, "sea_plane", True) else 0.0), fp
             floor = getattr(self, "hole_floor", None)
             if floor is not None:
                 prm[63] = floor + 1000.0

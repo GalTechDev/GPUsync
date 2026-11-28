@@ -194,7 +194,10 @@ def vox_render(
     0 to 1, `top` of each column in m: only the top of a column gets snow and rain), 40 autumn (leaves turn yellow,
     orange and red, tree by tree), 41 dry grass (summer drought, winter), 42-43 where in its pixel the ray passes
     (0.5: the centre; temporal reconstruction moves it), 44-45 corner of the far terrain (m), 46 its cell (m; 0: none),
-    47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view), 80 snow line (m), 81 top of the highest brick holding anything (voxels): rays going up stop there.
+    47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view), 80 snow line (m), 81 top of the highest brick holding anything (voxels): rays going up stop there, 82 the sea of the far relief left to
+    the water layer (1: its bottom is drawn, the layer draws the open sea over it), 83 cross-fade band of this world
+    toward a coarser one around it (m; 0: none), 84 frame of the dither, 85 band of the hole toward the finer world
+    in it (m).
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
@@ -348,8 +351,19 @@ def vox_render(
     # Free voxel objects (tufts near the camera): the window, its cells and records (`kernels/kvoxobj.py`)
     # A hole: the footprint `prm[55:59]` (m) of a finer world drawn apart, where this world's voxels above `prm[63]`
     # − 1000 (m) are not drawn (0: no hole)
-    hole_on = prm[54] > 0.0 and prm[63] != 0.0
+    hole_on = prm[63] != 0.0
     hole_z = prm[63] - 1000.0
+    # Cross-fade between a finer world and the coarser one around it, over a band along the edge of the finer one:
+    # each pixel takes one or the other there, by a dither of the pixel and the frame (complementary in the two
+    # worlds), more of the coarser one toward the edge; the temporal reconstruction averages them (no hard edge
+    # sweeping across the land as the worlds move). `prm[83]`: band of this world as the finer one (m), `prm[85]`:
+    # band of the hole as the coarser one (m), `prm[84]`: the dither's frame
+    hd_ = gs.u32(px) * gs.u32(2654435761) ^ gs.u32(py) * gs.u32(2246822519) ^ gs.u32(int(prm[84])) * gs.u32(3266489917)
+    hd_ = (hd_ ^ (hd_ >> gs.u32(15))) * gs.u32(2246822519)
+    hd_ = hd_ ^ (hd_ >> gs.u32(13))
+    dith = float(hd_ & gs.u32(65535)) / 65536.0
+    wsz_x = float(bxn * 8) * vs
+    wsz_y = float(byn * 8) * vs
     ob_on = prm[62] > 0.5 and objs[0] > 0
     ob_w = objs[0]
     ob_nc = objs[1]
@@ -489,6 +503,19 @@ def vox_render(
                             hvx = (float(cx) + 0.5) * vs
                             hvy = (float(cy) + 0.5) * vs
                             if hvx > prm[55] and hvy > prm[56] and hvx < prm[57] and hvy < prm[58] and float(cz) * vs >= hole_z:
+                                m_keep = m
+                                m = 0
+                                if prm[85] > 0.0 and walk == 0:
+                                    # In the band along the edge of the finer world: drawn where it is not
+                                    hde = gs.min(gs.min(hvx - prm[55], hvy - prm[56]), gs.min(prm[57] - hvx, prm[58] - hvy))
+                                    if hde < prm[85] and dith <= 1.0 - hde / prm[85]:
+                                        m = m_keep
+                        if prm[83] > 0.0 and m != 0 and walk == 0:
+                            # This world as the finer one: toward its edge, left to the coarser one around it
+                            fvx = (float(cx) + 0.5) * vs
+                            fvy = (float(cy) + 0.5) * vs
+                            fde = gs.min(gs.min(fvx, fvy), gs.min(wsz_x - fvx, wsz_y - fvy))
+                            if fde < prm[83] and dith <= 1.0 - fde / prm[83]:
                                 m = 0
                         if ob_on and ((m >= 30 and m <= 36) or m == 46):
                             # A plant that is a free object in the window: drawn as that object, not here
@@ -1138,7 +1165,8 @@ def vox_render(
             fgu = ffu - float(fiu)
             fgv = ffv - float(fiv)
             hf = (far[fiv, fiu, 0] * (1.0 - fgu) + far[fiv, fiu + 1, 0] * fgu) * (1.0 - fgv) + (far[fiv + 1, fiu, 0] * (1.0 - fgu) + far[fiv + 1, fiu + 1, 0] * fgu) * fgv
-            ground = gs.max(hf, prm[47])
+            # (the sea left to the water layer when it draws it: `prm[82]`, the bottom is met)
+            ground = hf if prm[82] > 0.5 else gs.max(hf, prm[47])
             if fqz <= ground:
                 # Between the last two steps: a few halvings
                 lo_t = prev
@@ -1152,7 +1180,7 @@ def vox_render(
                     fmgu = gs.min(gs.max(fmx - float(fmu), 0.0), 1.0)
                     fmgv = gs.min(gs.max(fmy - float(fmv), 0.0), 1.0)
                     fmh = (far[fmv, fmu, 0] * (1.0 - fmgu) + far[fmv, fmu + 1, 0] * fmgu) * (1.0 - fmgv) + (far[fmv + 1, fmu, 0] * (1.0 - fmgu) + far[fmv + 1, fmu + 1, 0] * fmgu) * fmgv
-                    if prm[66] + vdz * mid <= gs.max(fmh, prm[47]):
+                    if prm[66] + vdz * mid <= (fmh if prm[82] > 0.5 else gs.max(fmh, prm[47])):
                         hi_t = mid
                     else:
                         lo_t = mid
@@ -1250,7 +1278,7 @@ def vox_render(
             fcol_r = fr * (prm[7] * fcos / 3.14159265 + prm[10] * fup + prm[13] * (1.0 - fup))
             fcol_g = fg * (prm[8] * fcos / 3.14159265 + prm[11] * fup + prm[14] * (1.0 - fup))
             fcol_b = fb * (prm[9] * fcos / 3.14159265 + prm[12] * fup + prm[15] * (1.0 - fup))
-            if hf < prm[47]:
+            if hf < prm[47] and prm[82] < 0.5:
                 # The sea: deep water, the sky mirrored more at grazing angles
                 fre = 0.02 + 0.98 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
                 deep = (prm[7] * gs.max(prm[6], 0.0) + 3.14159265 * prm[11]) / 3.14159265

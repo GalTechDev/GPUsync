@@ -521,7 +521,7 @@ def vw_render(
     15-17 night sky, 18-20 extinction of the water (1/m, RGB), 21-23 albedo of the water body (scattering), 24 ripple
     strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames, 30 weight of the reflections of the terrain (screen space), 31 rain on the surface (rings, 0 to 1), 32-34 first cell of
     the light volume `ls` (sky openness), 35 its cell size (m; 0: none): in a tunnel or a cave the surface mirrors
-    no sky and gets no sun."""
+    no sky and gets no sun; 36 sea level (m), 37 open sea beyond the grid (1)."""
     py, px = gs.index()
     hh = r.shape[0]
     ww = r.shape[1]
@@ -692,6 +692,21 @@ def vw_render(
     sky_rr = 0.0
     sky_rg = 0.0
     sky_rb = 0.0
+    # Beyond the grid of the layer: the open sea at its level (`prm[36]`), the same water (no current, no foam of
+    # the layer): the coarse land around has no sea of its own
+    open_sea = 0
+    if hit == 0 and under == 0 and prm[37] > 0.5 and dz < -1e-4 and oz > prm[36]:
+        ts = (prm[36] - oz) / dz
+        if ts < scene:
+            sxo = ox + dx * ts
+            syo = oy + dy * ts
+            if sxo < 0.0 or syo < 0.0 or sxo > float(nx) * l or syo > float(ny) * l:
+                hit = 1
+                tw = ts
+                gsx = 0.0
+                gsy = 0.0
+                edge = 0.0
+                open_sea = 1
     if hit != 0 or under != 0:
         nrm_x = 0.0
         nrm_y = 0.0
@@ -708,6 +723,11 @@ def vw_render(
         wdepth = (depth[bv0, bu0] * (1.0 - bfu) + depth[bv0, bu0 + 1] * bfu) * (1.0 - bfv) + (depth[bv0 + 1, bu0] * (1.0 - bfu) + depth[bv0 + 1, bu0 + 1] * bfu) * bfv
         wvx = (velx[bv0, bu0] * (1.0 - bfu) + velx[bv0, bu0 + 1] * bfu) * (1.0 - bfv) + (velx[bv0 + 1, bu0] * (1.0 - bfu) + velx[bv0 + 1, bu0 + 1] * bfu) * bfv
         wvy = (vely[bv0, bu0] * (1.0 - bfu) + vely[bv0, bu0 + 1] * bfu) * (1.0 - bfv) + (vely[bv0 + 1, bu0] * (1.0 - bfu) + vely[bv0 + 1, bu0 + 1] * bfu) * bfv
+        if open_sea != 0:
+            # Depth under the surface along the vertical, from where the ray meets the bottom
+            wdepth = gs.min(gs.max((scene - tw) * (-dz), 0.0), 60.0)
+            wvx = 0.0
+            wvy = 0.0
         # Flow map: two layers carried by the current over a cycle of 1.5 s, each restarting while the other is
         # at full weight (the pattern moves with the water without stretching forever)
         cyc = prm[3] / 1.5

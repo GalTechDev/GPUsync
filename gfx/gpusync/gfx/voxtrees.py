@@ -256,7 +256,7 @@ def cells_over(origin: tuple, size: tuple, cell: float, margin: float = 0.0):
 
 
 def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, spacing: float = 4.2,
-           chance: dict | None = None, material: dict, origin: tuple = (0, 0)) -> tuple:  # fmt: skip
+           chance: dict | None = None, material: dict, origin: tuple = (0, 0), sea: float = -1e9) -> tuple:  # fmt: skip
     """Trees over a map of the ground (voxels) by biome, on a jittered grid of `spacing` m over the endless land (each
     cell draws its own tree: the same whichever world grows it; `origin`: the map's corner, voxels): `(segments,
     tufts)` as float32 arrays in voxels, and the list of trunk positions."""
@@ -274,6 +274,8 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
         i, j = int(x), int(y)
         kind = int(biome[j, i])
         ground = (math.floor(height_vox[j, i]) + 1) * voxel
+        if ground < sea + 0.3:
+            continue  # no tree in the sea or on its edge
         # Each cell's tree is grown once (in voxels of the land) and kept: a world moving through the land meets the
         # same cells again and again
         key = (seed, voxel, gi, gj, kind, int(math.floor(height_vox[j, i])), id(material))
@@ -329,7 +331,7 @@ SIMPLE = {
 
 
 def simple_forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, material: dict,
-                  origin: tuple = (0, 0), pad: int = 0, spacing: float = 4.2) -> list:  # fmt: skip
+                  origin: tuple = (0, 0), pad: int = 0, spacing: float = 4.2, sea: float = -1e9) -> list:  # fmt: skip
     """The trees `forest` grows, at the same places, of the same species and sizes, as rows for the fill kernel (x, y,
     base, trunk, radius, crown radius, crown height, kind + 4 (leaves + 256 bark)) in voxels of this map (`height_vox`,
     `biome` with a margin of `pad` voxels; `origin`: the corner of the map without it). Nothing is grown: cheap."""
@@ -346,7 +348,7 @@ def simple_forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed:
             continue
         i, j = int(math.floor(x)) + pad, int(math.floor(y)) + pad
         kind = int(biome[j, i])
-        if rng.random() >= chance.get(kind, 0.0):
+        if (math.floor(height_vox[j, i]) + 1) * voxel < sea + 0.3 or rng.random() >= chance.get(kind, 0.0):
             continue
         mix = MIX.get(kind, MIX[0])
         names, weights = zip(*mix)
