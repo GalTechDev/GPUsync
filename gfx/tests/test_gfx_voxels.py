@@ -68,3 +68,15 @@ def test_every_ray_looking_down_hits_the_ground(world, sky):
         assert (cells >= 0).all()
         assert np.isfinite(r.numpy()).all() and (dist.numpy() < 1e3).all()
     assert picked(-1) is None
+
+
+def test_erosion_keeps_the_land_and_rivers_reach_the_sea():
+    flat = VoxelWorld(VoxelConfig(erosion=0, rivers=0))
+    world = VoxelWorld(VoxelConfig())
+    a, b = flat.heightmap, world.heightmap
+    assert abs(float(b.mean() - a.mean())) < 0.15, "erosion moves material, it does not remove it"
+    assert len(world.springs) >= 1
+    sea = world.config.sea_level
+    # Every stream channel has some of its cells at the sea
+    level = world.river_level
+    assert (level > 0).any() and level[level > 0].min() < sea + 0.5

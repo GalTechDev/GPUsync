@@ -17,7 +17,7 @@ import gpusync as gs
 from .kernels.k3d import upload_f32
 from .kernels.k3d import upload_i32, upload_u32
 from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore, vox_write
-from .kernels.kvoxgen import vox_classify_map, vox_columns, vox_fill_map
+from .kernels.kvoxgen import ero_apply, ero_droplets, vox_classify_map, vox_columns, vox_fill_map
 from .procedural import sky_light
 
 
@@ -121,6 +121,8 @@ class VoxelConfig:
     cave_scale: float = 6.0
     cave_depth: float = 1.5  # no cave closer to the surface
     trees: bool = True
+    erosion: int = 48  # batches of 4096 raindrops eroding the terrain (0: none)
+    rivers: int = 2  # streams carved from a spring on high ground down to the sea
     headroom: float = 0.5  # extra stored bricks for edits, as a share of the generated ones
 
 
@@ -175,7 +177,7 @@ class VoxelWorld:
         rows = []
         if cfg.trees:
             cell = int(round(5.0 / vs))
-            chance = {0: 0.08, 1: 0.9, 2: 0.03, 3: 0.0, 4: 0.05, 5: 0.6}
+            chance = {0: 0.08, 1: 0.9, 2: 0.03, 3: 0.0, 4: 0.05, 5: 0.6, 6: 0.0}
             for cy in range(0, cfg.ny - cell + 1, cell):
                 for cx in range(0, cfg.nx - cell + 1, cell):
                     x = cx + rng.uniform(0.2, 0.8) * cell
@@ -196,8 +198,8 @@ class VoxelWorld:
                     rows.append((x, y, base, trunk, radius, crown, crown_h, 1.0 if conifer else 0.0))
             # Boulders (mountains, taiga, plains, shore) and bushes (forest edges, plains, dry land)
             cell = int(round(2.5 / vs))
-            boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08}
-            bush = {0: 0.10, 1: 0.18, 2: 0.10, 3: 0.0, 4: 0.02, 5: 0.06}
+            boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08, 6: 0.15}
+            bush = {0: 0.10, 1: 0.18, 2: 0.10, 3: 0.0, 4: 0.02, 5: 0.06, 6: 0.0}
             for cy in range(0, cfg.ny - cell + 1, cell):
                 for cx in range(0, cfg.nx - cell + 1, cell):
                     x = cx + rng.uniform(0.15, 0.85) * cell
@@ -238,11 +240,140 @@ class VoxelWorld:
             trees = np.zeros((1, 8), dtype=np.float32)
         return trees, cells, treetop
 
+    def _erode(self, h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Hydraulic erosion of the height field (voxels), on a grid of 40 cm: gullies, valleys, fans of sediment.
+        Returns the eroded heights and the flow of water per column (high in the channels of streams). The change
+        fades out near the edges of the world, where the far terrain (not eroded) takes over."""
+        cfg, dev = self.config, self.device
+        k = max(int(round(0.4 / cfg.voxel)), 1)
+        gy, gx = cfg.ny // k, cfg.nx // k
+        coarse = h[: gy * k, : gx * k].reshape(gy, k, gx, k).mean((1, 3)).astype(np.float32)
+        cell = k  # voxels per cell: heights in cells
+        start = coarse / cell
+        cur = upload_f32(start, device=dev)
+        flow_total = np.zeros((gy, gx), np.float32)
+        n = 4096
+        rng = np.random.default_rng(cfg.seed * 13 + 1)
+        prm = np.array([0.3, 4.0, 0.05, 0.1, 0.02, 4.0, 0.01, 80, 0, 0, 0, 0, 0, 0, 0, 0], np.float32)
+        for batch in range(int(cfg.erosion)):
+            prm[8] = batch * 7919 + cfg.seed
+            seeds = rng.integers(0, 2**31 - 1, n, dtype=np.int64).astype(np.int32)
+            delta, flow = ero_droplets(seeds, cur, prm, device=dev)
+            cur = ero_apply(cur, delta, device=dev)
+            flow_total += flow.numpy()
+        change = (cur.numpy() - start) * cell
+        # The noise of single drops smoothed out (keep the gullies, not the speckle)
+        for _ in range(2):
+            p_ = np.pad(change, 1, mode="edge")
+            change = (p_[:-2, 1:-1] + p_[2:, 1:-1] + p_[1:-1, :-2] + p_[1:-1, 2:] + 2 * p_[1:-1, 1:-1]) / 6.0
+        # Fade to nothing over the last 6 m near the edges
+        fade_y = np.clip(np.minimum(np.arange(gy), gy - 1 - np.arange(gy)) * k * cfg.voxel / 6.0, 0, 1)
+        fade_x = np.clip(np.minimum(np.arange(gx), gx - 1 - np.arange(gx)) * k * cfg.voxel / 6.0, 0, 1)
+        # The sediment carried off the map (and the clamp of each batch) lowers the land on average: given back
+        # evenly, so that the coasts stay where the noise put them
+        change -= change.mean()
+        change *= fade_y[:, None] * fade_x[None, :]
+        flow_total *= fade_y[:, None] * fade_x[None, :]
+        # Back to the columns (bilinear)
+        yy = (np.arange(cfg.ny) + 0.5) / k - 0.5
+        xx = (np.arange(cfg.nx) + 0.5) / k - 0.5
+        y0 = np.clip(np.floor(yy).astype(int), 0, gy - 2)
+        x0 = np.clip(np.floor(xx).astype(int), 0, gx - 2)
+        fy = np.clip(yy - y0, 0, 1)[:, None]
+        fx = np.clip(xx - x0, 0, 1)[None, :]
+
+        def up(a):
+            return ((a[y0][:, x0] * (1 - fx) + a[y0][:, x0 + 1] * fx) * (1 - fy)
+                    + (a[y0 + 1][:, x0] * (1 - fx) + a[y0 + 1][:, x0 + 1] * fx) * fy)  # fmt: skip
+
+        return (h + up(change)).astype(np.float32), up(flow_total).astype(np.float32)
+
+    def _rivers(self, h: np.ndarray, count: int) -> tuple[np.ndarray, np.ndarray, list]:
+        """Streams carved from high ground down to the sea level: each follows the steepest descent of the smoothed
+        relief (through pits, by their lowest outlet), its bed never climbing; banks sloped. Returns the new heights
+        (voxels), the level of the water in the channels (m, 0 elsewhere) and the springs (x, y in m)."""
+        cfg, vs = self.config, self.config.voxel
+        k = max(int(round(0.4 / vs)), 1)
+        gy, gx = cfg.ny // k, cfg.nx // k
+        c = h[: gy * k, : gx * k].reshape(gy, k, gx, k).mean((1, 3)) * vs  # m, cells of 40 cm
+        sm = c.copy()
+        for _ in range(12):
+            p_ = np.pad(sm, 1, mode="edge")
+            sm = (p_[:-2, 1:-1] + p_[2:, 1:-1] + p_[1:-1, :-2] + p_[1:-1, 2:] + 2 * p_[1:-1, 1:-1]) / 6.0
+        rng = np.random.default_rng(cfg.seed * 31 + 7)
+        margin = int(8.0 / (k * vs))
+        if gy <= 4 * margin or gx <= 4 * margin:
+            # A small world: no room for streams
+            return h, np.zeros_like(h), []
+        inner = sm[margin:-margin, margin:-margin]
+        level = np.zeros((gy, gx), np.float32)
+        bed_map = np.full((gy, gx), np.inf, np.float32)
+        springs = []
+        tries = 0
+        while len(springs) < count and tries < 200:
+            tries += 1
+            j, i = rng.integers(0, inner.shape[0]), rng.integers(0, inner.shape[1])
+            j, i = j + margin, i + margin
+            if sm[j, i] < np.percentile(inner, 70) or sm[j, i] > cfg.snow_line - 2.0:
+                continue
+            # Walk down
+            path = [(j, i)]
+            seen = {(j, i)}
+            while c[path[-1]] > cfg.sea_level - 0.3 and len(path) < 4 * (gx + gy):
+                y, x = path[-1]
+                best, bv = None, np.inf
+                for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+                    q = (y + dy, x + dx)
+                    if 0 <= q[0] < gy and 0 <= q[1] < gx and q not in seen and sm[q] < bv:
+                        best, bv = q, sm[q]
+                if best is None or not (2 <= best[0] < gy - 2 and 2 <= best[1] < gx - 2):
+                    break
+                path.append(best)
+                seen.add(best)
+            if len(path) < 30 or c[path[-1]] > cfg.sea_level + 0.5:
+                continue
+            # Bed: under the smoothed relief, never climbing; depth and width growing downstream
+            bed = np.inf
+            for n, (y, x) in enumerate(path):
+                f = n / len(path)
+                depth, width = 0.35 + 0.5 * f, 0.8 + 1.4 * f  # m
+                bed = min(bed, sm[y, x] - depth)
+                r = int(np.ceil(width * 2.0 / (k * vs)))
+                for yy in range(max(y - r, 0), min(y + r + 1, gy)):
+                    for xx in range(max(x - r, 0), min(x + r + 1, gx)):
+                        d = np.hypot(yy - y, xx - x) * k * vs
+                        if d <= width * 2.0:
+                            bank = bed + (max(d - width * 0.5, 0.0) / width) ** 2 * depth * 1.6
+                            bed_map[yy, xx] = min(bed_map[yy, xx], bank)
+                            if d <= width * 0.6:
+                                level[yy, xx] = max(level[yy, xx], bed + depth * 0.75)
+            y, x = path[0]
+            springs.append(((x + 0.5) * k * vs, (y + 0.5) * k * vs))
+        # Carve: the columns go down to the bed (only down), at the resolution of the columns
+        yy = np.minimum(np.arange(cfg.ny) // k, gy - 1)
+        xx = np.minimum(np.arange(cfg.nx) // k, gx - 1)
+        bed_full = bed_map[yy][:, xx] / vs
+        out = np.minimum(h, np.where(np.isfinite(bed_full), bed_full, h)).astype(np.float32)
+        lvl = level[yy][:, xx].astype(np.float32)
+        return out, lvl, springs
+
     def generate(self) -> None:
         """Builds the world: map of the columns, trees, brick classification and slots, then the stored bricks."""
         dev, prm, cfg = self.device, self._gen_params(), self.config
         height, biome, moisture = vox_columns(np.zeros((cfg.ny, cfg.nx), np.float32), prm, device=dev)
         h, bm = height.numpy(), biome.numpy()
+        self.flow = np.zeros_like(h)
+        if cfg.erosion > 0:
+            h, self.flow = self._erode(h)
+        self.river_level, self.springs = np.zeros_like(h), []
+        if cfg.rivers > 0:
+            h, self.river_level, self.springs = self._rivers(h, cfg.rivers)
+        if cfg.erosion > 0 or cfg.rivers > 0:
+            height = upload_f32(h, device=dev)
+        if cfg.rivers > 0:
+            # Biome 6: the bed of a stream (pebbles and sand, nothing grows)
+            bm = np.where(self.river_level > 0, 6, bm).astype(np.int32)
+            biome = upload_i32(bm, device=dev)
         self.heightmap, self.biome = h * cfg.voxel, bm
         trees, cells, treetop = self._trees(h, bm)
         self.tree_count = int(((trees[:, 3] > 0) & (trees[:, 7] < 1.5)).sum())
@@ -419,7 +550,8 @@ class VoxelWorld:
             extra["water_ground"] = np.round(self.water.ground.numpy() / self.config.voxel).astype(np.int16)
         np.savez_compressed(
             path, config=json.dumps(asdict(self.config)), index=self.index.numpy(), mat=self.mat.numpy()[: self.stored * 128],
-            stored=self.stored, heightmap=self.heightmap.astype(np.float32), biome=self.biome.astype(np.int8), **extra,
+            stored=self.stored, heightmap=self.heightmap.astype(np.float32), biome=self.biome.astype(np.int8),
+            springs=np.array(getattr(self, "springs", []), np.float32).reshape(-1, 2), **extra,
         )  # fmt: skip
 
     @classmethod
@@ -437,6 +569,7 @@ class VoxelWorld:
             w._counter = upload_i32(np.array([w.stored], np.int32), device=device)
             w.heightmap, w.biome = d["heightmap"].astype(np.float64), d["biome"].astype(np.int32)
             w.tree_count = 0
+            w.springs = [tuple(p) for p in d["springs"]] if "springs" in d else []
             water = d["water"].astype(np.float32) if "water" in d else None
             ground = d["water_ground"].astype(np.float32) * w.config.voxel if "water_ground" in d else None
         if water is not None:

@@ -45,6 +45,7 @@ class VoxelWater:
         # Rain on the layer (m per real second; the weather converts from game time), and how fast a thin film soaks
         # in; `raindrops` (0 to 1) draws the rings of the drops on the surface
         self.rain, self.infiltration, self.raindrops, self.evaporation = 0.0, 0.0, 0.0, 0.0
+        self.spring_rate = 0.08  # m³/s of each spring (a brook)
         dev, shape = self.device, self.shape
         zero = np.zeros(shape, np.float32)
         if ground is not None:
@@ -54,8 +55,18 @@ class VoxelWater:
         if depth is None:
             g = self.ground.numpy()
             depth = np.maximum(cfg.sea_level - g, 0.0).astype(np.float32) if fill else zero
+            rl = getattr(world, "river_level", None)
+            if rl is not None and fill:
+                # Streams: water up to their level in their channels
+                depth = np.maximum(depth, np.where(rl > 0, rl - g, 0.0)).astype(np.float32)
             self.ground = upload_f32(g, device=dev)
         self.h = upload_f32(np.asarray(depth, np.float32), device=dev)
+        # Springs: a steady flow at the head of each stream (m³/s per cell, real seconds)
+        src = np.zeros(self.shape, np.float32)
+        for sx, sy in getattr(world, "springs", []):
+            i, j = int(sx / self.cell), int(sy / self.cell)
+            src[max(j - 2, 0) : j + 3, max(i - 2, 0) : i + 3] = self.spring_rate / 25.0
+        self.sources = upload_f32(src, device=dev)
         self.flux = tuple(upload_f32(zero, device=dev) for _ in range(4))
         self.vx = self.vy = upload_f32(zero, device=dev)
         self.state = upload_f32(np.zeros((particles, 8), np.float32), device=dev)
@@ -146,7 +157,7 @@ class VoxelWater:
         for k in range(n):
             prm[4] = 1.0 if k == 0 else 0.0
             self.flux = vw_flux(self.h, self.ground, *self.flux, fprm, device=dev)
-            self.h, self.vx, self.vy = vw_depth(self.h, *self.flux, dv, self.ground, prm, device=dev)
+            self.h, self.vx, self.vy = vw_depth(self.h, *self.flux, dv, self.ground, self.sources, prm, device=dev)
         sprm = np.array([self.cell, (self.frame * 977 + 13) & 0xFFFFFF, 0.35, 40.0, self.pool, WET, 0.0, 0.0], np.float32)
         self.state, self.counter = vw_spawn(self.h, self.ground, *self.flux, sprm, out=(self.state, self.counter), device=dev)
         self.time += dt

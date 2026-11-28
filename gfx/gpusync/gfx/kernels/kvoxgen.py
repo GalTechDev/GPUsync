@@ -200,6 +200,13 @@ def vox_fill_map(
             hg = height[y, x]
             top = int(gs.floor(hg))
             kind = biome[y, x]
+            # Steep ground (cliffs, the walls of gullies): bare rock, in strata
+            xa = gs.min(x + 1, height.shape[1] - 1)
+            xb = gs.max(x - 1, 0)
+            ya = gs.min(y + 1, height.shape[0] - 1)
+            yb = gs.max(y - 1, 0)
+            slope = gs.max(gs.abs(height[y, xa] - height[y, xb]), gs.abs(height[ya, x] - height[yb, x])) * 0.5
+            cliff = 1 if slope > 1.4 and kind != 3 and kind != 6 else 0
             for half in range(2):
                 word = gs.u32(0)
                 for k in range(4):
@@ -211,7 +218,12 @@ def vox_fill_map(
                         # Surface and layers by biome
                         if depth == 0:
                             m = 1
-                            if kind == 2:
+                            if kind == 6:
+                                # River bed: pebbles, sand in the slow parts
+                                m = 9 if ((x * 7 + y * 13) // gs.max(int(4.0 * prm[19]), 1)) % 5 != 0 else 4
+                            elif cliff != 0:
+                                m = 3 if (z // gs.max(int(3.0 * prm[19]), 1)) % 4 != 0 else 14
+                            elif kind == 2:
                                 m = 23
                             elif kind == 3:
                                 m = 4
@@ -227,7 +239,11 @@ def vox_fill_map(
                                     m = 5
                         elif depth <= dirt:
                             m = 2
-                            if kind == 3:
+                            if cliff != 0:
+                                m = 3 if (z // gs.max(int(3.0 * prm[19]), 1)) % 4 != 0 else 14
+                            elif kind == 6:
+                                m = 9 if depth < 2 else 10
+                            elif kind == 3:
                                 m = 4
                                 if float(depth) > 3.0 * prm[19] and float(z) < prm[4] - 6.0 * prm[19]:
                                     m = 10
@@ -368,7 +384,7 @@ def vox_fill_map(
                         gcol = gs.u32(x) * gs.u32(2246822519) ^ gs.u32(y) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
                         gcol = (gcol ^ (gcol >> gs.u32(15))) * gs.u32(2654435761)
                         gcol = gcol ^ (gcol >> gs.u32(13))
-                        if m == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
+                        if m == 0 and cliff == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
                             groll = float(gcol & gs.u32(1023)) / 1023.0
                             gh = 0.0
                             # Patches: denser in meadows (value of a coarse hash of 1.6 m cells)
@@ -394,3 +410,97 @@ def vox_fill_map(
                                     m = 36
                     word = word | (gs.u32(m) << gs.u32(k * 8))
                 gs.write(mat, s * 128 + half * 64 + col, word)
+
+
+# ───────────────────────── Erosion ─────────────────────────
+
+
+@gs.kernel(grid=("n",))
+def ero_droplets(
+    seeds: gs.i32["n"],
+    height: gs.f32["gy", "gx"],
+    prm: gs.f32["c16"],
+    delta: gs.Out[gs.f32["gy", "gx"]],
+    flow: gs.Out[gs.f32["gy", "gx"]],
+):
+    """Hydraulic erosion by droplets (Beyer 2015): each thread a raindrop that runs down the height field, picks up
+    sediment where it speeds up and can carry more, drops it where it slows down or climbs; `delta` gathers the
+    changes of height, `flow` where the water went (the channels of the rivers). Heights in cells. `prm`: 0 inertia,
+    1 capacity, 2 erosion rate, 3 deposition rate, 4 evaporation, 5 gravity, 6 least slope, 7 steps, 8 seed."""
+    d = gs.index()
+    gy = height.shape[0]
+    gx = height.shape[1]
+    hs = gs.u32(seeds[d]) * gs.u32(2654435761) ^ gs.u32(int(prm[8]))
+    hs = (hs ^ (hs >> gs.u32(16))) * gs.u32(2246822519)
+    hs = hs ^ (hs >> gs.u32(13))
+    px = float(hs & gs.u32(65535)) / 65536.0 * float(gx - 2) + 0.5
+    hs = (hs ^ (hs >> gs.u32(16))) * gs.u32(3266489917)
+    py = float(hs & gs.u32(65535)) / 65536.0 * float(gy - 2) + 0.5
+    dx = 0.0
+    dy = 0.0
+    speed = 1.0
+    water = 1.0
+    sediment = 0.0
+    for step in range(96):
+        if step >= int(prm[7]):
+            break
+        ix = int(px)
+        iy = int(py)
+        if ix < 0 or iy < 0 or ix >= gx - 1 or iy >= gy - 1:
+            break
+        fx = px - float(ix)
+        fy = py - float(iy)
+        h00 = height[iy, ix]
+        h10 = height[iy, ix + 1]
+        h01 = height[iy + 1, ix]
+        h11 = height[iy + 1, ix + 1]
+        gxd = (h10 - h00) * (1.0 - fy) + (h11 - h01) * fy
+        gyd = (h01 - h00) * (1.0 - fx) + (h11 - h10) * fx
+        hold = h00 * (1.0 - fx) * (1.0 - fy) + h10 * fx * (1.0 - fy) + h01 * (1.0 - fx) * fy + h11 * fx * fy
+        dx = dx * prm[0] - gxd * (1.0 - prm[0])
+        dy = dy * prm[0] - gyd * (1.0 - prm[0])
+        ln = gs.sqrt(dx * dx + dy * dy)
+        if ln < 1e-6:
+            break
+        dx = dx / ln
+        dy = dy / ln
+        nx_ = px + dx
+        ny_ = py + dy
+        jx = int(nx_)
+        jy = int(ny_)
+        if jx < 0 or jy < 0 or jx >= gx - 1 or jy >= gy - 1:
+            break
+        gfx_ = nx_ - float(jx)
+        gfy_ = ny_ - float(jy)
+        hnew = height[jy, jx] * (1.0 - gfx_) * (1.0 - gfy_) + height[jy, jx + 1] * gfx_ * (1.0 - gfy_) + height[jy + 1, jx] * (1.0 - gfx_) * gfy_ + height[jy + 1, jx + 1] * gfx_ * gfy_
+        dh = hnew - hold
+        cap = gs.max(-dh, prm[6]) * speed * water * prm[1]
+        if sediment > cap or dh > 0.0:
+            amount = gs.min(dh, sediment) if dh > 0.0 else (sediment - cap) * prm[3]
+            sediment -= amount
+            gs.atomic_add(delta, (iy, ix), amount * (1.0 - fx) * (1.0 - fy))
+            gs.atomic_add(delta, (iy, ix + 1), amount * fx * (1.0 - fy))
+            gs.atomic_add(delta, (iy + 1, ix), amount * (1.0 - fx) * fy)
+            gs.atomic_add(delta, (iy + 1, ix + 1), amount * fx * fy)
+        else:
+            amount = gs.min((cap - sediment) * prm[2], -dh)
+            # Taken from the 3 × 3 cells around (a wider bed than one cell)
+            for c in range(9):
+                cx = gs.min(gs.max(ix + c % 3 - 1, 0), gx - 1)
+                cy = gs.min(gs.max(iy + c // 3 - 1, 0), gy - 1)
+                wgt = 0.25 if c == 4 else (0.125 if (c % 2) == 1 else 0.0625)
+                gs.atomic_add(delta, (cy, cx), -amount * wgt)
+            sediment += amount
+        gs.atomic_add(flow, (iy, ix), water)
+        speed = gs.sqrt(gs.max(speed * speed - dh * prm[5], 0.0))
+        water = water * (1.0 - prm[4])
+        px = nx_
+        py = ny_
+
+
+@gs.kernel
+def ero_apply(height: gs.f32["gy", "gx"], delta: gs.f32["gy", "gx"]) -> gs.f32["gy", "gx"]:
+    """The height after a batch of droplets, the change of one batch limited (thousands of drops run at once on the
+    same heights: unbounded, their sum would dig pits that grow from batch to batch)."""
+    j, i = gs.index()
+    return height[j, i] + gs.min(gs.max(delta[j, i], -0.25), 0.25)

@@ -106,11 +106,13 @@ def vw_depth(
     fu: gs.f32["ny", "nx"],
     dv: gs.f32["ny", "nx"],
     g: gs.f32["ny", "nx"],
+    src: gs.f32["ny", "nx"],
     prm: gs.f32["c16"],
 ) -> (gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"]):
     """New depth (inflows − outflows, plus the volume `dv` × `prm[4]` brought by particles) and the velocity of the
     water (m/s, x and y). `prm`: 0 time step, 2 cell size, 4 share of `dv` to add, 6 rain (m/s), 7 infiltration of
-    thin films (m/s), 8 evaporation of deeper water (m/s), 9 sea level (m) held at the edges of the world."""
+    thin films (m/s), 8 evaporation of deeper water (m/s), 9 sea level (m) held at the edges of the world. `src`:
+    springs (m³/s per cell)."""
     j, i = gs.index()
     ny = h.shape[0]
     nx = h.shape[1]
@@ -132,7 +134,7 @@ def vw_depth(
     inflow = from_left + from_right + from_down + from_up
     outflow = fl[j, i] + fr[j, i] + fd[j, i] + fu[j, i]
     old = h[j, i]
-    nh = gs.max(old + dt * (inflow - outflow) / (l * l) + dv[j, i] * prm[4] / (l * l) + prm[6] * dt, 0.0)
+    nh = gs.max(old + dt * (inflow - outflow + src[j, i]) / (l * l) + dv[j, i] * prm[4] / (l * l) + prm[6] * dt, 0.0)
     # A thin film soaks into the ground (lakes keep their water)
     if nh < 0.03:
         nh = gs.max(nh - prm[7] * dt, 0.0)
