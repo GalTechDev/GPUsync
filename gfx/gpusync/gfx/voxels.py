@@ -123,6 +123,8 @@ class VoxelConfig:
     trees: bool = True
     erosion: int = 48  # batches of 4096 raindrops eroding the terrain (0: none)
     rivers: int = 2  # streams carved from a spring on high ground down to the sea
+    origin: tuple = (0.0, 0.0)  # where its corner sits (m), for a world around another one
+    ramp: tuple | None = None  # (span, centre x, centre y) of the slope across the land (m); None: this world's
     headroom: float = 0.5  # extra stored bricks for edits, as a share of the generated ones
 
 
@@ -149,6 +151,8 @@ class VoxelWorld:
         self.light = None  # a `VoxelLight` (glow of lamps and fire, sky light), read by `render`
         self.weather = None  # a `VoxelWeather` (snow cover, wet ground, seasons), read by `render`
         self.gi = None  # a `VoxelGI` (bounced light traced and denoised), used by `render`
+        self.far_enabled = True  # the far relief beyond the voxels (off when a `VoxelLandscape` ring takes over)
+        self.landscape = None
         self.time = 0.0  # seconds of play, for what flickers
         self.version = 0  # counts the changes of the voxels (caches compare it)
         if generate:
@@ -164,6 +168,10 @@ class VoxelWorld:
                      cfg.continents / vs, cfg.moisture_scale / vs, cfg.snow_line / vs)  # fmt: skip
         prm[12:16] = (cfg.caves, cfg.cave_scale / vs, cfg.cave_depth / vs, cfg.dirt_depth / vs)
         prm[19] = 0.1 / vs
+        # Where this world sits (its corner, m) and the slope it shares with the world it belongs to
+        prm[16], prm[17] = cfg.origin[0] / vs, cfg.origin[1] / vs
+        span, cx, cy = cfg.ramp if cfg.ramp else (cfg.nx * vs, cfg.nx * vs / 2, cfg.ny * vs / 2)
+        prm[20], prm[21], prm[22] = span / vs, cx / vs, cy / vs
         return prm
 
     def _trees(self, height: np.ndarray, biome: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -606,6 +614,11 @@ class VoxelWorld:
         prm[42], prm[43] = (0.5, 0.5) if jitter is None else jitter
         far = self.far_terrain()
         prm[44:48] = (*far[2], self.config.sea_level)
+        if not self.far_enabled:
+            prm[46] = 0.0
+        fp = getattr(self, "sea_footprint", None)
+        if fp is not None:
+            prm[54], prm[55:59] = 1.0, fp
         prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], light["down"], ground
         prm[16], prm[17], prm[18] = haze, 3000.0, light["sky_scale"]
         prm[19:22], prm[22] = light["night_sky"], light["night"]
@@ -652,12 +665,14 @@ class VoxelWorld:
             n, cell = self.FAR_CELLS, self.FAR_CELL
             step = cell / vs
             prm = self._gen_params()
-            prm[16] = cfg.nx / 2 - n * step / 2
-            prm[17] = cfg.ny / 2 - n * step / 2
+            prm[16] += cfg.nx / 2 - n * step / 2
+            prm[17] += cfg.ny / 2 - n * step / 2
             prm[18] = step
             h, bm, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
             both = np.stack([h.numpy() * vs, bm.numpy()], axis=-1).astype(np.float32)
-            self._far = far = (upload_f32(both, device=self.device), None, (prm[16] * vs, prm[17] * vs, cell))
+            # Its corner in the frame of this world (its own voxels start at 0)
+            self._far = far = (upload_f32(both, device=self.device), None,
+                               (prm[16] * vs - cfg.origin[0], prm[17] * vs - cfg.origin[1], cell))  # fmt: skip
         return far
 
 

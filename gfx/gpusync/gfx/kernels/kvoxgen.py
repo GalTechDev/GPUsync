@@ -9,7 +9,8 @@
 amplitude, 8 horizontal scale of the hills (voxels), 9 scale of the continents, 10 scale of the moisture,
 11 snow line, 12 cave threshold, 13 scale of the caves, 14 minimum depth of the caves, 15 dirt depth, 16-17 offset of
 the columns and 18 their step (voxels; `vox_columns` only, 0: the world itself), 19 voxels per 10 cm (the sizes of
-details: shore, ore clusters, trunks, are given at 10 cm)."""
+details: shore, ore clusters, trunks, are given at 10 cm), 20 span of the slope across the world (voxels), 21-22 its
+centre (voxels, in the frame of the columns: a world placed elsewhere shares the slope of the first one)."""
 
 import gpusync as gs
 
@@ -74,7 +75,7 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
     hd = gs.u32(int(prm[3])) * gs.u32(2654435761)
     hd = (hd ^ (hd >> gs.u32(15))) * gs.u32(2246822519)
     tilt = float(hd & gs.u32(65535)) / 65535.0 * 6.2831853
-    ramp = ((x / (prm[0] * 8.0) - 0.5) * gs.cos(tilt) + (y / (prm[1] * 8.0) - 0.5) * gs.sin(tilt)) * 2.0
+    ramp = ((x - prm[21]) / prm[20] * gs.cos(tilt) + (y - prm[22]) / prm[20] * gs.sin(tilt)) * 2.0
     continent = gs.min(gs.max(0.8 * ramp + (val[0] - 0.5) * 2.5, -1.0), 1.0)
     hills = gs.min(gs.max((val[1] - 0.5) * 3.0, -1.0), 1.0)
     mountain_mask = gs.min(gs.max((continent - 0.25) * 2.5, 0.0), 1.0)

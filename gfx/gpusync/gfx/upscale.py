@@ -30,7 +30,9 @@ class TemporalUpscaler:
     def render(self, world, sky, cam, width: int, height: int, **kw) -> tuple:
         jx, jy = PATTERN[self.frame % 4]
         hw, hh = width // 2, height // 2
-        r, g, b, cell, dist = world.render(sky, cam, hw, hh, jitter=(0.25 + 0.5 * jx, 0.25 + 0.5 * jy), **kw)
+        # A world with a coarse ring around it renders both
+        src = world.landscape if getattr(world, "landscape", None) is not None else world
+        r, g, b, cell, dist = src.render(sky, cam, hw, hh, jitter=(0.25 + 0.5 * jx, 0.25 + 0.5 * jy), **kw)
         if self.history is None or self.history[0].shape != (height, width):
             zero = np.zeros((height, width), np.float32)
             self.history = (zero, zero, zero, np.full((height, width), 1e30, np.float32))

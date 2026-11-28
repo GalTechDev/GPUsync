@@ -33,3 +33,23 @@ def test_far_terrain_continues_the_world():
     lower = d[16:, :]
     assert (lower < 1e29).all(), "no hole to the sky below the horizon"
     assert (c[16:, :] < 0).mean() > 0.5, "mostly far terrain there"
+
+
+def test_coarse_ring_continues_the_detailed_world():
+    from gpusync.gfx.voxland import VoxelLandscape
+
+    w, sky = setup()
+    land = VoxelLandscape(w, scale=4, extent=4)
+    # The ring's ground just outside the detailed world matches its edge (same noise, same slope)
+    vs = land.ring.config.voxel
+    s = land.shift
+    edge = w.heightmap[:, -1].mean()
+    j0 = int((s[1] + 2.0) / vs)
+    j1 = int((s[1] + w.size[1] - 2.0) / vs)
+    i = int((s[0] + w.size[0] + 0.5) / vs)
+    ring = land.ring.heightmap[j0:j1, i].mean()
+    assert abs(ring - edge) < 0.6
+    # From inside, looking outward over the edge: the ring answers (no hole down to the void)
+    cam = sky.camera(np.array([w.size[0] - 1.0, w.size[1] / 2, 12.0]), 90.0, -25.0, 50.0)
+    r, g, b, cell, dist = land.render(sky, cam, 32, 24)
+    assert (dist.numpy()[12:, :] < 1e29).all()

@@ -199,7 +199,8 @@ def vox_render(
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
     of the sun for its soft shadows (radians), 51 longest bounce ray (steps), 52 bounce rays in one pixel of four
-    per frame (1) or in all (0), 53 brightest bounce sample (luminance).
+    per frame (1) or in all (0), 53 brightest bounce sample (luminance), 54 sea plane at the sea level (1), 55-58 the
+    rectangle (x0, y0, x1, y1, m) where it is not drawn.
 
     Outputs: radiance (RGB, with the bounced light already added when 48 is 0, without it otherwise), voxel seen,
     distance; then the bounced light (the radiance arriving, to multiply by the albedo; noisy, one sample), what it
@@ -990,6 +991,44 @@ def vox_render(
             out_r = fcol_r * ffade + sky_r * (1.0 - ffade)
             out_g = fcol_g * ffade + sky_g * (1.0 - ffade)
             out_b = fcol_b * ffade + sky_b * (1.0 - ffade)
+    # Sea of a world without a water layer (the coarse ring around the detailed world): the plane at sea level, before
+    # what the ray hit, outside the footprint `prm[55:59]` (x0, y0, x1, y1 in m) that has water of its own
+    sea_hit = 0
+    if prm[54] > 0.0 and vdz < 0.0 and cam[2] > prm[47]:
+        ts = (prm[47] - cam[2]) / vdz
+        seen_t = 1e30
+        if hit_cell >= 0:
+            seen_t = hit_t * vs
+        elif far_hit != 0:
+            seen_t = far_d
+        sxp = cam[0] + vdx * ts
+        syp = cam[1] + vdy * ts
+        inside = sxp > prm[55] and syp > prm[56] and sxp < prm[57] and syp < prm[58]
+        if ts < seen_t and not inside and ts < 2500.0:
+            sea_hit = 1
+            # Depth under the plane along the view, to the bottom (the voxels or the far relief)
+            wdep = gs.min(seen_t - ts, 60.0) if seen_t < 1e29 else 60.0
+            fre = 0.02 + 0.98 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
+            deep = (prm[7] * gs.max(prm[6], 0.0) + 3.14159265 * prm[11]) / 3.14159265
+            tr_r = gs.exp(-0.42 * wdep)
+            tr_g = gs.exp(-0.10 * wdep)
+            tr_b = gs.exp(-0.075 * wdep)
+            # The light that lit the bottom came down through the water too
+            vdep = gs.max(prm[47] - (cam[2] + vdz * seen_t), 0.0) / gs.max(prm[6], 0.2) if seen_t < 1e29 else 60.0
+            bot_r = out_r * gs.exp(-0.42 * vdep) * 0.7 if seen_t < 1e29 else 0.0
+            bot_g = out_g * gs.exp(-0.10 * vdep) * 0.7 if seen_t < 1e29 else 0.0
+            bot_b = out_b * gs.exp(-0.075 * vdep) * 0.72 if seen_t < 1e29 else 0.0
+            # Haze already applied to the bottom at its distance: undone roughly by taking the bottom as is
+            sea_r = (bot_r * tr_r + 0.004 * deep * (1.0 - tr_r)) * (1.0 - fre) + sky_r * fre
+            sea_g = (bot_g * tr_g + 0.022 * deep * (1.0 - tr_g)) * (1.0 - fre) + sky_g * fre
+            sea_b = (bot_b * tr_b + 0.030 * deep * (1.0 - tr_b)) * (1.0 - fre) + sky_b * fre
+            sfade = gs.exp(-ts / prm[16])
+            out_r = sea_r * sfade + sky_r * (1.0 - sfade)
+            out_g = sea_g * sfade + sky_g * (1.0 - sfade)
+            out_b = sea_b * sfade + sky_b * (1.0 - sfade)
+            far_hit = 1
+            far_d = ts
+            hit_cell = -1
     if glass_n > 0:
         # Seen through glass: tinted, plus the sky mirrored by its first face (Fresnel, n = 1.5)
         gd = dx if glass_axis == 0 else (dy if glass_axis == 1 else dz)
@@ -1066,3 +1105,30 @@ def vox_restore(
     if v >= 0:
         for w in range(128):
             gs.write(mat, v * 128 + w, words[i * 128 + w])
+
+
+@gs.kernel
+def vox_merge(
+    r: gs.f32["h", "w"], g: gs.f32["h", "w"], b: gs.f32["h", "w"], cell: gs.i32["h", "w"], dist: gs.f32["h", "w"],
+    r2: gs.f32["h", "w"], g2: gs.f32["h", "w"], b2: gs.f32["h", "w"], dist2: gs.f32["h", "w"],
+) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.i32["h", "w"], gs.f32["h", "w"]):
+    """Two renders of the same view merged: the nearest of each pixel (the second has no voxel to pick)."""
+    y, x = gs.index()
+    if dist2[y, x] < dist[y, x]:
+        return r2[y, x], g2[y, x], b2[y, x], -1, dist2[y, x]
+    return r[y, x], g[y, x], b[y, x], cell[y, x], dist[y, x]
+
+
+@gs.kernel(grid="bricks")
+def vox_carve(
+    bricks: gs.i32["n"], dims: gs.i32["c3"], rect: gs.i32["c4"], floor: gs.i32["fy", "fx"], index: gs.Out[gs.i32["nb"]]
+):
+    """In the rectangle of brick columns `rect` (x0, y0, x1, y1, excluded end), bricks not entirely below `floor`
+    (bricks, per column of the rectangle) become air: what is left lies under the ground of the world placed there."""
+    i = gs.index()
+    bx = i % dims[0]
+    by = (i // dims[0]) % dims[1]
+    bz = i // (dims[0] * dims[1])
+    if bx >= rect[0] and by >= rect[1] and bx < rect[2] and by < rect[3]:
+        if bz >= floor[by - rect[1], bx - rect[0]]:
+            gs.write(index, i, -1)
