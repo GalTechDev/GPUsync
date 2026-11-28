@@ -142,6 +142,7 @@ class VoxelConfig:
     erosion: int = 0  # batches of 4096 raindrops eroding the terrain (0: none; the noise is eroded already)
     rivers: int = 0  # streams traced from a spring down to the sea over this world's map (0: the rivers of the noise)
     origin: tuple | None = None  # where its corner sits in the endless land (m); None: on the nearest dry land
+    floor: float = 0.0  # altitude of its bottom in the land (m): a world streamed up and down the mountains moves it
     ramp: tuple | None = None  # unused (the land has no slope across a world any more: it is endless)
     headroom: float = 0.5  # extra stored bricks for edits, as a share of the generated ones
 
@@ -232,6 +233,10 @@ class VoxelWorld:
         # Where this world sits (its corner, m): the noise is a function of the position in the endless land
         prm[16], prm[17] = cfg.origin[0] / vs, cfg.origin[1] / vs
         prm[20], prm[21] = cfg.river_size / vs, cfg.climate / vs
+        # Heights relative to the world's floor: the levels of the land shifted by it (the shapes are the same), and
+        # the floor itself for what depends on the altitude (caves, ores, strata)
+        prm[4], prm[5], prm[11] = (cfg.sea_level - cfg.floor) / vs, (cfg.base_height - cfg.floor) / vs, (cfg.snow_line - cfg.floor) / vs
+        prm[22] = round(cfg.floor / vs)
         return prm
 
     def _origin_vox(self) -> tuple:
@@ -246,14 +251,14 @@ class VoxelWorld:
         `pad` voxels around it (props standing just outside reach in)."""
         cfg, vs = self.config, self.config.voxel
         k = 0.1 / vs  # sizes below are given in voxels of 10 cm
-        sea = cfg.sea_level / vs
+        sea = (cfg.sea_level - cfg.floor) / vs  # (heights are above the world's floor)
         rows = []
         if cfg.trees and cfg.old_trees:
             # The trees of the land drawn simply (by the fill kernel: nothing is grown), for coarse worlds seen from
             # afar: the same places, species, sizes and colours as the grown ones
             from .voxtrees import simple_forest
 
-            for row in simple_forest(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad, sea=cfg.sea_level):
+            for row in simple_forest(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad, sea=cfg.sea_level - cfg.floor):
                 if row[2] + row[3] + row[6] < cfg.nz - 2:
                     rows.append(row)
         if cfg.trees:
@@ -487,7 +492,7 @@ class VoxelWorld:
             from .voxtrees import forest
 
             ox_, oy_ = self._origin_vox()
-            segs, tufts, trunks = forest(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad), sea=cfg.sea_level)
+            segs, tufts, trunks = forest(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad), sea=cfg.sea_level, floor=int(round(cfg.floor / cfg.voxel)))
             # Back into this world's frame (trees of the margin reach in; what falls outside is not drawn)
             segs[:, [0, 1, 3, 4]] -= pad
             tufts[:, [0, 1]] -= pad
@@ -675,6 +680,11 @@ class VoxelWorld:
             self.physics.activate_bricks(lo, span)
 
     @property
+    def sea_local(self) -> float:
+        """The sea level in this world's frame (m above its floor)."""
+        return self.config.sea_level - self.config.floor
+
+    @property
     def index(self):
         """The brick index (on the GPU)."""
         return self._index
@@ -823,7 +833,7 @@ class VoxelWorld:
         # Light sent back by the terrain around (mean albedo ≈ 0.25), not by the dark ground of the sky model
         ground = 0.25 * (light["irradiance"] * max(light["dir"][2], 0.0) + math.pi * light["down"]) / math.pi
         prm = np.zeros(96, dtype=np.float32)
-        prm[80] = self.config.snow_line
+        prm[80] = self.config.snow_line - self.config.floor
         prm[81] = self.ceiling()
         prm[82] = 0.0 if getattr(self, "sea_plane", True) else 1.0
         # Cross-fade with the coarser world around (as the finer one) or the finer one inside (as the coarser one)
@@ -847,7 +857,7 @@ class VoxelWorld:
                 self._no_objs = upload_i32(np.zeros(8, np.int32), device=self.device)
             objs = self._no_objs
         far = self.far_terrain()
-        prm[44:48] = (*far[2], self.config.sea_level + self.tide)
+        prm[44:48] = (*far[2], self.sea_local + self.tide)
         if not self.far_enabled:
             prm[46] = 0.0
         fp = getattr(self, "sea_footprint", None)
@@ -928,7 +938,7 @@ class VoxelWorld:
             r1 = ((hh >> 8) & 1023) / 1023.0
             r2 = ((hh >> 18) & 1023) / 1023.0
             share = np.select([bm == 1, bm == 5, bm == 0, bm == 2, bm == 4, bm == 8], [0.85, 0.75, 0.12, 0.08, 0.15, 0.04], 0.0)
-            wood = (r1 < share) & (h > cfg.sea_level + 0.5)
+            wood = (r1 < share) & (h > cfg.sea_level - cfg.floor + 0.5)
             tall = np.where(np.isin(bm, (5, 4, 8)), 9.0, 7.0)
             h = np.where(wood, h + tall * (0.6 + 0.6 * r2), h)
             bm = np.where(wood, bm + 16, bm)

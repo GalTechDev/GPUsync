@@ -211,16 +211,16 @@ def vox_classify_map(
         if z0 + 8.0 <= lo - prm[15] - 3.0:
             stored = 0
             # Caves: the same 3D noise as the fill, at the eight corners and the centre of the brick
-            if z0 + 8.0 < lo - prm[14] and z0 > 2.0:
+            if z0 + 8.0 < lo - prm[14] and z0 + prm[22] > 2.0:
                 corner = gs.local(gs.f32, 8)
                 for q in range(9):
                     px = float(bx * 8 + int(prm[16])) + (8.0 if (q & 1) != 0 else 0.0)
                     py = float(by * 8 + int(prm[17])) + (8.0 if (q & 2) != 0 else 0.0)
-                    pz = z0 + (8.0 if (q & 4) != 0 else 0.0)
+                    pz = z0 + prm[22] + (8.0 if (q & 4) != 0 else 0.0)
                     if q == 8:
                         px = float(bx * 8 + int(prm[16])) + 4.0
                         py = float(by * 8 + int(prm[17])) + 4.0
-                        pz = z0 + 4.0
+                        pz = z0 + prm[22] + 4.0
                     cave = 0.0
                     for f in range(2):
                         u = px / prm[13] + float(f) * 31.7
@@ -284,6 +284,7 @@ def vox_fill_map(
             # Position in the endless land (hashes and noise): the same voxels whichever world holds them
             wx = x + int(prm[16])
             wy = y + int(prm[17])
+            zfl = int(prm[22])  # the world's floor in the land (voxels): altitude of its first layer
             hg = height[y, x]
             top = int(gs.floor(hg))
             kind = biome[y, x]
@@ -320,7 +321,7 @@ def vox_fill_map(
                                 # River bed: pebbles, sand in the slow parts
                                 m = 9 if ((wx * 7 + wy * 13) // gs.max(int(4.0 * prm[19]), 1)) % 5 != 0 else 4
                             elif cliff != 0:
-                                m = 3 if (z // gs.max(int(3.0 * prm[19]), 1)) % 4 != 0 else 14
+                                m = 3 if ((z + zfl) // gs.max(int(3.0 * prm[19]), 1)) % 4 != 0 else 14
                             elif kind == 2:
                                 m = 23
                             elif kind == 3:
@@ -384,7 +385,7 @@ def vox_fill_map(
                         elif depth <= dirt:
                             m = 2
                             if cliff != 0:
-                                m = 3 if (z // gs.max(int(3.0 * prm[19]), 1)) % 4 != 0 else 14
+                                m = 3 if ((z + zfl) // gs.max(int(3.0 * prm[19]), 1)) % 4 != 0 else 14
                             elif kind == 6:
                                 m = 9 if depth < 2 else 10
                             elif kind == 3:
@@ -399,7 +400,7 @@ def vox_fill_map(
                             m = 3
                             # Ore veins: clusters of 40 cm, rarer and richer with depth
                             ore = gs.max(int(4.0 * prm[19]), 1)
-                            hv = gs.u32(wx // ore) * gs.u32(73856093) ^ gs.u32(wy // ore) * gs.u32(19349663) ^ gs.u32(z // ore) * gs.u32(83492791) ^ gs.u32(int(prm[3]))
+                            hv = gs.u32(wx // ore) * gs.u32(73856093) ^ gs.u32(wy // ore) * gs.u32(19349663) ^ gs.u32((z + zfl) // ore) * gs.u32(83492791) ^ gs.u32(int(prm[3]))
                             hv = (hv ^ (hv >> gs.u32(13))) * gs.u32(1274126177)
                             hv = hv ^ (hv >> gs.u32(16))
                             roll = int(hv % gs.u32(1000))
@@ -412,12 +413,12 @@ def vox_fill_map(
                             elif roll > 960:
                                 m = 14
                         # Caves: worms where two 3D noises are both near zero
-                        if depth > int(prm[14]) and z > 2:
+                        if depth > int(prm[14]) and z + zfl > 2:
                             cave = 0.0
                             for f in range(2):
                                 u = float(wx) / prm[13] + float(f) * 31.7
                                 v = float(wy) / prm[13] - float(f) * 12.9
-                                w = float(z) / (prm[13] * 0.6) + float(f) * 5.3
+                                w = float(z + zfl) / (prm[13] * 0.6) + float(f) * 5.3
                                 iu = int(gs.floor(u))
                                 iv = int(gs.floor(v))
                                 iw = int(gs.floor(w))
@@ -456,12 +457,12 @@ def vox_fill_map(
                                     barkm = 6
                                 if leafm == 0:
                                     leafm = 7 if pk < 0.5 else 22
-                                hv = gs.u32(wx) * gs.u32(2654435761) ^ gs.u32(wy) * gs.u32(2246822519) ^ gs.u32(z) * gs.u32(3266489917)
+                                hv = gs.u32(wx) * gs.u32(2654435761) ^ gs.u32(wy) * gs.u32(2246822519) ^ gs.u32(z + zfl) * gs.u32(3266489917)
                                 hv = (hv ^ (hv >> gs.u32(15))) * gs.u32(2246822519)
                                 gap = float(hv & gs.u32(255)) / 255.0
                                 # Clumps of 3 × 3 × 3 voxels (at 10 cm): leaves gather in tufts, rock in lumps
                                 cl = gs.max(int(3.0 * k10), 1)
-                                hcl = gs.u32(wx // cl + (int(trees[ti, 0]) + int(prm[16])) * 7) * gs.u32(73856093) ^ gs.u32(wy // cl) * gs.u32(19349663) ^ gs.u32(z // cl) * gs.u32(83492791)
+                                hcl = gs.u32(wx // cl + (int(trees[ti, 0]) + int(prm[16])) * 7) * gs.u32(73856093) ^ gs.u32(wy // cl) * gs.u32(19349663) ^ gs.u32((z + zfl) // cl) * gs.u32(83492791)
                                 hcl = (hcl ^ (hcl >> gs.u32(13))) * gs.u32(1274126177)
                                 clump = float((hcl >> gs.u32(8)) & gs.u32(255)) / 255.0
                                 if pk > 1.5:

@@ -57,7 +57,7 @@ class VoxelWater:
             self.ground = vw_ground(zero, world.index, world.mat, world.dims, zero, zero, self._ground_prm(full=True), device=dev)
         if depth is None:
             g = self.ground.numpy()
-            depth = np.maximum(cfg.sea_level - g, 0.0).astype(np.float32) if fill else zero
+            depth = np.maximum(world.sea_local - g, 0.0).astype(np.float32) if fill else zero
             rl = getattr(world, "river_level", None)
             if rl is not None and fill:
                 # Streams: water up to their level in their channels
@@ -101,7 +101,7 @@ class VoxelWater:
             rl = np.zeros(self.shape, np.float32)
         if getattr(self, "_rl_key", None) is not id(rl):
             self._rl, self._rl_key = upload_f32(np.asarray(rl, np.float32), device=dev), id(rl)
-        self.h = vw_refill(self.h, self.ground, self._rl, np.array([w.config.sea_level + self.tide, 0, 0, 0], np.float32), device=dev)
+        self.h = vw_refill(self.h, self.ground, self._rl, np.array([w.sea_local + self.tide, 0, 0, 0], np.float32), device=dev)
         zero = getattr(self, "_zero", None)
         if zero is None:
             self._zero = zero = np.zeros(self.shape, np.float32)
@@ -178,7 +178,7 @@ class VoxelWater:
         n = max(1, int(math.ceil(dt / self.max_dt - 1e-6)))
         sub = dt / n
         prm = np.zeros(16, np.float32)
-        prm[:10] = (sub, 9.81, self.cell, self.damping, 1.0, WET, self.rain, self.infiltration, self.evaporation, self.world.config.sea_level + self.tide)
+        prm[:10] = (sub, 9.81, self.cell, self.damping, 1.0, WET, self.rain, self.infiltration, self.evaporation, self.world.sea_local + self.tide)
         # Particles: they land (their volume goes into `dv`), then the new ones are put in
         pprm = np.array([dt, self.cell, w.config.voxel, 9.81, 0.4, WET, 0.0, 0.0], np.float32)
         srf = self.surface
@@ -237,7 +237,7 @@ class VoxelWater:
         prm[24], prm[25], prm[26], prm[27], prm[28] = self.ripples, 400.0, self.caustics, self.foam, 1.0
         prm[29] = 8.0  # flames: a little brighter than a white surface in full sun
         # The open sea beyond the layer (the coarse ring around has none of its own)
-        prm[36], prm[37] = self.world.config.sea_level + self.tide, 1.0 if self.world.landscape is not None else 0.0
+        prm[36], prm[37] = self.world.sea_local + self.tide, 1.0 if self.world.landscape is not None else 0.0
         prm[30] = self.reflections
         light = self.world.light
         if light is not None and light.planes is not None:

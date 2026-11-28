@@ -256,7 +256,7 @@ def cells_over(origin: tuple, size: tuple, cell: float, margin: float = 0.0):
 
 
 def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, spacing: float = 4.2,
-           chance: dict | None = None, material: dict, origin: tuple = (0, 0), sea: float = -1e9) -> tuple:  # fmt: skip
+           chance: dict | None = None, material: dict, origin: tuple = (0, 0), sea: float = -1e9, floor: int = 0) -> tuple:  # fmt: skip
     """Trees over a map of the ground (voxels) by biome, on a jittered grid of `spacing` m over the endless land (each
     cell draws its own tree: the same whichever world grows it; `origin`: the map's corner, voxels): `(segments,
     tufts)` as float32 arrays in voxels, and the list of trunk positions."""
@@ -273,12 +273,13 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
             continue
         i, j = int(x), int(y)
         kind = int(biome[j, i])
-        ground = (math.floor(height_vox[j, i]) + 1) * voxel
+        # (in the land: the map's heights are above the world's floor, `floor` voxels up)
+        ground = (math.floor(height_vox[j, i]) + 1 + floor) * voxel
         if ground < sea + 0.3:
             continue  # no tree in the sea or on its edge
         # Each cell's tree is grown once (in voxels of the land) and kept: a world moving through the land meets the
         # same cells again and again
-        key = (seed, voxel, gi, gj, kind, int(math.floor(height_vox[j, i])), id(material))
+        key = (seed, voxel, gi, gj, kind, int(math.floor(height_vox[j, i])) + floor, id(material))
         grown = _GROWN.get(key)
         if grown is None:
             s, t, trunk = [], [], None
@@ -308,11 +309,13 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
             S_ = S_.copy()
             S_[:, [0, 3]] -= ox
             S_[:, [1, 4]] -= oy
+            S_[:, [2, 5]] -= floor
             segs.append(S_)
         if len(T_):
             T_ = T_.copy()
             T_[:, 0] -= ox
             T_[:, 1] -= oy
+            T_[:, 2] -= floor
             tufts.append(T_)
         if trunk is not None:
             trunks.append((trunk[0] - ox * voxel, trunk[1] - oy * voxel, trunk[2]))
