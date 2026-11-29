@@ -53,6 +53,18 @@ def tu_resolve(
     out_r = sr
     out_g = sg
     out_b = sb
+    if exact == 0:
+        # The distance between the four samples around, when they lie on one surface (within 8 %): what is drawn
+        # over this image at full resolution (the water's depth, the haze) then varies smoothly from pixel to pixel,
+        # not in steps of two (rows of the far sea, seen grazing from high up, alternated)
+        d00 = cd[iv, iu]
+        d10 = cd[iv, iu + 1]
+        d01 = cd[iv + 1, iu]
+        d11 = cd[iv + 1, iu + 1]
+        dlo = gs.min(gs.min(d00, d10), gs.min(d01, d11))
+        dhi = gs.max(gs.max(d00, d10), gs.max(d01, d11))
+        if dhi < 1e29 and dhi - dlo < 0.08 * dlo + 0.02:
+            d = (d00 * (1.0 - fu) + d10 * fu) * (1.0 - fv) + (d01 * (1.0 - fu) + d11 * fu) * fv
     if exact != 0:
         out_r = cr[nj, ni]
         out_g = cg[nj, ni]
