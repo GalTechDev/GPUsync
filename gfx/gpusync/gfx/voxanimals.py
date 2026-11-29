@@ -196,6 +196,7 @@ class Animal:
     pitch: float = 0.0
     head_pitch: float = 0.0
     tame: bool = False  # kept (farm animals of the house): does not go away with the distance
+    shorn: float = 0.0  # a sheep: seconds until its wool has grown back (0: woolly)
 
 
 class Animals:
@@ -212,7 +213,9 @@ class Animals:
         self.rng = np.random.default_rng(seed)
         self.animals: list[Animal] = []
         self._variants: dict = {}  # species → list of (models, joints): a few coats of each
+        self._bodies: dict = {}  # body model → its voxels
         self._spawn_clock = 0.0
+        self.time_scale = 1.0  # game seconds per second (the day's pace: wool grows back in game time)
 
     # ── Models ──
 
@@ -221,8 +224,72 @@ class Animals:
         if len(vs) < (3 if "spots" in SPECIES[k].extra else 1):
             body, head, leg, hips, nh, nb = _models(SPECIES[k], self.rng)
             o = self.objects
-            vs.append(((o.add_model(body), o.add_model(head), o.add_model(leg)), (hips, nh, nb)))
+            ids = (o.add_model(body), o.add_model(head), o.add_model(leg))
+            self._bodies[ids[0]] = body
+            vs.append((ids, (hips, nh, nb)))
         return vs[int(self.rng.integers(len(vs)))]
+
+    def _shorn_models(self, a: Animal) -> tuple:
+        """A sheep's body without its fleece (thinner, its skin showing), the same head and legs."""
+        key = ("shorn", a.models[0])
+        if key not in self._variants:
+            o = self.objects
+            word, size = o.models[a.models[0]]
+            body = self._bodies[a.models[0]].copy()
+            wool = body == MI["wool"]
+            outer = np.zeros_like(wool)
+            outer[:, 0, :] = outer[:, -1, :] = True
+            top = np.flatnonzero(wool.any((1, 2)))
+            if len(top):
+                outer[top[-1]] = True
+            body[wool & outer] = 0
+            body[body == MI["wool"]] = MI["pale fur"]
+            self._variants[key] = o.add_model(body)
+        return (self._variants[key], a.models[1], a.models[2])
+
+    # ── The player ──
+
+    def pick(self, eye, direction, reach: float = 4.0) -> Animal | None:
+        """The animal the player points at (its body, within `reach` m), nearest first, or None."""
+        vs = self.world.config.voxel
+        eye = np.asarray(eye, float)
+        d = np.asarray(direction, float)
+        d = d / (np.linalg.norm(d) + 1e-12)
+        best, best_t = None, reach
+        for a in self.animals:
+            sp = SPECIES[a.species]
+            L, W, H = sp.body
+            c = np.array([a.pos[0], a.pos[1], a.pos[2] + (sp.leg[0] + H) * 0.5 * vs])  # (legs and body)
+            # The body as a box turned with the animal
+            ca, sa = math.cos(a.yaw), math.sin(a.yaw)
+            rot = np.array([[ca, sa, 0.0], [-sa, ca, 0.0], [0.0, 0.0, 1.0]])
+            o = rot @ (eye - c)
+            dd = rot @ d
+            half = np.array([L, W, H + sp.leg[0]]) * 0.5 * vs + 0.05
+            t0, t1 = 0.0, best_t
+            for k in range(3):
+                if abs(dd[k]) < 1e-9:
+                    if abs(o[k]) > half[k]:
+                        t0, t1 = 1.0, 0.0
+                    continue
+                ta, tb = (-half[k] - o[k]) / dd[k], (half[k] - o[k]) / dd[k]
+                t0, t1 = max(t0, min(ta, tb)), min(t1, max(ta, tb))
+            if t0 <= t1 and t0 < best_t:
+                best, best_t = a, t0
+        return best
+
+    def shear(self, a: Animal, regrow: float = 300.0) -> int:
+        """Shears a woolly sheep: the voxels of wool it gives (0: not a sheep, or shorn already). Its wool grows back
+        in `regrow` seconds of game."""
+        if SPECIES[a.species].name != "sheep" or a.shorn > 0.0:
+            return 0
+        a.wool = a.models
+        a.models = self._shorn_models(a)
+        a.shorn = regrow
+        # (startled: a few steps away)
+        a.state, a.timer = "walk", 1.5
+        a.heading = a.yaw + math.pi
+        return 60
 
     # ── The ground ──
 
@@ -339,6 +406,10 @@ class Animals:
             return
         # Their minds: what each wants to do now
         for a in self.animals:
+            if a.shorn > 0.0:
+                a.shorn = max(a.shorn - dt * self.time_scale, 0.0)
+                if a.shorn == 0.0 and getattr(a, "wool", None) is not None:
+                    a.models = a.wool
             sp = SPECIES[a.species]
             a.timer -= dt
             dp = math.hypot(a.pos[0] - eye[0], a.pos[1] - eye[1])

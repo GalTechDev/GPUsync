@@ -75,3 +75,21 @@ def test_drawn_and_moves_with_the_world():
     assert on.sum() > 100
     herd.shift(1.0, 2.0, 0.5)
     assert np.allclose(a.pos, [11.8, 12.0, gz - 0.5])
+
+
+def test_pick_and_shear_a_sheep():
+    w, gz = _world()
+    herd = Animals(w, limit=0)
+    a = herd.add("sheep", 12.8, 14.0)
+    b = herd.add("cow", 16.0, 14.0)
+    herd.update(0.05, np.array([12.8, 11.0, gz + 1.6]))
+    eye = np.array([12.8, 11.5, gz + 0.8])
+    assert herd.pick(eye, a.pos + np.array([0.0, 0.0, 0.5]) - eye) is a
+    assert herd.pick(eye, np.array([-1.0, 0.0, 0.0])) is None
+    assert herd.shear(b) == 0 and herd.shear(a) > 0 and herd.shear(a) == 0
+    woolly = a.wool
+    assert a.models != woolly
+    herd.time_scale = 1000.0
+    for _ in range(10):
+        herd.update(0.05, np.array([12.8, 11.0, gz + 1.6]))
+    assert a.shorn == 0.0 and a.models == woolly
