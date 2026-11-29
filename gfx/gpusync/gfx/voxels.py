@@ -889,9 +889,11 @@ class VoxelWorld:
     # ── Rendering ──
 
     def render(self, sky, cam: np.ndarray, width: int, height: int, *, haze: float = 6000.0, light: dict | None = None,
-               jitter: tuple | None = None, gi: bool | None = None) -> tuple:
+               jitter: tuple | None = None, gi: bool | None = None, limit=None) -> tuple:
         """`(r, g, b, cell, distance)`: radiance planes, to tone-map with `sky.tonemap`, the voxel seen by each pixel
         (`x | y << 10 | z << 20`, -1 for the sky) and its distance (m). `sky`: a `SkyRenderer` (sun, sky light);
+        `limit`: per pixel, the distance (m) where something nearer is already known (a finer world in front): the
+        view ray stops there, what lies beyond is not looked for;
         `light`: the light of a `DayCycle` (night, moon), otherwise the sun of `sky` by day."""
         if light is None:
             sun, e_sun, down, _ = sky_light(sky)
@@ -962,6 +964,8 @@ class VoxelWorld:
         tpl = getattr(self, "_tpl", None)
         if tpl is None or tpl.shape != (height, width):
             self._tpl = tpl = np.zeros((height, width), np.float32)
+        if limit is not None and tuple(limit.shape) == (height, width):
+            tpl, prm[118] = limit, 1.0
         if self.light is not None and getattr(self.light, "lantern", None) is not None:
             # A lantern: a point light at `prm[96:99]` (m), its brightness `prm[99]`
             prm[96:99], prm[99] = self.light.lantern[:3], self.light.lantern_power

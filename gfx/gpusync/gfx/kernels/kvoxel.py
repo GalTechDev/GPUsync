@@ -415,6 +415,9 @@ def vox_render(
                     t0 = gs.min(ta, tb)
                     eax = a
                 t1 = gs.min(t1, gs.max(ta, tb))
+        # (the view ray of a coarser world stops where a finer one in front already met something: `prm[118]`)
+        if walk == 0 and prm[118] > 0.5:
+            t1 = gs.min(t1, tpl[py, px] / vs + 2.0)
         t = t0
         walk_t0 = t0
         last = eax
@@ -1432,7 +1435,7 @@ def vox_render(
         fly_off = (prm[101] - 2097152.0) * vs
         fcc = 1.0
         for fit in range(512):
-            if tm > 60000.0:
+            if tm > 60000.0 or (prm[118] > 0.5 and tm > tpl[py, px] + 2.0):
                 break
             fqx = prm[64] + vdx * tm
             fqy = prm[65] + vdy * tm

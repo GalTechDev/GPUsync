@@ -37,7 +37,7 @@ class VoxelWater:
         self.time = 0.0
         self.frame = 0
         self.damping = 0.9995
-        self.max_dt = 1.0 / 120.0
+        self.max_dt = 1.0 / 60.0
         # Optics: extinction (1/m) of a clear lake, a little green; albedo of the water body
         # Optics: a clear lake (you see the bottom through a metre or two), slightly blue-green in the depths
         self.extinction = np.array([0.30, 0.06, 0.045])
@@ -47,7 +47,7 @@ class VoxelWater:
         # in; `raindrops` (0 to 1) draws the rings of the drops on the surface
         self.rain, self.infiltration, self.raindrops, self.evaporation = 0.0, 0.0, 0.0, 0.0
         self.spring_rate = 0.08  # m³/s of each spring (a brook)
-        self.reground = 2  # frames between two searches of the ground (water entering hollows)
+        self.reground = 8  # frames between two searches of the ground (water entering hollows; edits search at once)
         self.tide = 0.0  # sea level offset at the edges of the world (m): the tide, set by the weather
         self.waves = 1.0  # the sea's swell and its breakers on the shores (0: calm; the weather may raise it)
         dev, shape = self.device, self.shape
@@ -130,7 +130,9 @@ class VoxelWater:
             self.h = vw_displace(self.h, self.ground, new, device=self.device)
         self.ground = new
         self._surface = None
-        self._shore_stale = True
+        # (the shore made again after an edit only: the periodic search finds hollows opening, not new coasts)
+        if displace:
+            self._shore_stale = True
 
     def shore(self):
         """The depth of the sea (m, up to 4) smoothed over 3 m: the waves of the shore run along it (the steps of the

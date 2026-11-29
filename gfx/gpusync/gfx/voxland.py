@@ -116,7 +116,8 @@ class VoxelLandscape:
         self.ring.sea_footprint = self.footprint
         # Its sea: the water layer's (drawn over both worlds), or a plane of its own if there is none
         self.ring.sea_plane = self.world.water is None
-        r2, g2, b2, _, dist2 = self.ring.render(sky, rcam, width, height, gi=False, **kw2)
+        # (the ring stops where the detailed world already met something: what it would find beyond is not kept)
+        r2, g2, b2, _, dist2 = self.ring.render(sky, rcam, width, height, gi=False, limit=dist, **kw2)
         return vox_merge(r, g, b, cell, dist, r2, g2, b2, dist2, device=self.device)
 
     def probe(self, origin, shape) -> np.ndarray:

@@ -61,10 +61,15 @@ class VoxelLight:
         self.origin = origin
         self._frames = getattr(self, "_frames", 0) + 1
         key = (tuple(origin), w.version)
-        if self._gathered is None or key != self._key or self._frames % self.regather == 0:
+        moved = self._gathered is None or key != self._key
+        self._still = 0 if moved or shift.any() else getattr(self, "_still", 0) + 1
+        if moved or self._frames % self.regather == 0:
             self._gathered = vl_gather(self._tpl, w.index, w.mat, w._palette, w.dims, origin, device=dev)
             self._key = key
             self._roof = self._roof_map(origin)
+        # (once settled, with nothing changed: spread one frame in three, enough for the flicker of the flames)
+        if self._still > 30 and self._frames % 3 != 0 and self.lantern is None:
+            return
         prm = np.array([self.decay, self.sky_side, self.gain, 0.0, 0, 0, 0, 0], np.float32)
         if self.lantern is not None and self.lantern_in_volume:
             # (the lantern as a light of the volume, spread like the glow of a lamp; by default it is a point light of

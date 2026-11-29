@@ -24,7 +24,7 @@ def tu_resolve(
 ) -> (gs.f32["H", "W"], gs.f32["H", "W"], gs.f32["H", "W"], gs.f32["H", "W"], gs.i32["H", "W"]):
     """Full image (RGB, distance, voxel seen). `prm`: 0-1 where the samples of this frame sit in their 2 × 2 block
     (0 or 1), 2 history usable (0 / 1), 3 camera still (the history is taken whole: exact after four frames), 4 frames
-    it has been still (from the ninth, every new sample is blended into the pixel's past)."""
+    it has been still (from the ninth, every new sample is blended into the pixel's past; moving, into where it was)."""
     y, x = gs.index()
     hh = tpl.shape[0]
     ww = tpl.shape[1]
@@ -91,6 +91,58 @@ def tu_resolve(
             out_r = gs.min(gs.max(hr[y, x], elo_r), ehi_r) * 0.7 + out_r * 0.3
             out_g = gs.min(gs.max(hg[y, x], elo_g), ehi_g) * 0.7 + out_g * 0.3
             out_b = gs.min(gs.max(hb[y, x], elo_b), ehi_b) * 0.7 + out_b * 0.3
+        elif prm[2] > 0.0 and prm[3] < 0.5 and (cell < 0 or ((cell >> 20) & 2047) != 2047):
+            # Moving camera: the new sample blended with where this point was in the previous image (within the colours
+            # of the new samples around), so that the noise of a moving image is already near what a still one settles
+            # to: no visible settling when the camera stops
+            mlo_r = 1e30
+            mlo_g = 1e30
+            mlo_b = 1e30
+            mhi_r = -1e30
+            mhi_g = -1e30
+            mhi_b = -1e30
+            for mn in range(9):
+                mqi = gs.min(gs.max(ni + mn % 3 - 1, 0), sw - 1)
+                mqj = gs.min(gs.max(nj + mn // 3 - 1, 0), sh - 1)
+                mlo_r = gs.min(mlo_r, cr[mqj, mqi])
+                mlo_g = gs.min(mlo_g, cg[mqj, mqi])
+                mlo_b = gs.min(mlo_b, cb[mqj, mqi])
+                mhi_r = gs.max(mhi_r, cr[mqj, mqi])
+                mhi_g = gs.max(mhi_g, cg[mqj, mqi])
+                mhi_b = gs.max(mhi_b, cb[mqj, mqi])
+            max_ = ((float(x) + 0.5) / float(ww) * 2.0 - 1.0) * float(ww) / float(hh) * cam[12]
+            may_ = (1.0 - (float(y) + 0.5) / float(hh) * 2.0) * cam[12]
+            mdx = cam[3] + cam[6] * max_ + cam[9] * may_
+            mdy = cam[4] + cam[7] * max_ + cam[10] * may_
+            mdz = cam[5] + cam[8] * max_ + cam[11] * may_
+            mdn = gs.sqrt(mdx * mdx + mdy * mdy + mdz * mdz)
+            mt = gs.min(d, 1e5)
+            mpx = cam[0] + mdx / mdn * mt - prev[0]
+            mpy = cam[1] + mdy / mdn * mt - prev[1]
+            mpz = cam[2] + mdz / mdn * mt - prev[2]
+            mzf = mpx * prev[3] + mpy * prev[4] + mpz * prev[5]
+            if mzf > 0.05:
+                mqx = ((mpx * prev[6] + mpy * prev[7] + mpz * prev[8]) / mzf / (float(ww) / float(hh) * prev[12]) + 1.0) * 0.5 * float(ww) - 0.5
+                mqy = (1.0 - (mpx * prev[9] + mpy * prev[10] + mpz * prev[11]) / mzf / prev[12]) * 0.5 * float(hh) - 0.5
+                if mqx >= 0.0 and mqy >= 0.0 and mqx < float(ww) - 1.0 and mqy < float(hh) - 1.0:
+                    mix_ = int(mqx)
+                    miy = int(mqy)
+                    mgx = mqx - float(mix_)
+                    mgy = mqy - float(miy)
+                    mseen = hd[int(mqy + 0.5), int(mqx + 0.5)]
+                    mfar = gs.sqrt(mpx * mpx + mpy * mpy + mpz * mpz)
+                    msame = 0
+                    if d > 1e29 and mseen > 1e29:
+                        msame = 1
+                    elif d < 1e29 and gs.abs(mseen - mfar) < 0.05 * mfar + 0.05:
+                        msame = 1
+                    if msame != 0:
+                        mpr = (hr[miy, mix_] * (1.0 - mgx) + hr[miy, mix_ + 1] * mgx) * (1.0 - mgy) + (hr[miy + 1, mix_] * (1.0 - mgx) + hr[miy + 1, mix_ + 1] * mgx) * mgy
+                        mpg = (hg[miy, mix_] * (1.0 - mgx) + hg[miy, mix_ + 1] * mgx) * (1.0 - mgy) + (hg[miy + 1, mix_] * (1.0 - mgx) + hg[miy + 1, mix_ + 1] * mgx) * mgy
+                        mpb = (hb[miy, mix_] * (1.0 - mgx) + hb[miy, mix_ + 1] * mgx) * (1.0 - mgy) + (hb[miy + 1, mix_] * (1.0 - mgx) + hb[miy + 1, mix_ + 1] * mgx) * mgy
+                        out_r = gs.min(gs.max(mpr, mlo_r), mhi_r) * 0.5 + out_r * 0.5
+                        out_g = gs.min(gs.max(mpg, mlo_g), mhi_g) * 0.5 + out_g * 0.5
+                        out_b = gs.min(gs.max(mpb, mlo_b), mhi_b) * 0.5 + out_b * 0.5
     elif prm[2] > 0.0 and (cell < 0 or ((cell >> 20) & 2047) != 2047):
         # (not on a moving model, `vox_render` marks it: the new samples only, sharp)
         # Colours of the new samples around: the history is kept within them
