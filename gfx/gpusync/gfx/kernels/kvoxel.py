@@ -1413,7 +1413,7 @@ def vox_render(
             fcy = (gs.floor((fqy + fly_off) / fcc) + 0.5) * fcc - fly_off
             fiu = int(gs.min(gs.max(gs.floor((fcx - lv_x0) / fcs), 0.0), lv_n - 1.0))
             fiv = int(gs.min(gs.max(gs.floor((fcy - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
-            hf = gs.floor((far[fiv, fiu, 0] + prm[87] + prm[112]) / fcc + 0.5) * fcc - prm[112]
+            hf = gs.floor((far[fiv, fiu, 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
             # (the sea left to the water layer when it draws it: `prm[82]`, the bottom is met)
             ground = hf if prm[82] > 0.5 else gs.max(hf, prm[47])
             if fqz <= ground:
@@ -1436,7 +1436,7 @@ def vox_render(
                     fd_mv = gs.floor(((float(fd_j) + 0.5) * fcc - fly_off - lv_y0) / fcs)
                     if fd_mu < 0.0 or fd_mv < 0.0 or fd_mu > lv_n - 1.0 or fd_mv > lv_n - 1.0 or fd_t > tm + fcc:
                         break
-                    fd_col = gs.floor((far[int(fd_mv) + lv_off, int(fd_mu), 0] + prm[87] + prm[112]) / fcc + 0.5) * fcc - prm[112]
+                    fd_col = gs.floor((far[int(fd_mv) + lv_off, int(fd_mu), 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
                     if prm[82] < 0.5:
                         fd_col = gs.max(fd_col, prm[47])
                     fd_te = gs.min(fd_tx, fd_ty)
@@ -1567,9 +1567,16 @@ def vox_render(
                 fg = 0.40
                 fb = 0.29
             elif bio == 4:
-                fr = 0.36
-                fg = 0.36
-                fb = 0.38
+                # The mountain as the voxels near have it: alpine meadow in patches, thinning out toward the snow
+                # line, bare rock and scree between
+                fr = 0.32
+                fg = 0.31
+                fb = 0.29
+                fup4 = gs.max(hf - prm[47], 0.0) / gs.max(prm[80] - prm[47], 1.0)
+                if fn3_v[0] > 0.25 + fup4 * fup4 * fup4 * 0.5:
+                    fr = 0.12
+                    fg = 0.17
+                    fb = 0.06
                 if hf > prm[80]:
                     fr = 0.8
                     fg = 0.82

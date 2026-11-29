@@ -119,10 +119,13 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
                     n = n * n * n
                     acc += amp * n
                 elif f == 3 or f == 4:
-                    # Erosion-like: an octave counts less where the slope so far is steep
-                    gdx += amp * du * (ka + kc * sv)
-                    gdy += amp * dv * (kb + kc * su)
-                    damp = 1.0 / (1.0 + 1.4 * (gdx * gdx + gdy * gdy))
+                    # Erosion-like: an octave counts less where the slope so far is steep (for the mountains, the slope
+                    # of the ground itself: each octave's by its frequency, so the fine ones fade on the faces and stay
+                    # on the crests and the floors of the valleys)
+                    fq = 1.0 if f == 3 else gs.pow(2.03, float(o)) * 0.5
+                    gdx += amp * du * (ka + kc * sv) * fq
+                    gdy += amp * dv * (kb + kc * su) * fq
+                    damp = 1.0 / (1.0 + (1.4 if f == 3 else 3.0) * (gdx * gdx + gdy * gdy))
                     if f == 4:
                         n = 1.0 - gs.abs(n * 2.0 - 1.0)
                         n = n * n
@@ -165,7 +168,7 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
         bed = gs.max(bed, sea + 2.0 * k10)
         valley = gs.min(gs.max((rd - wid) / (wid * 7.0), 0.0), 1.0)
         valley = valley * valley * (3.0 - 2.0 * valley)
-        reach = land * (1.0 - ranges * 0.8)
+        reach = land * gs.max(1.0 - ranges * 3.0, 0.0)
         carved = bed + (height - bed) * valley
         height = height + (gs.min(carved, height) - height) * reach
         # Water where the channel is cut down to its bed (in the ranges, where it is not, a dry gully)
@@ -357,7 +360,7 @@ def vox_fill_map(
             a4up = (hg - prm[4]) / gs.max(prm[11] - prm[4], 1.0) if kind == 4 else 0.0
             # Meadow where the field is above a threshold rising with the altitude (none from a little below the
             # snow line), scree where it is low, old snow in hollows near the line, rock between
-            a4mead = 1 if kind == 4 and a4v > 0.14 + a4up * a4up * 0.62 and cliff == 0 else 0
+            a4mead = 1 if kind == 4 and a4v > 0.1 + a4up * a4up * a4up * 0.6 and cliff == 0 else 0
             for half in range(2):
                 word = gs.u32(0)
                 for k in range(4):
