@@ -29,7 +29,7 @@ class VoxelObjects:
     """The window of free tufts around the camera: `size` columns on a side (28.8 m at 10 cm; the tilt fades out by
     12 m, beyond which the plants of the grid, standing still, look the same)."""
 
-    def __init__(self, world, size: int = 288, refresh: float = 1.0) -> None:
+    def __init__(self, world, size: int = 128, refresh: float = 1.0) -> None:
         self.world = world
         self.size = size - size % 4
         self.cells = self.size // 4
