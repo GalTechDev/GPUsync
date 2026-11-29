@@ -48,7 +48,7 @@ def chalet(seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
     wall_h = 26
     for k in range(wall_h):
         z = floor + k
-        log = MI["beech bark"] if (k % 3) == 1 else MI["wood"]
+        log = MI["pine bark"] if (k % 3) == 1 else MI["wood"]
         _box(b, x0, y0, z, x1, y0 + 3, z + 1, log)
         _box(b, x0, y1 - 3, z, x1, y1, z + 1, log)
         _box(b, x0, y0, z, x0 + 3, y1, z + 1, log)
@@ -109,6 +109,8 @@ def chalet(seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
     # Terrace in front: plank deck on posts, rail, steps down
     ty0 = y0 - 22
     _box(b, x0 - 2, ty0, floor - 1, x1 + 2, y0, floor, MI["planks"])
+    for y in range(ty0 + 3, y0, 4):
+        _box(b, x0 - 2, y, floor - 1, x1 + 2, y + 1, floor, MI["wood"])  # the joints between the boards
     for px in range(x0 - 2, x1 + 2, 12):
         _box(b, px, ty0, G, px + 2, ty0 + 2, floor - 1, MI["wood"])
         _box(b, px, ty0, floor, px + 2, ty0 + 2, floor + 9, MI["wood"])
@@ -116,27 +118,33 @@ def chalet(seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
     _box(b, dx0, ty0, floor, dx0 + 12, ty0 + 2, floor + 9, 0)
     for k in range(3):
         _box(b, dx0, ty0 - 3 * (k + 1), floor - 3 * (k + 1), dx0 + 12, ty0 - 3 * k, floor - 3 * k, MI["planks"])
-    # Garden: fence of posts and rails, a gravel path to the gate, beds of flowers
+    # Garden: a low fence of posts and rails (70 cm: jumped over), a gravel path to the gate, beds of flowers
     for gx in range(0, GW, 10):
         for gy in (0, GD - 2):
-            _box(b, gx, gy, G, gx + 2, gy + 2, G + 10, MI["wood"])
+            _box(b, gx, gy, G, gx + 2, gy + 2, G + 7, MI["wood"])
     for gy in range(0, GD, 10):
         for gx in (0, GW - 2):
-            _box(b, gx, gy, G, gx + 2, gy + 2, G + 10, MI["wood"])
-    for z in (G + 4, G + 8):
+            _box(b, gx, gy, G, gx + 2, gy + 2, G + 7, MI["wood"])
+    for z in (G + 3, G + 6):
         _box(b, 0, 0, z, GW, 1, z + 1, MI["wood"])
         _box(b, 0, GD - 1, z, GW, GD, z + 1, MI["wood"])
         _box(b, 0, 0, z, 1, GD, z + 1, MI["wood"])
         _box(b, GW - 1, 0, z, GW, GD, z + 1, MI["wood"])
     gate = dx0
-    _box(b, gate, 0, G, gate + 12, 2, G + 11, 0)
+    _box(b, gate, 0, G, gate + 12, 2, G + 8, 0)
     _box(b, gate, 0, G - 1, gate + 12, ty0 - 9, G, MI["gravel"])
     flowers = (MI["red flower"], MI["yellow flower"], MI["white flower"], MI["blue flower"])
+    # Each bed in clumps of about a metre, one colour each, the flowers on stems among their leaves
     for bed_x0, bed_x1 in ((4, gx0 - 4), (x1 + 6, GW - 4)):
+        clumps = rng.integers(0, 4, size=(GD // 9 + GW // 27 + 2, GW // 9 + 2))
         for y in range(6, GD - 6):
             for x in range(bed_x0, bed_x1):
-                if rng.random() < 0.35:
-                    b[G, y, x] = flowers[int(rng.integers(0, 4))]
+                r = rng.random()
+                if r < 0.18:
+                    b[G, y, x] = MI["fern"]
+                    b[G + 1, y, x] = flowers[int(clumps[(y + 3 * (x // 9)) // 9, x // 9])]
+                elif r < 0.5:
+                    b[G, y, x] = MI["clover"] if r < 0.38 else MI["tall grass"]
     door = np.array([dx0 + 6, ty0 - 12, G])
     return b, door
 
