@@ -29,6 +29,7 @@ class Inventory:
     counts: dict = field(default_factory=dict)
     slots: list = field(default_factory=lambda: [MATERIAL_INDEX[n] for n in HOTBAR])
     selected: int = 0
+    tools: set = field(default_factory=set)  # names of the tools owned (`TOOLS`)
 
     @property
     def material(self) -> int:
@@ -76,18 +77,23 @@ class Inventory:
                     break
                 use.append((options[0], n))
             else:
+                if recipe.tool and recipe.output in self.tools:
+                    break
                 for m, n in use:
                     self.counts[m] -= n
-                out = MATERIAL_INDEX[recipe.output]
-                self.counts[out] = self.counts.get(out, 0) + recipe.count
+                if recipe.tool:
+                    self.tools.add(recipe.output)
+                else:
+                    out = MATERIAL_INDEX[recipe.output]
+                    self.counts[out] = self.counts.get(out, 0) + recipe.count
                 made += 1
                 continue
             break
         return made
 
     def can_craft(self, recipe: "Recipe") -> int:
-        """How many times `recipe` could be made now."""
-        if self.creative:
+        """How many times `recipe` could be made now (a tool: once, if not owned yet)."""
+        if self.creative or (recipe.tool and recipe.output in self.tools):
             return 0
         k = 10**9
         for names, n in recipe.inputs:
@@ -106,6 +112,7 @@ class Recipe:
     output: str
     count: int
     inputs: tuple
+    tool: bool = False  # makes a tool (kept once, not voxels)
 
 
 LOGS = ("wood", "beech bark", "birch bark", "pine bark", "dead wood")
@@ -117,15 +124,24 @@ RECIPES = (
     Recipe("brick", 1, ((("clay",), 2),)),  # clay fired
     Recipe("lamp", 2, ((("glass",), 2), (("coal ore", "charcoal"), 1))),
     Recipe("charcoal", 1, ((LOGS, 2),)),
+    # Tools: made once, they speed up digging (the best one owned counts)
+    Recipe("wood pickaxe", 1, ((("planks",), 30),), tool=True),
+    Recipe("stone pickaxe", 1, ((("planks",), 20), (("cobblestone",), 40)), tool=True),
+    Recipe("axe", 1, ((("planks",), 20), (("cobblestone",), 20)), tool=True),
 )
+# How much faster each tool digs, and what (rock: hardness from 1; wood: barks, logs, planks)
+TOOLS = {"wood pickaxe": ("rock", 0.6), "stone pickaxe": ("rock", 0.35), "axe": ("wood", 0.35)}
 
 
-def mining_time(material: int, voxels: int, *, creative: bool = False) -> float:
+def mining_time(material: int, voxels: int, *, creative: bool = False, tools=()) -> float:
     """Seconds of digging for `voxels` of `material` (a ball of 40 cm of stone, about 270 voxels of 10 cm, about
-    0.8 s)."""
+    0.8 s), faster with the best of `tools` (names, `TOOLS`) for it."""
     if creative:
         return 0.0
-    return 0.006 * MATERIALS[material].hardness * max(voxels, 1) ** 0.8
+    m = MATERIALS[material]
+    kind = "wood" if (m.name in LOGS or m.name == "planks") else ("rock" if m.hardness >= 1.0 else None)
+    k = min([f for t, (what, f) in TOOLS.items() if t in tools and what == kind] + [1.0])
+    return 0.006 * m.hardness * max(voxels, 1) ** 0.8 * k
 
 
 @dataclass

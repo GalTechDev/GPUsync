@@ -105,3 +105,18 @@ def test_hunger_and_eating():
         v.update(1.0, under_water=False)
     assert v.health < 20.0
     assert v.eat(6.0) == 6.0 and v.eat(100.0) == 14.0 and v.food == 20.0
+
+
+def test_tools_are_made_once_and_dig_faster():
+    from gpusync.gfx.voxplay import RECIPES, Inventory, mining_time
+    from gpusync.gfx.voxels import MATERIAL_INDEX as MI
+
+    inv = Inventory(creative=False)
+    inv.collect(np.array([MI["planks"]] * 100 + [MI["cobblestone"]] * 50))
+    pick = next(r for r in RECIPES if r.output == "stone pickaxe")
+    assert inv.can_craft(pick) == 1 and inv.craft(pick, 5) == 1 and "stone pickaxe" in inv.tools
+    assert inv.can_craft(pick) == 0 and inv.craft(pick) == 0  # once
+    assert inv.count(MI["planks"]) == 80 and inv.count(MI["cobblestone"]) == 10
+    bare = mining_time(MI["stone"], 270)
+    assert mining_time(MI["stone"], 270, tools=inv.tools) < 0.4 * bare
+    assert mining_time(MI["dirt"], 270, tools=inv.tools) == mining_time(MI["dirt"], 270)
