@@ -56,7 +56,8 @@ def tu_resolve(
         out_r = cr[nj, ni]
         out_g = cg[nj, ni]
         out_b = cb[nj, ni]
-    elif prm[2] > 0.0:
+    elif prm[2] > 0.0 and (cell < 0 or ((cell >> 20) & 2047) != 2047):
+        # (not on a moving model, `vox_render` marks it: the new samples only, sharp)
         # Colours of the new samples around: the history is kept within them
         lo_r = 1e30
         lo_g = 1e30

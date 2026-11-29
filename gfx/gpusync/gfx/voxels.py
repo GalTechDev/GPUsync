@@ -139,7 +139,7 @@ MATERIALS += [
     )
 ]
 # The outline of the build tool where it will act (drawn as free objects, glowing)
-MATERIALS += [Material("ghost", (0.40, 0.44, 0.50), emission=0.06, density=1.0, hardness=0.0)]
+MATERIALS += [Material("ghost", (0.40, 0.44, 0.50), emission=0.0, density=1.0, hardness=0.0)]
 # Underground: on the walls of caves (`kernels/kvoxgen.py` has their numbers)
 MATERIALS += [
     Material("glowshroom", (0.10, 0.45, 0.40), emission=0.5, density=300.0, hardness=0.05, span=6),
@@ -1041,7 +1041,7 @@ def palette() -> np.ndarray:
 
 
 def picked(cell: int) -> tuple[int, int, int] | None:
-    """Voxel coordinates packed by `VoxelWorld.render` (None for the sky)."""
-    if cell < 0:
+    """Voxel coordinates packed by `VoxelWorld.render` (None for the sky, and for a moving model: height 2047)."""
+    if cell < 0 or (cell >> 20) & 2047 == 2047:
         return None
     return cell & 1023, (cell >> 10) & 1023, (cell >> 20) & 2047

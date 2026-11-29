@@ -1469,6 +1469,11 @@ def vox_render(
     sunk = sun_g / gs.max(mod_g, 1e-12) / gs.max(prm[8], 1e-12) if mod_g > 0.0 else 0.0
     if lit <= 0.0:
         sunk = -sunk - 1e-9
+    # A model met by the view ray (an animal, moving on its own): marked by the height 2047 in the cell, so that what
+    # reuses the previous image (the temporal reconstruction) leaves it out
+    if hit_cell >= 0 and p_obj >= 0:
+        if objs[0] > 0 and p_obj >= objs[0] * objs[0]:
+            hit_cell = (hit_cell & 1048575) | (2047 << 20)
     return out_r, out_g, out_b, hit_cell, dist, gi_r, gi_g, gi_b, mod_r, mod_g, mod_b, face, sunk
 
 
