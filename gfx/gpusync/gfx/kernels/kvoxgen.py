@@ -323,6 +323,29 @@ def vox_fill_map(
             yb = gs.max(y - 1, 0)
             slope = gs.max(gs.abs(height[y, xa] - height[y, xb]), gs.abs(height[ya, x] - height[yb, x])) * 0.5
             cliff = 1 if slope > 2.0 and kind != 3 and kind != 6 else 0
+            # Mountains: a smooth field (value noise of 8 m and 2.4 m) shares the ground between alpine meadow, bare
+            # rock, scree and patches of old snow, by altitude; the plants of the meadow use it too
+            a4v = 0.0
+            if kind == 4:
+                for a4o in range(2):
+                    a4s = (80.0 if a4o == 0 else 24.0) * prm[19]
+                    a4x = float(wx) / a4s
+                    a4y = float(wy) / a4s
+                    a4i = int(gs.floor(a4x))
+                    a4j = int(gs.floor(a4y))
+                    a4u = a4x - float(a4i)
+                    a4w = a4y - float(a4j)
+                    a4u = a4u * a4u * (3.0 - 2.0 * a4u)
+                    a4w = a4w * a4w * (3.0 - 2.0 * a4w)
+                    for a4c in range(4):
+                        a4h = gs.u32(a4i + a4c % 2) * gs.u32(83492791) ^ gs.u32(a4j + a4c // 2) * gs.u32(2654435761) ^ gs.u32(int(prm[3]) * 5 + a4o * 613)
+                        a4h = (a4h ^ (a4h >> gs.u32(13))) * gs.u32(1274126177)
+                        a4v += float((a4h >> gs.u32(8)) & gs.u32(1023)) / 1023.0 * (a4u if a4c % 2 == 1 else 1.0 - a4u) * (a4w if a4c // 2 == 1 else 1.0 - a4w) * (0.7 if a4o == 0 else 0.3)
+            # (how far up toward the snow line: 0 at the sea, 1 at the line)
+            a4up = (hg - prm[4]) / gs.max(prm[11] - prm[4], 1.0) if kind == 4 else 0.0
+            # Meadow where the field is above a threshold rising with the altitude (none from a little below the
+            # snow line), scree where it is low, old snow in hollows near the line, rock between
+            a4mead = 1 if kind == 4 and a4v > 0.14 + a4up * a4up * 0.62 and cliff == 0 else 0
             for half in range(2):
                 word = gs.u32(0)
                 for k in range(4):
@@ -357,16 +380,14 @@ def vox_fill_map(
                                 if float(z) < prm[4] - 6.0 * prm[19]:
                                     m = 9
                             elif kind == 4:
-                                # Mountain: alpine meadow and scree in patches of 2 m, bare rock higher up, snow on top
-                                ha = gs.u32(wx // gs.max(int(20.0 * prm[19]), 1)) * gs.u32(83492791) ^ gs.u32(wy // gs.max(int(20.0 * prm[19]), 1)) * gs.u32(2654435761)
-                                ha = (ha ^ (ha >> gs.u32(13))) * gs.u32(1274126177)
-                                alp = float((ha >> gs.u32(8)) & gs.u32(255)) / 255.0
-                                up_ = (float(z) - prm[4]) / gs.max(prm[11] - prm[4], 1.0)
+                                # Mountain: alpine meadow, bare rock, scree, old snow in hollows, snow on top
                                 m = 3
-                                if alp > up_ * 0.9 + 0.05:
-                                    m = 1
-                                elif alp < 0.25:
+                                if a4mead != 0:
+                                    m = 1 if a4up < 0.82 or a4v > 0.8 else 25  # (moss high up)
+                                elif a4v < 0.3:
                                     m = 9
+                                    if a4up > 0.8 and a4v < 0.3 - (1.0 - a4up) * 1.2:
+                                        m = 5
                                 if float(z) > prm[11]:
                                     m = 5
                             elif kind == 5:
@@ -637,7 +658,7 @@ def vox_fill_map(
                         gcol = gs.u32(wx) * gs.u32(2246822519) ^ gs.u32(wy) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
                         gcol = (gcol ^ (gcol >> gs.u32(15))) * gs.u32(2654435761)
                         gcol = gcol ^ (gcol >> gs.u32(13))
-                        if m == 0 and cliff == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
+                        if m == 0 and cliff == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2 or (a4mead != 0 and a4up < 0.82)) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
                             lush = 0.0
                             bloom = 0.0
                             hue = 0
@@ -676,6 +697,10 @@ def vox_fill_map(
                             blade = 0.06 + 0.22 * lush
                             if forest_floor:
                                 blade = blade * 0.4
+                            if kind == 4:
+                                # Alpine meadow: short sparse grass, blooming in patches
+                                blade = blade * 0.55
+                                lush = lush * 0.4
                             gh = 0.0
                             if r1 < blade:
                                 gh = (1.0 + gs.floor(r2 * r2 * r2 * (1.0 + 4.0 * lush * lush))) * k10
