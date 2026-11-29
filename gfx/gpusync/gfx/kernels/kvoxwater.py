@@ -1089,7 +1089,12 @@ def vw_render(
             hz_avg = hz_e0
             if hz_h0 > 1.0:
                 hz_avg = prm[42] * (1.0 - hz_e0) / hz_h0
-            haze = gs.exp(-tw * hz_avg / prm[13])
+            # (and the mist low down, `prm[43]`, as on the land)
+            hz_m0 = gs.exp(-hz_h0 / 180.0)
+            hz_mavg = hz_m0
+            if hz_h0 > 1.0:
+                hz_mavg = 180.0 * (1.0 - hz_m0) / hz_h0
+            haze = gs.exp(-tw * (hz_avg / prm[13] + prm[43] * hz_mavg / 1200.0))
             out_r = col_r * haze + sky_vr * prm[39] * (1.0 - haze)
             out_g = col_g * haze + sky_vg * prm[40] * (1.0 - haze)
             out_b = col_b * haze + sky_vb * prm[41] * (1.0 - haze)

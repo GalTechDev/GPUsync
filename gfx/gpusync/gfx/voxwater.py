@@ -276,5 +276,6 @@ class VoxelWater:
         w_ = self.world
         prm[39:42] = getattr(w_, "aerial", (0.68, 0.78, 1.0))
         prm[42] = getattr(w_, "haze_height", 1100.0)
+        prm[43] = getattr(w_, "mist_now", 0.0)
         return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), ls,
                          self.shore(), device=dev)  # fmt: skip

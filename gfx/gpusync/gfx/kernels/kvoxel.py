@@ -1245,6 +1245,49 @@ def vox_render(
             sun_b = alb_b * prm[9] * gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) / 3.14159265
             sun_r = alb_r * prm[7] * gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) / 3.14159265
             cosine = 0.0
+        # Shadow of the mountains: from this point toward the sun over the relief's maps (the coarse one, then the vast
+        # one), soft at its edge (the nearest pass of the ray over the ground, against its distance)
+        msh_vis = 1.0
+        if prm[6] > 0.0 and prm[46] > 0.0 and prm[115] > 0.5:
+            msh_t = gs.max(prm[46] * 2.0, 12.0)
+            for msh_k in range(48):
+                msh_x = (prm[64] + vdx * hit_t * vs) + prm[4] * msh_t
+                msh_y = (prm[65] + vdy * hit_t * vs) + prm[5] * msh_t
+                msh_z = (prm[66] + vdz * hit_t * vs) + prm[6] * msh_t
+                if msh_z > prm[88] or msh_t > 30000.0:
+                    break
+                msh_x0 = prm[44]
+                msh_y0 = prm[45]
+                msh_c = prm[46]
+                msh_off = int(prm[92])
+                msh_n = prm[94]
+                msh_u = (msh_x - msh_x0) / msh_c - 0.5
+                msh_v = (msh_y - msh_y0) / msh_c - 0.5
+                if msh_u < 0.0 or msh_v < 0.0 or msh_u >= msh_n - 1.0 or msh_v >= msh_n - 1.0:
+                    msh_x0 = prm[107]
+                    msh_y0 = prm[108]
+                    msh_c = prm[109]
+                    msh_off = int(prm[110])
+                    msh_n = prm[111]
+                    msh_u = (msh_x - msh_x0) / msh_c - 0.5
+                    msh_v = (msh_y - msh_y0) / msh_c - 0.5
+                    if msh_c <= 0.0 or msh_u < 0.0 or msh_v < 0.0 or msh_u >= msh_n - 1.0 or msh_v >= msh_n - 1.0:
+                        break
+                msh_iu = int(msh_u)
+                msh_iv = int(msh_v)
+                msh_fu = msh_u - float(msh_iu)
+                msh_fv = msh_v - float(msh_iv)
+                msh_row = msh_iv + msh_off
+                msh_h = (far[msh_row, msh_iu, 0] * (1.0 - msh_fu) + far[msh_row, msh_iu + 1, 0] * msh_fu) * (1.0 - msh_fv) + (far[msh_row + 1, msh_iu, 0] * (1.0 - msh_fu) + far[msh_row + 1, msh_iu + 1, 0] * msh_fu) * msh_fv + prm[87]
+                msh_gap = msh_z - msh_h + 2.0 + 0.004 * msh_t
+                msh_vis = gs.min(msh_vis, gs.min(gs.max(msh_gap / (0.02 * msh_t + 2.0), 0.0), 1.0))
+                if msh_vis <= 0.0:
+                    break
+                msh_t += gs.max(msh_gap * 0.5, 0.02 * msh_t + msh_c * 0.5)
+        cosine = cosine * msh_vis
+        sun_r = sun_r * msh_vis
+        sun_g = sun_g * msh_vis
+        sun_b = sun_b * msh_vis
         col_r = alb_r * (prm[7] * cosine / 3.14159265 + amb_r)
         col_g = alb_g * (prm[8] * cosine / 3.14159265 + amb_g)
         col_b = alb_b * (prm[9] * cosine / 3.14159265 + amb_b)
@@ -1275,7 +1318,12 @@ def vox_render(
         ap_avg = ap_e0
         if gs.abs(ap_h1 - ap_h0) > 1.0:
             ap_avg = prm[106] * (ap_e0 - gs.exp(-ap_h1 / prm[106])) / (ap_h1 - ap_h0)
-        fade = gs.exp(-hit_t * vs * ap_avg / prm[16])
+        # Mist low down (`prm[116]`: how much, thicker at dawn and at night), thinning over some 180 m
+        ap_m0 = gs.exp(-ap_h0 / 180.0)
+        ap_mavg = ap_m0
+        if gs.abs(ap_h1 - ap_h0) > 1.0:
+            ap_mavg = 180.0 * (ap_m0 - gs.exp(-ap_h1 / 180.0)) / (ap_h1 - ap_h0)
+        fade = gs.exp(-hit_t * vs * (ap_avg / prm[16] + prm[116] * ap_mavg / 1200.0))
         out_r = col_r * fade + sky_r * prm[103] * (1.0 - fade)
         out_g = col_g * fade + sky_g * prm[104] * (1.0 - fade)
         out_b = col_b * fade + sky_b * prm[105] * (1.0 - fade)
@@ -1292,7 +1340,7 @@ def vox_render(
     # Camera over the voxel world (seen from above, the voxels are in front) or beside it (the far terrain may hide them)
     beside = prm[64] < 0.0 or prm[65] < 0.0 or prm[64] > lim[0] * vs or prm[65] > lim[1] * vs
     # (steep rays up too while under the highest summit: looking up at a great face from its foot)
-    if (hit_cell < 0 or beside) and prm[46] > 0.0 and (vdz < 0.6 or prm[66] < prm[88]):
+    if (hit_cell < 0 or beside) and prm[46] > 0.0 and prm[114] > 0.5 and (vdz < 0.6 or prm[66] < prm[88]):
         # Far terrain: march the height field outside the footprint of the voxel world (steps from the height above)
         fcs = prm[46]
         lv_x0 = prm[44]
@@ -1359,7 +1407,7 @@ def vox_render(
             # of the cubes (all in the land: they stay put)
             fcc = fcs
             for fcl in range(6):
-                if fcc * 2.0 <= tm * prm[113]:
+                if fcc * 2.0 <= tm * prm[113] * (0.7 + 0.6 * dith):
                     fcc = fcc * 2.0
             fcx = (gs.floor((fqx + flx_off) / fcc) + 0.5) * fcc - flx_off
             fcy = (gs.floor((fqy + fly_off) / fcc) + 0.5) * fcc - fly_off
@@ -1585,16 +1633,65 @@ def vox_render(
             fr = fr * fvar
             fg = fg * fvar
             fb = fb * fvar
+            # Shadow of the mountains: from this point toward the sun over the relief's maps (the coarse one, then the vast
+            # one), soft at its edge (the nearest pass of the ray over the ground, against its distance)
+            fsh_vis = 1.0
+            if prm[6] > 0.0 and prm[46] > 0.0 and prm[115] > 0.5:
+                fsh_t = fcc * 1.5 + fcs
+                for fsh_k in range(48):
+                    fsh_x = (prm[64] + vdx * tm) + prm[4] * fsh_t
+                    fsh_y = (prm[65] + vdy * tm) + prm[5] * fsh_t
+                    fsh_z = (prm[66] + vdz * tm + fcc * 0.5) + prm[6] * fsh_t
+                    if fsh_z > prm[88] or fsh_t > 30000.0:
+                        break
+                    fsh_x0 = prm[44]
+                    fsh_y0 = prm[45]
+                    fsh_c = prm[46]
+                    fsh_off = int(prm[92])
+                    fsh_n = prm[94]
+                    fsh_u = (fsh_x - fsh_x0) / fsh_c - 0.5
+                    fsh_v = (fsh_y - fsh_y0) / fsh_c - 0.5
+                    if fsh_u < 0.0 or fsh_v < 0.0 or fsh_u >= fsh_n - 1.0 or fsh_v >= fsh_n - 1.0:
+                        fsh_x0 = prm[107]
+                        fsh_y0 = prm[108]
+                        fsh_c = prm[109]
+                        fsh_off = int(prm[110])
+                        fsh_n = prm[111]
+                        fsh_u = (fsh_x - fsh_x0) / fsh_c - 0.5
+                        fsh_v = (fsh_y - fsh_y0) / fsh_c - 0.5
+                        if fsh_c <= 0.0 or fsh_u < 0.0 or fsh_v < 0.0 or fsh_u >= fsh_n - 1.0 or fsh_v >= fsh_n - 1.0:
+                            break
+                    fsh_iu = int(fsh_u)
+                    fsh_iv = int(fsh_v)
+                    fsh_fu = fsh_u - float(fsh_iu)
+                    fsh_fv = fsh_v - float(fsh_iv)
+                    fsh_row = fsh_iv + fsh_off
+                    fsh_h = (far[fsh_row, fsh_iu, 0] * (1.0 - fsh_fu) + far[fsh_row, fsh_iu + 1, 0] * fsh_fu) * (1.0 - fsh_fv) + (far[fsh_row + 1, fsh_iu, 0] * (1.0 - fsh_fu) + far[fsh_row + 1, fsh_iu + 1, 0] * fsh_fu) * fsh_fv + prm[87]
+                    fsh_gap = fsh_z - fsh_h + 2.0 + 0.004 * fsh_t
+                    fsh_vis = gs.min(fsh_vis, gs.min(gs.max(fsh_gap / (0.02 * fsh_t + 2.0), 0.0), 1.0))
+                    if fsh_vis <= 0.0:
+                        break
+                    fsh_t += gs.max(fsh_gap * 0.5, 0.02 * fsh_t + fsh_c * 0.5)
             # (lit by the face of the cube met; a little shade on the sides, as in the voxels near)
-            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0)
+            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0) * fsh_vis
             fup = 0.5 + 0.5 * ffz
+            # Ambient occlusion of the cubes: a column lower than its neighbours (a gully, a hollow, the foot of a
+            # face) sees less of the sky
+            fao_s = 0.0
+            for fao_k in range(4):
+                fao_x = prm[64] + vdx * tm + (fcc if fao_k == 0 else (-fcc if fao_k == 1 else 0.0))
+                fao_y = prm[65] + vdy * tm + (fcc if fao_k == 2 else (-fcc if fao_k == 3 else 0.0))
+                fao_u = int(gs.min(gs.max(gs.floor((fao_x - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                fao_v = int(gs.min(gs.max(gs.floor((fao_y - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                fao_s += gs.max(far[fao_v, fao_u, 0] + prm[87] - hf, 0.0)
+            fao = 1.0 - 0.45 * gs.min(fao_s / (4.0 * fcc * 2.0), 1.0)
             if ffz < 0.5:
                 fr = fr * 0.9
                 fg = fg * 0.9
                 fb = fb * 0.9
-            fcol_r = fr * (prm[7] * fcos / 3.14159265 + prm[10] * fup + prm[13] * (1.0 - fup))
-            fcol_g = fg * (prm[8] * fcos / 3.14159265 + prm[11] * fup + prm[14] * (1.0 - fup))
-            fcol_b = fb * (prm[9] * fcos / 3.14159265 + prm[12] * fup + prm[15] * (1.0 - fup))
+            fcol_r = fr * (prm[7] * fcos / 3.14159265 + (prm[10] * fup + prm[13] * (1.0 - fup)) * fao)
+            fcol_g = fg * (prm[8] * fcos / 3.14159265 + (prm[11] * fup + prm[14] * (1.0 - fup)) * fao)
+            fcol_b = fb * (prm[9] * fcos / 3.14159265 + (prm[12] * fup + prm[15] * (1.0 - fup)) * fao)
             if bio == 10:
                 # A mountain lake: deep green-blue water, the sky mirrored more at grazing angles
                 lfre = 0.03 + 0.97 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
@@ -1619,7 +1716,14 @@ def vox_render(
             apf_avg = apf_e0
             if gs.abs(apf_h1 - apf_h0) > 1.0:
                 apf_avg = prm[106] * (apf_e0 - gs.exp(-apf_h1 / prm[106])) / (apf_h1 - apf_h0)
-            ffade = gs.exp(-tm * apf_avg / prm[16])
+            # Mist low down (`prm[116]`: how much, thicker at dawn and at night), thinning over some 180 m
+            apf_m0 = gs.exp(-apf_h0 / 180.0)
+            apf_mavg = apf_m0
+            if gs.abs(apf_h1 - apf_h0) > 1.0:
+                apf_mavg = 180.0 * (apf_m0 - gs.exp(-apf_h1 / 180.0)) / (apf_h1 - apf_h0)
+            ffade = gs.exp(-tm * (apf_avg / prm[16] + prm[116] * apf_mavg / 1200.0))
+            # (and wherever the relief ends, it is gone into the haze before: no edge of the world; `prm[117]` its reach)
+            ffade = ffade * gs.min(gs.max((prm[117] - tm) / (0.3 * prm[117]), 0.0), 1.0)
             out_r = fcol_r * ffade + sky_r * prm[103] * (1.0 - ffade)
             out_g = fcol_g * ffade + sky_g * prm[104] * (1.0 - ffade)
             out_b = fcol_b * ffade + sky_b * prm[105] * (1.0 - ffade)
@@ -1662,7 +1766,12 @@ def vox_render(
             aps_avg = aps_e0
             if gs.abs(aps_h1 - aps_h0) > 1.0:
                 aps_avg = prm[106] * (aps_e0 - gs.exp(-aps_h1 / prm[106])) / (aps_h1 - aps_h0)
-            sfade = gs.exp(-ts * aps_avg / prm[16])
+            # Mist low down (`prm[116]`: how much, thicker at dawn and at night), thinning over some 180 m
+            aps_m0 = gs.exp(-aps_h0 / 180.0)
+            aps_mavg = aps_m0
+            if gs.abs(aps_h1 - aps_h0) > 1.0:
+                aps_mavg = 180.0 * (aps_m0 - gs.exp(-aps_h1 / 180.0)) / (aps_h1 - aps_h0)
+            sfade = gs.exp(-ts * (aps_avg / prm[16] + prm[116] * aps_mavg / 1200.0))
             out_r = sea_r * sfade + sky_r * prm[103] * (1.0 - sfade)
             out_g = sea_g * sfade + sky_g * prm[104] * (1.0 - sfade)
             out_b = sea_b * sfade + sky_b * prm[105] * (1.0 - sfade)

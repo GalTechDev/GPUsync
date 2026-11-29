@@ -938,8 +938,9 @@ class VoxelWorld:
         prm[107:110], prm[110], prm[111] = self._far_vast, self.FINE_CELLS + self.FAR_CELLS, self.VAST_CELLS
         prm[112] = self.config.floor  # (the world's floor in the land: altitudes for the strata)
         prm[113] = getattr(self, "far_cube", 0.008)  # (the far relief's cubes: m wide per m away, about 4 pixels)
-        if not self.far_enabled:
-            prm[46] = 0.0
+        # (the far relief drawn by this world, or only its shadows: a ring around draws it)
+        prm[114] = 1.0 if self.far_enabled else 0.0
+        prm[115] = 1.0 if getattr(self, "mountain_shadows", True) else 0.0
         fp = getattr(self, "sea_footprint", None)
         if fp is not None:
             prm[54], prm[55:59] = (1.0 if getattr(self, "sea_plane", True) else 0.0), fp
@@ -948,6 +949,13 @@ class VoxelWorld:
                 prm[63] = floor + 1000.0
                 prm[86] = getattr(self, "hole_top", 1e9)
         prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], light["down"], ground
+        # Mist low down: `mist` if set, else thicker when the sun is low or down (dawn, dusk, night)
+        sun_z = float(np.asarray(light.get("sun_dir", light["dir"]))[2])
+        mist = getattr(self, "mist", None)
+        self.mist_now = float(mist) if mist is not None else 0.12 + 0.5 * min(max(1.0 - sun_z / 0.35, 0.0), 1.0)
+        prm[116] = self.mist_now
+        # (the reach of the far relief: the half side of the vast map; the haze takes the land before its edge)
+        prm[117] = 0.5 * self.VAST_CELLS * self.VAST_CELL
         prm[16], prm[17], prm[18] = haze, 3000.0, light["sky_scale"]
         prm[19:22], prm[22] = light["night_sky"], light["night"]
         prm[23:26], prm[26:29], prm[29:32] = light["sun_dir"], light["sun_irradiance"], light["moon_dir"]
