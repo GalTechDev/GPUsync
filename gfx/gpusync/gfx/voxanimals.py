@@ -173,6 +173,46 @@ def _models(sp: Species, rng: np.random.Generator) -> tuple:
     return body, head, leg, hips, neck_head, neck_body
 
 
+FINE = 3  # model voxels per voxel of the world (3.3 cm at 10 cm): rounder bodies, finer heads
+
+
+def _round(block: np.ndarray, region, power: float) -> None:
+    """Carves `block` (fine voxels) to a rounded box over `region` (z0, z1, y0, y1, x0, x1, fine voxels): the voxels of
+    the region outside |u|^p + |v|^p + |w|^p <= 1 go (p: 2 an ellipsoid, larger a box with round edges)."""
+    z0, z1, y0, y1, x0, x1 = region
+    zz, yy, xx = np.mgrid[z0:z1, y0:y1, x0:x1]
+    u = (xx + 0.5 - (x0 + x1) / 2) / max((x1 - x0) / 2, 1e-6)
+    v = (yy + 0.5 - (y0 + y1) / 2) / max((y1 - y0) / 2, 1e-6)
+    w = (zz + 0.5 - (z0 + z1) / 2) / max((z1 - z0) / 2, 1e-6)
+    out = np.abs(u) ** power + np.abs(v) ** power + np.abs(w) ** power > 1.0
+    sub = block[z0:z1, y0:y1, x0:x1]
+    sub[out] = 0
+
+
+def _refine(sp: Species, body: np.ndarray, head: np.ndarray, leg: np.ndarray) -> tuple:
+    """The models in voxels FINE times smaller: each voxel split, then the body, the head and the legs rounded."""
+    k = FINE
+    up = lambda a: np.repeat(np.repeat(np.repeat(a, k, 0), k, 1), k, 2)
+    body, head, leg = up(body), up(head), up(leg)
+    L, W, H = sp.body
+    # The trunk of the body (not the tail at x = 0, nor a hump above it): a rounded box
+    _round(body, (0, H * k, 0, W * k, k, (L + 1) * k), 3.2)
+    hl, hw, hh = sp.head
+    n = sp.neck
+    _round(head, (n * k, (n + hh) * k, 0, hw * k, 0, hl * k), 2.6)
+    if n:
+        nt = max(min(hw - 1, 3), 1)
+        y0 = (hw - nt) // 2 * k
+        _round(head, (0, n * k + k, y0, y0 + nt * k, 0, nt * k), 2.2)
+    # Legs: round, a little thinner toward the foot
+    lh, lt = sp.leg
+    zz, yy, xx = np.mgrid[0 : lh * k, 0 : lt * k, 0 : lt * k]
+    r = lt * k / 2.0
+    taper = 0.8 + 0.2 * zz / max(lh * k - 1, 1)
+    leg[np.hypot(xx + 0.5 - r, yy + 0.5 - r) > r * taper + 0.35] = 0
+    return body, head, leg
+
+
 def _rz(a: float) -> np.ndarray:
     c, s = math.cos(a), math.sin(a)
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
@@ -230,6 +270,7 @@ class Animals:
         vs = self._variants.setdefault(k, [])
         if len(vs) < (3 if "spots" in SPECIES[k].extra else 1):
             body, head, leg, hips, nh, nb = _models(SPECIES[k], self.rng)
+            body, head, leg = _refine(SPECIES[k], body, head, leg)
             o = self.objects
             ids = (o.add_model(body), o.add_model(head), o.add_model(leg))
             self._bodies[ids[0]] = body
@@ -243,13 +284,14 @@ class Animals:
             o = self.objects
             word, size = o.models[a.models[0]]
             body = self._bodies[a.models[0]].copy()
+            # The fleece taken: the wool within a voxel of the world (FINE fine voxels) of the air goes
             wool = body == MI["wool"]
-            outer = np.zeros_like(wool)
-            outer[:, 0, :] = outer[:, -1, :] = True
-            top = np.flatnonzero(wool.any((1, 2)))
-            if len(top):
-                outer[top[-1]] = True
-            body[wool & outer] = 0
+            solid = body != 0
+            for _ in range(FINE):
+                pad = np.pad(solid, 1)
+                inner = pad[2:, 1:-1, 1:-1] & pad[:-2, 1:-1, 1:-1] & pad[1:-1, 2:, 1:-1] & pad[1:-1, :-2, 1:-1] & pad[1:-1, 1:-1, 2:] & pad[1:-1, 1:-1, :-2]
+                solid = solid & (inner | ~wool)
+            body[wool & ~solid] = 0
             body[body == MI["wool"]] = MI["pale fur"]
             self._variants[key] = o.add_model(body)
         return (self._variants[key], a.models[1], a.models[2])
@@ -534,20 +576,21 @@ class Animals:
         p = np.array([a.pos[0] / vs, a.pos[1] / vs, a.pos[2] / vs + lh + bob - 0.3])
         pivot = np.array([1.0 + L / 2.0, W / 2.0, 0.0])
         body_corner = p - rb @ pivot
-        out = [(body_m, body_corner, rb)]
+        fs = 1.0 / FINE  # (the models are in finer voxels)
+        out = [(body_m, body_corner, rb, fs)]
         # The legs: diagonal pairs swing together (a trot; hoppers move them as one)
         amp = (0.55 if sp.hop else 0.5) * moving
         for k, (hx, hy) in enumerate(hips):
             ph = a.phase + (0.0 if (k in (0, 3) or sp.hop) else math.pi) + (math.pi * 0.5 if sp.hop and k >= 2 else 0.0)
             rl = rb @ _ry(amp * math.sin(ph))
             hip = body_corner + rb @ np.array([hx, hy, 0.5])
-            out.append((leg_m, hip - rl @ np.array([lt / 2.0, lt / 2.0, float(lh)]), rl))
+            out.append((leg_m, hip - rl @ np.array([lt / 2.0, lt / 2.0, float(lh)]), rl, fs))
         # The head: bobs as it walks, goes down to graze (more for the long necks)
         down = a.head_pitch * (1.25 if sp.neck >= 3 else 0.6)
         nod = 0.06 * math.sin(2.0 * a.phase) * moving + (0.08 * math.sin(a.timer * 3.0) if a.state == "graze" else 0.0)
         rh = rb @ _ry(down + nod)
         neck = body_corner + rb @ np.asarray(neck_body)
-        out.append((head_m, neck - rh @ np.asarray(neck_head), rh))
+        out.append((head_m, neck - rh @ np.asarray(neck_head), rh, fs))
         return out
 
     def census(self) -> dict:

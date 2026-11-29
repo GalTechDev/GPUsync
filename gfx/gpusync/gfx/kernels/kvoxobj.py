@@ -251,10 +251,10 @@ def obj_tufts(
 
 
 @gs.kernel(grid="params")
-def obj_models(params: gs.f32["n", "c16"], hdr: gs.i32["c24"], objs: gs.Out[gs.i32["no"]]):
+def obj_models(params: gs.f32["n", "c20"], hdr: gs.i32["c24"], objs: gs.Out[gs.i32["no"]]):
     """The models placed this frame (after the tufts' records) and their places in the cells. `params` of each: 0-2
     its corner (voxels, the world's frame), 3-11 its rotation block → world (row-major), 12-14 its size (voxels; 0:
-    none), 15 the first word of its voxels in the models."""
+    none), 15 the first word of its voxels in the models, 16 the size of its voxels (world voxels: 1, or finer)."""
     i, col = gs.index()
     if col == 0:
         w = hdr[0]
@@ -273,6 +273,8 @@ def obj_models(params: gs.f32["n", "c16"], hdr: gs.i32["c24"], objs: gs.Out[gs.i
             gs.write(objs, r + 12, sx)
             gs.write(objs, r + 13, sy)
             gs.write(objs, r + 15, -1 - int(params[i, 15]))
+            sc = params[i, 16] if params[i, 16] > 0.0 else 1.0
+            gs.write(objs, r + 17, int(gs.floor(sc * 65536.0 + 0.5)))
             lx = 1e30
             ly = 1e30
             lz = 1e30
@@ -280,9 +282,9 @@ def obj_models(params: gs.f32["n", "c16"], hdr: gs.i32["c24"], objs: gs.Out[gs.i
             hy = -1e30
             hz = -1e30
             for k in range(8):
-                ea = float(sx) if (k & 1) != 0 else 0.0
-                eb = float(sy) if (k & 2) != 0 else 0.0
-                ec = float(sz) if (k & 4) != 0 else 0.0
+                ea = float(sx) * sc if (k & 1) != 0 else 0.0
+                eb = float(sy) * sc if (k & 2) != 0 else 0.0
+                ec = float(sz) * sc if (k & 4) != 0 else 0.0
                 px = params[i, 0] + params[i, 3] * ea + params[i, 4] * eb + params[i, 5] * ec
                 py = params[i, 1] + params[i, 6] * ea + params[i, 7] * eb + params[i, 8] * ec
                 pz = params[i, 2] + params[i, 9] * ea + params[i, 10] * eb + params[i, 11] * ec

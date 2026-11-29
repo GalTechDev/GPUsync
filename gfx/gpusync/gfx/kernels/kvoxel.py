@@ -691,6 +691,12 @@ def vox_render(
                                         oc_ld[0] = oc_m00 * dx + oc_m10 * dy + oc_m20 * dz
                                         oc_ld[1] = oc_m01 * dx + oc_m11 * dy + oc_m21 * dz
                                         oc_ld[2] = oc_m02 * dx + oc_m12 * dy + oc_m22 * dz
+                                        if objs[oc_r + 15] < 0 and objs[oc_r + 17] > 0:
+                                            # A model of finer voxels: into its own units
+                                            oc_isc = 65536.0 / float(objs[oc_r + 17])
+                                            for oc_a in range(3):
+                                                oc_lo[oc_a] = oc_lo[oc_a] * oc_isc
+                                                oc_ld[oc_a] = oc_ld[oc_a] * oc_isc
                                         oc_ext[0] = float(objs[oc_r + 12])
                                         oc_ext[1] = float(objs[oc_r + 13])
                                         oc_ext[2] = float(objs[oc_r + 14])

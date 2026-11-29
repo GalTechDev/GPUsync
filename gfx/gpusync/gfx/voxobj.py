@@ -50,7 +50,7 @@ class VoxelObjects:
         self.buffer = upload_i32(np.zeros(self.model_base + self.MODEL_WORDS, np.int32), device=dev)
         self.models: list = []  # (first word, size x y z) of each model
         self._model_top = 0
-        self.placed: list = []  # this frame: (model, corner (voxels), rotation 3 × 3)
+        self.placed: list = []  # this frame: (model, corner (voxels), rotation 3 × 3[, size of its voxels: 1 or finer])
         self.bodies: list = []  # the same, for the falling pieces (`voxsim.py`)
         self._cols = np.zeros(self.size * self.size, np.int32)
         self._cells = np.zeros(n_cells + self.MODEL_CELLS**2, np.int32)
@@ -123,8 +123,9 @@ class VoxelObjects:
         # The box holding every model placed (voxels): rays that miss it skip the models' grid
         if placed:
             pts = []
-            for model, corner, rot in placed[: self.MODELS]:
-                size = np.array(self.models[model][1], float)
+            for entry in placed[: self.MODELS]:
+                model, corner, rot = entry[:3]
+                size = np.array(self.models[model][1], float) * (entry[3] if len(entry) > 3 else 1.0)
                 cc = np.array([[a, b, c] for a in (0, size[0]) for b in (0, size[1]) for c in (0, size[2])])
                 pts.append(np.asarray(corner, float) + cc @ np.asarray(rot, float).T)
             pts = np.concatenate(pts)
@@ -164,13 +165,15 @@ class VoxelObjects:
         placed = list(self.placed) + list(self.bodies)
         n = max(len(placed), getattr(self, "_placed_last", 0))
         if n:
-            prm = np.zeros((min(n, self.MODELS), 16), np.float32)
-            for k, (model, corner, rot) in enumerate(placed[: self.MODELS]):
+            prm = np.zeros((min(n, self.MODELS), 20), np.float32)
+            for k, entry in enumerate(placed[: self.MODELS]):
+                model, corner, rot = entry[:3]
                 word, size = self.models[model]
                 prm[k, 0:3] = corner
                 prm[k, 3:12] = np.asarray(rot, np.float32).reshape(-1)
                 prm[k, 12:15] = size
                 prm[k, 15] = word
+                prm[k, 16] = entry[3] if len(entry) > 3 else 1.0
             self.buffer = obj_models(prm, hdr, out=self.buffer, device=w.device)
         self._placed_last = len(placed)
 
