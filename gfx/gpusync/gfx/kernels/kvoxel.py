@@ -1292,6 +1292,8 @@ def vox_render(
             cosine = 0.0
         # Shadow of the mountains: from this point toward the sun over the relief's maps (the coarse one, then the vast
         # one), soft at its edge (the nearest pass of the ray over the ground, against its distance)
+        # (the relief only: what rises less than 16 m above the way, the canopy of the woods blurred over the map, is
+        # left to the voxels, which cast their own shadows)
         msh_vis = 1.0
         if prm[6] > 0.0 and prm[46] > 0.0 and prm[115] > 0.5:
             msh_t = gs.max(prm[46] * 2.0, 12.0)
@@ -1324,7 +1326,7 @@ def vox_render(
                 msh_fv = msh_v - float(msh_iv)
                 msh_row = msh_iv + msh_off
                 msh_h = (far[msh_row, msh_iu, 0] * (1.0 - msh_fu) + far[msh_row, msh_iu + 1, 0] * msh_fu) * (1.0 - msh_fv) + (far[msh_row + 1, msh_iu, 0] * (1.0 - msh_fu) + far[msh_row + 1, msh_iu + 1, 0] * msh_fu) * msh_fv + prm[87]
-                msh_gap = msh_z - msh_h + 2.0 + 0.004 * msh_t
+                msh_gap = msh_z - msh_h + 16.0 + 0.004 * msh_t
                 msh_vis = gs.min(msh_vis, gs.min(gs.max(msh_gap / (0.02 * msh_t + 2.0), 0.0), 1.0))
                 if msh_vis <= 0.0:
                     break
@@ -1784,6 +1786,10 @@ def vox_render(
             fb = fb * fvar
             # Shadow of the mountains: from this point toward the sun over the relief's maps (the coarse one, then the vast
             # one), soft at its edge (the nearest pass of the ray over the ground, against its distance)
+            # (the relief only: what rises less than 16 m above the way, the canopy of the woods blurred over the map, is
+            # left to the voxels, which cast their own shadows)
+        # (the relief only: what rises less than 16 m above the way, the canopy of the woods blurred over the map, is
+        # left to the voxels, which cast their own shadows)
             fsh_vis = 1.0
             if prm[6] > 0.0 and prm[46] > 0.0 and prm[115] > 0.5:
                 fsh_t = fcc * 1.5 + fcs
@@ -1816,7 +1822,7 @@ def vox_render(
                     fsh_fv = fsh_v - float(fsh_iv)
                     fsh_row = fsh_iv + fsh_off
                     fsh_h = (far[fsh_row, fsh_iu, 0] * (1.0 - fsh_fu) + far[fsh_row, fsh_iu + 1, 0] * fsh_fu) * (1.0 - fsh_fv) + (far[fsh_row + 1, fsh_iu, 0] * (1.0 - fsh_fu) + far[fsh_row + 1, fsh_iu + 1, 0] * fsh_fu) * fsh_fv + prm[87]
-                    fsh_gap = fsh_z - fsh_h + 2.0 + 0.004 * fsh_t
+                    fsh_gap = fsh_z - fsh_h + 16.0 + 0.004 * fsh_t
                     fsh_vis = gs.min(fsh_vis, gs.min(gs.max(fsh_gap / (0.02 * fsh_t + 2.0), 0.0), 1.0))
                     if fsh_vis <= 0.0:
                         break

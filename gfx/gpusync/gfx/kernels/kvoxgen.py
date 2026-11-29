@@ -465,9 +465,25 @@ def vox_fill_map(
                                     hq5 = gs.u32(ib5 + c5 % 2) * gs.u32(73856093) ^ gs.u32(jb5 + c5 // 2) * gs.u32(19349663) ^ gs.u32(int(prm[3]) * 7 + 911)
                                     hq5 = (hq5 ^ (hq5 >> gs.u32(13))) * gs.u32(1274126177)
                                     bloom5 += float((hq5 >> gs.u32(8)) & gs.u32(1023)) / 1023.0 * (ub5 if c5 % 2 == 1 else 1.0 - ub5) * (vb5 if c5 // 2 == 1 else 1.0 - vb5)
-                                hn5 = gs.u32(int(gs.floor(bx5 + 0.5))) * gs.u32(83492791) ^ gs.u32(int(gs.floor(by5 + 0.5))) * gs.u32(2654435761)
-                                hn5 = (hn5 ^ (hn5 >> gs.u32(15))) * gs.u32(2246822519)
-                                hue5 = int((hn5 >> gs.u32(9)) % gs.u32(5))
+                                # (the colour of the patch as near: the nearest of the scattered points, warped)
+                                hw5x = bx5 + (bloom5 - 0.5) * 1.2
+                                hw5y = by5 - (bloom5 - 0.5) * 1.2
+                                hw5i = int(gs.floor(hw5x))
+                                hw5j = int(gs.floor(hw5y))
+                                hw5best = 1e9
+                                hue5 = 0
+                                for hw5k in range(9):
+                                    hw5a = hw5i + hw5k % 3 - 1
+                                    hw5b = hw5j + hw5k // 3 - 1
+                                    hw5h = gs.u32(hw5a) * gs.u32(83492791) ^ gs.u32(hw5b) * gs.u32(2654435761)
+                                    hw5h = (hw5h ^ (hw5h >> gs.u32(15))) * gs.u32(2246822519)
+                                    hw5h = hw5h ^ (hw5h >> gs.u32(13))
+                                    hw5px = float(hw5a) + 0.1 + 0.8 * float(hw5h & gs.u32(1023)) / 1023.0
+                                    hw5py = float(hw5b) + 0.1 + 0.8 * float((hw5h >> gs.u32(10)) & gs.u32(1023)) / 1023.0
+                                    hw5d = (hw5x - hw5px) * (hw5x - hw5px) + (hw5y - hw5py) * (hw5y - hw5py)
+                                    if hw5d < hw5best:
+                                        hw5best = hw5d
+                                        hue5 = int((hw5h >> gs.u32(20)) % gs.u32(5))
                                 gc5 = gs.u32(wx) * gs.u32(2246822519) ^ gs.u32(wy) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
                                 gc5 = (gc5 ^ (gc5 >> gs.u32(15))) * gs.u32(2654435761)
                                 gc5 = gc5 ^ (gc5 >> gs.u32(13))
@@ -722,15 +738,29 @@ def vox_fill_map(
                                     hq = (hq ^ (hq >> gs.u32(13))) * gs.u32(1274126177)
                                     val = float((hq >> gs.u32(8)) & gs.u32(1023)) / 1023.0
                                     acc += val * (ux if c % 2 == 1 else 1.0 - ux) * (uy if c // 2 == 1 else 1.0 - uy)
-                                    if fld == 1 and c == 0:
-                                        # The colour of the patch: the nearest cell's
-                                        hn = gs.u32(int(gs.floor(fx + 0.5))) * gs.u32(83492791) ^ gs.u32(int(gs.floor(fy + 0.5))) * gs.u32(2654435761)
-                                        hn = (hn ^ (hn >> gs.u32(15))) * gs.u32(2246822519)
-                                        hue = int((hn >> gs.u32(9)) % gs.u32(5))
                                 if fld == 0:
                                     lush = acc
                                 else:
                                     bloom = acc
+                            # The colour of the patch: that of the nearest of points scattered one per cell of 5 m, the
+                            # position warped a little by the blooming: patches of rounded, irregular outline, not squares
+                            hwx = float(wx) / (50.0 * k10) + (bloom - 0.5) * 1.2
+                            hwy = float(wy) / (50.0 * k10) - (bloom - 0.5) * 1.2
+                            hwi = int(gs.floor(hwx))
+                            hwj = int(gs.floor(hwy))
+                            hwbest = 1e9
+                            for hwk in range(9):
+                                hwa = hwi + hwk % 3 - 1
+                                hwb = hwj + hwk // 3 - 1
+                                hwh = gs.u32(hwa) * gs.u32(83492791) ^ gs.u32(hwb) * gs.u32(2654435761)
+                                hwh = (hwh ^ (hwh >> gs.u32(15))) * gs.u32(2246822519)
+                                hwh = hwh ^ (hwh >> gs.u32(13))
+                                hwpx = float(hwa) + 0.1 + 0.8 * float(hwh & gs.u32(1023)) / 1023.0
+                                hwpy = float(hwb) + 0.1 + 0.8 * float((hwh >> gs.u32(10)) & gs.u32(1023)) / 1023.0
+                                hwd = (hwx - hwpx) * (hwx - hwpx) + (hwy - hwpy) * (hwy - hwpy)
+                                if hwd < hwbest:
+                                    hwbest = hwd
+                                    hue = int((hwh >> gs.u32(20)) % gs.u32(5))
                             forest_floor = kind == 1 or kind == 5
                             dzg = float(z - top)
                             r1 = float(gcol & gs.u32(1023)) / 1023.0
