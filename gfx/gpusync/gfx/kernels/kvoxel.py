@@ -1526,13 +1526,15 @@ def vox_render(
             fiu = int(gs.min(gs.max(gs.floor((fcx - lv_x0) / fcs), 0.0), lv_n - 1.0))
             fiv = int(gs.min(gs.max(gs.floor((fcy - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
             hf = gs.floor((far[fiv, fiu, 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
-            # (trees: where the map has a canopy, a crown of one or two cubes on some columns, while the cubes are small)
+            # (trees: where the map has a canopy, a crown on some cells of 6 m of the land, while the cubes are small: a
+            # crown as wide as a tree's, not a pillar of one small cube)
             if fcc <= 8.0 and far[fiv, fiu, 1] >= 16.0:
-                ftm_h = gs.u32(int(gs.floor((fqx + flx_off) / fcc))) * gs.u32(2654435761) ^ gs.u32(int(gs.floor((fqy + fly_off) / fcc))) * gs.u32(2246822519)
+                ftm_c = gs.max(fcc, 6.0)
+                ftm_h = gs.u32(int(gs.floor((fqx + flx_off) / ftm_c))) * gs.u32(2654435761) ^ gs.u32(int(gs.floor((fqy + fly_off) / ftm_c))) * gs.u32(2246822519)
                 ftm_h = (ftm_h ^ (ftm_h >> gs.u32(15))) * gs.u32(2246822519)
                 ftm_r = float((ftm_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
                 if ftm_r < 0.75:
-                    hf += gs.max(gs.floor((7.0 + 12.0 * ftm_r) / fcc + 0.5), 1.0) * fcc
+                    hf += gs.max(gs.floor((5.0 + 7.0 * ftm_r) / fcc + 0.5), 1.0) * fcc
             # (the sea left to the water layer when it draws it: `prm[82]`, the bottom is met)
             ground = hf if prm[82] > 0.5 else gs.max(hf, prm[47])
             if fqz <= ground:
@@ -1556,13 +1558,14 @@ def vox_render(
                     if fd_mu < 0.0 or fd_mv < 0.0 or fd_mu > lv_n - 1.0 or fd_mv > lv_n - 1.0 or fd_t > tm + fcc:
                         break
                     fd_col = gs.floor((far[int(fd_mv) + lv_off, int(fd_mu), 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
-                    # (trees: where the map has a canopy, a crown of one or two cubes on some columns, while the cubes are small)
+                    # (trees: the same crowns, on cells of 6 m of the land)
                     if fcc <= 8.0 and far[int(fd_mv) + lv_off, int(fd_mu), 1] >= 16.0:
-                        ftd_h = gs.u32(fd_i) * gs.u32(2654435761) ^ gs.u32(fd_j) * gs.u32(2246822519)
+                        ftd_c = gs.max(fcc, 6.0)
+                        ftd_h = gs.u32(int(gs.floor((float(fd_i) + 0.5) * fcc / ftd_c))) * gs.u32(2654435761) ^ gs.u32(int(gs.floor((float(fd_j) + 0.5) * fcc / ftd_c))) * gs.u32(2246822519)
                         ftd_h = (ftd_h ^ (ftd_h >> gs.u32(15))) * gs.u32(2246822519)
                         ftd_r = float((ftd_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
                         if ftd_r < 0.75:
-                            fd_col += gs.max(gs.floor((7.0 + 12.0 * ftd_r) / fcc + 0.5), 1.0) * fcc
+                            fd_col += gs.max(gs.floor((5.0 + 7.0 * ftd_r) / fcc + 0.5), 1.0) * fcc
                     if prm[82] < 0.5:
                         fd_col = gs.max(fd_col, prm[47])
                     fd_te = gs.min(fd_tx, fd_ty)
@@ -1680,21 +1683,25 @@ def vox_render(
             fcb_h = gs.u32(fcb_i) * gs.u32(73856093) ^ gs.u32(fcb_j) * gs.u32(19349663) ^ gs.u32(fcb_k) * gs.u32(83492791)
             fcb_h = (fcb_h ^ (fcb_h >> gs.u32(13))) * gs.u32(1274126177)
             fvar = fvar * (0.93 + 0.14 * float((fcb_h >> gs.u32(8)) & gs.u32(255)) / 255.0)
-            fr = 0.09
-            fg = 0.17
-            fb = 0.05
+            # The colours as the voxels near show them from above (the mean of the top of the columns of the coarse
+            # world, per biome: grass with its flowers, the leaf litter of the woods, ...), so that the land does not
+            # change colour where the voxels end
+            # (grass and its tufts, some flowers: the meadows by the chalet hold more of them than most)
+            fr = 0.14
+            fg = 0.2
+            fb = 0.08
             if bio == 1:
-                fr = 0.05 * (1.0 - prm[40]) + 0.22 * prm[40]
-                fg = 0.11 * (1.0 - prm[40]) + 0.12 * prm[40]
-                fb = 0.035
+                fr = 0.155
+                fg = 0.2
+                fb = 0.055
             elif bio == 2:
                 fr = 0.24
                 fg = 0.22
                 fb = 0.10
             elif bio == 3:
-                fr = 0.46
+                fr = 0.435
                 fg = 0.40
-                fb = 0.29
+                fb = 0.34
             elif bio == 4:
                 # The mountain as the voxels near have it: alpine meadow in patches, thinning out toward the snow
                 # line, bare rock and scree between
@@ -1711,9 +1718,9 @@ def vox_render(
                     fg = 0.82
                     fb = 0.86
             elif bio == 5:
-                fr = 0.04
-                fg = 0.09
-                fb = 0.045
+                fr = 0.11
+                fg = 0.24
+                fb = 0.06
             elif bio == 7:
                 fr = 0.55
                 fg = 0.45
@@ -1743,11 +1750,6 @@ def vox_render(
                 fr = fr * fgul
                 fg = fg * fgul
                 fb = fb * (0.06 + 0.94 * fgul)
-            elif canopy == 0 and (bio == 1 or bio == 5) and fnz < 0.85:
-                # (between the crowns, where the forest thins out: undergrowth)
-                fr = 0.055
-                fg = 0.105
-                fb = 0.04
             # Snow: from the snow line up (ragged), holding on steeper faces the higher it lies (on ledges of the cliffs
             # high up), in streaks down the gullies
             fsn = (falt - prm[80] - prm[112]) / 900.0
@@ -1757,15 +1759,24 @@ def vox_render(
                 fb = 0.88
                 canopy = 0
             if canopy != 0:
-                # Crowns: dark greens, needles darker, some lit and some in shade (autumn colours too)
-                fr = 0.045 * (1.0 - prm[40]) + 0.20 * prm[40]
-                fg = 0.10 * (1.0 - prm[40]) + 0.10 * prm[40]
-                fb = 0.035
+                # Crowns: the leaves of the voxels (needles darker), some lit and some in shade (autumn colours too);
+                # where the trees are no longer cubes of their own, the floor seen between them mixed in
+                fcg_r = fr
+                fcg_g = fg
+                fcg_b = fb
+                # (a little lighter than the leaves themselves: the crowns near are lit through)
+                fr = 0.08 * (1.0 - prm[40]) + 0.20 * prm[40]
+                fg = 0.185 * (1.0 - prm[40]) + 0.10 * prm[40]
+                fb = 0.04
                 if bio == 4 or bio == 5 or bio == 8:
-                    fr = 0.03
-                    fg = 0.075
-                    fb = 0.04
-                fvar = 0.55 + 0.9 * (fvar - 0.8)
+                    fr = 0.055
+                    fg = 0.15
+                    fb = 0.05
+                if fcc > 8.0:
+                    fr = fr * 0.55 + fcg_r * 0.45
+                    fg = fg * 0.55 + fcg_g * 0.45
+                    fb = fb * 0.55 + fcg_b * 0.45
+                fvar = 0.75 + 1.25 * (fvar - 0.8)
             fr = fr * fvar
             fg = fg * fvar
             fb = fb * fvar
@@ -1809,7 +1820,18 @@ def vox_render(
                         break
                     fsh_t += gs.max(fsh_gap * 0.5, 0.02 * fsh_t + fsh_c * 0.5)
             # (lit by the face of the cube met; a little shade on the sides, as in the voxels near)
-            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0) * fsh_vis
+            # (and by the share of the sun the voxels get on the whole there: the shadows of the trees on the floor
+            # of the woods, of the tufts between them, the faces turned away; measured against the coarse world)
+            # (the sky too: under the crowns and between the tufts the voxels see less of it)
+            fsunk = 0.9
+            fskyk = 0.95
+            if bio == 0:
+                fsunk = 0.8
+                fskyk = 0.85
+            if bio == 1 or bio == 5 or canopy != 0:
+                fsunk = 0.7
+                fskyk = 0.62
+            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0) * fsh_vis * fsunk
             fup = 0.5 + 0.5 * ffz
             # Ambient occlusion of the cubes: a column lower than its neighbours (a gully, a hollow, the foot of a
             # face) sees less of the sky
@@ -1822,12 +1844,14 @@ def vox_render(
                 fao_s += gs.max(far[fao_v, fao_u, 0] + prm[87] - hf, 0.0)
             fao = 1.0 - 0.45 * gs.min(fao_s / (4.0 * fcc * 2.0), 1.0)
             if ffz < 0.5:
-                fr = fr * 0.9
-                fg = fg * 0.9
-                fb = fb * 0.9
-            fcol_r = fr * (prm[7] * fcos / 3.14159265 + (prm[10] * fup + prm[13] * (1.0 - fup)) * fao)
-            fcol_g = fg * (prm[8] * fcos / 3.14159265 + (prm[11] * fup + prm[14] * (1.0 - fup)) * fao)
-            fcol_b = fb * (prm[9] * fcos / 3.14159265 + (prm[12] * fup + prm[15] * (1.0 - fup)) * fao)
+                # (the sides of the crowns more so: the trees around shade them)
+                fside = 0.8 if canopy != 0 else 0.9
+                fr = fr * fside
+                fg = fg * fside
+                fb = fb * fside
+            fcol_r = fr * (prm[7] * fcos / 3.14159265 + (prm[10] * fup + prm[13] * (1.0 - fup)) * fao * fskyk)
+            fcol_g = fg * (prm[8] * fcos / 3.14159265 + (prm[11] * fup + prm[14] * (1.0 - fup)) * fao * fskyk)
+            fcol_b = fb * (prm[9] * fcos / 3.14159265 + (prm[12] * fup + prm[15] * (1.0 - fup)) * fao * fskyk)
             if bio == 10:
                 # A mountain lake: deep green-blue water, the sky mirrored more at grazing angles
                 # The mountains mirrored: the ray reflected off the still water marched over the relief's maps (coarse, then vast);
