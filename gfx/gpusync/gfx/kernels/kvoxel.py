@@ -1291,7 +1291,8 @@ def vox_render(
     far_d = 0.0
     # Camera over the voxel world (seen from above, the voxels are in front) or beside it (the far terrain may hide them)
     beside = prm[64] < 0.0 or prm[65] < 0.0 or prm[64] > lim[0] * vs or prm[65] > lim[1] * vs
-    if (hit_cell < 0 or beside) and prm[46] > 0.0 and vdz < 0.6:
+    # (steep rays up too while under the highest summit: looking up at a great face from its foot)
+    if (hit_cell < 0 or beside) and prm[46] > 0.0 and (vdz < 0.6 or prm[66] < prm[88]):
         # Far terrain: march the height field outside the footprint of the voxel world (steps from the height above)
         fcs = prm[46]
         lv_x0 = prm[44]
@@ -1300,6 +1301,16 @@ def vox_render(
         lv_n = prm[94]
         tm = 0.0
         prev = tm
+        # The relief drawn in columns of cubes as wide as the map's cells (2, 6, 64 m: bigger farther), their tops on
+        # a grid of the land's altitudes; the face met (`ffx..ffz`) lights them, the smooth slope chooses rock or snow
+        # (cubes bigger with the distance, by powers of two: about 4 pixels wide, `prm[113]` m per m away; their grid
+        # in the land)
+        ffx = 0.0
+        ffy = 0.0
+        ffz = 1.0
+        flx_off = (prm[100] - 2097152.0) * vs
+        fly_off = (prm[101] - 2097152.0) * vs
+        fcc = 1.0
         for fit in range(512):
             if tm > 60000.0:
                 break
@@ -1344,39 +1355,76 @@ def vox_render(
                 ffv = (fqy - lv_y0) / fcs - 0.5
             if ffu < 0.0 or ffv < 0.0 or ffu >= lv_n - 1.0 or ffv >= lv_n - 1.0:
                 break
-            fiu = int(ffu)
-            fiv = int(ffv) + lv_off
-            fgu = ffu - float(fiu)
-            fgv = ffv - float(int(ffv))
-            hf = (far[fiv, fiu, 0] * (1.0 - fgu) + far[fiv, fiu + 1, 0] * fgu) * (1.0 - fgv) + (far[fiv + 1, fiu, 0] * (1.0 - fgu) + far[fiv + 1, fiu + 1, 0] * fgu) * fgv + prm[87]
+            # The size of the cubes here, and the column the point is over: the map at its centre, its top on the grid
+            # of the cubes (all in the land: they stay put)
+            fcc = fcs
+            for fcl in range(6):
+                if fcc * 2.0 <= tm * prm[113]:
+                    fcc = fcc * 2.0
+            fcx = (gs.floor((fqx + flx_off) / fcc) + 0.5) * fcc - flx_off
+            fcy = (gs.floor((fqy + fly_off) / fcc) + 0.5) * fcc - fly_off
+            fiu = int(gs.min(gs.max(gs.floor((fcx - lv_x0) / fcs), 0.0), lv_n - 1.0))
+            fiv = int(gs.min(gs.max(gs.floor((fcy - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+            hf = gs.floor((far[fiv, fiu, 0] + prm[87] + prm[112]) / fcc + 0.5) * fcc - prm[112]
             # (the sea left to the water layer when it draws it: `prm[82]`, the bottom is met)
             ground = hf if prm[82] > 0.5 else gs.max(hf, prm[47])
             if fqz <= ground:
-                # Between the last two steps: a few halvings
-                lo_t = prev
-                hi_t = tm
-                for fk in range(5):
-                    mid = 0.5 * (lo_t + hi_t)
-                    fmx = (prm[64] + vdx * mid - lv_x0) / fcs - 0.5
-                    fmy = (prm[65] + vdy * mid - lv_y0) / fcs - 0.5
-                    fmu = int(gs.min(gs.max(fmx, 0.0), lv_n - 2.0))
-                    fmv0 = int(gs.min(gs.max(fmy, 0.0), lv_n - 2.0))
-                    fmgu = gs.min(gs.max(fmx - float(fmu), 0.0), 1.0)
-                    fmgv = gs.min(gs.max(fmy - float(fmv0), 0.0), 1.0)
-                    fmv = fmv0 + lv_off
-                    fmh = (far[fmv, fmu, 0] * (1.0 - fmgu) + far[fmv, fmu + 1, 0] * fmgu) * (1.0 - fmgv) + (far[fmv + 1, fmu, 0] * (1.0 - fmgu) + far[fmv + 1, fmu + 1, 0] * fmgu) * fmgv + prm[87]
-                    if prm[66] + vdz * mid <= (fmh if prm[82] > 0.5 else gs.max(fmh, prm[47])):
-                        hi_t = mid
+                # Between the last two steps, cell by cell: the first column the ray enters below its top
+                fd_t = prev
+                fd_u = (prm[64] + vdx * fd_t + flx_off) / fcc
+                fd_v = (prm[65] + vdy * fd_t + fly_off) / fcc
+                fd_i = int(gs.floor(fd_u))
+                fd_j = int(gs.floor(fd_v))
+                fd_si = 1 if vdx > 0.0 else -1
+                fd_sj = 1 if vdy > 0.0 else -1
+                fd_dx = fcc / gs.max(gs.abs(vdx), 1e-6)
+                fd_dy = fcc / gs.max(gs.abs(vdy), 1e-6)
+                fd_tx = fd_t + ((float(fd_i + 1) - fd_u) if vdx > 0.0 else (fd_u - float(fd_i))) * fd_dx
+                fd_ty = fd_t + ((float(fd_j + 1) - fd_v) if vdy > 0.0 else (fd_v - float(fd_j))) * fd_dy
+                fd_side = 2
+                fd_hit = tm
+                for fdk in range(96):
+                    fd_mu = gs.floor(((float(fd_i) + 0.5) * fcc - flx_off - lv_x0) / fcs)
+                    fd_mv = gs.floor(((float(fd_j) + 0.5) * fcc - fly_off - lv_y0) / fcs)
+                    if fd_mu < 0.0 or fd_mv < 0.0 or fd_mu > lv_n - 1.0 or fd_mv > lv_n - 1.0 or fd_t > tm + fcc:
+                        break
+                    fd_col = gs.floor((far[int(fd_mv) + lv_off, int(fd_mu), 0] + prm[87] + prm[112]) / fcc + 0.5) * fcc - prm[112]
+                    if prm[82] < 0.5:
+                        fd_col = gs.max(fd_col, prm[47])
+                    fd_te = gs.min(fd_tx, fd_ty)
+                    if prm[66] + vdz * fd_t <= fd_col:
+                        # Through the side of the column
+                        fd_hit = fd_t
+                        if fd_side == 0:
+                            ffx = -float(fd_si)
+                            ffz = 0.0
+                        elif fd_side == 1:
+                            ffy = -float(fd_sj)
+                            ffz = 0.0
+                        break
+                    if vdz < 0.0 and prm[66] + vdz * fd_te <= fd_col:
+                        # On its top
+                        fd_hit = (fd_col - prm[66]) / vdz
+                        break
+                    if fd_tx < fd_ty:
+                        fd_t = fd_tx
+                        fd_tx += fd_dx
+                        fd_i += fd_si
+                        fd_side = 0
                     else:
-                        lo_t = mid
-                tm = hi_t
+                        fd_t = fd_ty
+                        fd_ty += fd_dy
+                        fd_j += fd_sj
+                        fd_side = 1
+                tm = fd_hit
                 far_hit = 1
                 break
             if vdz > 0.0 and fqz > prm[88]:
                 break  # above the highest summit of the relief, going up
             prev = tm
             # Not below 1.5 % of the distance plus half a cell: rays near the horizon reach far (the halvings refine)
-            tm += gs.max((fqz - ground) * 0.5, 0.015 * tm + 0.5 * fcs)
+            # (finer within 4 km: thin ridges and spires are not stepped over)
+            tm += gs.max((fqz - ground) * 0.5, (0.004 if tm < 4000.0 else 0.015) * tm + 0.5 * fcs)
         if far_hit != 0 and hit_cell >= 0 and tm > hit_t * vs:
             far_hit = 0
         if far_hit != 0:
@@ -1406,10 +1454,55 @@ def vox_render(
             if bio >= 16:
                 canopy = 1
                 bio = bio - 16
+            # Smooth noise in the land (not the frame: it stays put as the worlds move), in 3D (steep faces are not
+            # smeared): `fn3_v[0]` patches of some 25 m (albedo, ragged edges), `fn3_v[1]` streaks drawn out down the
+            # slopes (gullies, 30 m across, 140 m long)
+            fn3_lx = fqx + (prm[100] - 2097152.0) * vs
+            fn3_ly = fqy + (prm[101] - 2097152.0) * vs
+            fn3_lz = hf + prm[112]
+            fn3_v = gs.local(gs.f32, 2)
+            fn3_c = gs.local(gs.f32, 4)
+            for fn3_o in range(2):
+                fn3_acc = 0.0
+                fn3_amp = 0.6
+                fn3_x = fn3_lx / 25.0
+                fn3_y = fn3_ly / 25.0
+                fn3_z = fn3_lz / 25.0
+                if fn3_o == 1:
+                    fn3_x = fn3_lx / 30.0 + 17.3
+                    fn3_y = fn3_ly / 30.0 - 5.1
+                    fn3_z = fn3_lz / 140.0
+                for fn3_k in range(3):
+                    fn3_ix = int(gs.floor(fn3_x))
+                    fn3_iy = int(gs.floor(fn3_y))
+                    fn3_iz = int(gs.floor(fn3_z))
+                    fn3_gx = fn3_x - float(fn3_ix)
+                    fn3_gy = fn3_y - float(fn3_iy)
+                    fn3_gz = fn3_z - float(fn3_iz)
+                    fn3_gx = fn3_gx * fn3_gx * (3.0 - 2.0 * fn3_gx)
+                    fn3_gy = fn3_gy * fn3_gy * (3.0 - 2.0 * fn3_gy)
+                    fn3_gz = fn3_gz * fn3_gz * (3.0 - 2.0 * fn3_gz)
+                    for fn3_q in range(4):
+                        fn3_ha = gs.u32(fn3_ix + fn3_q % 2) * gs.u32(73856093) ^ gs.u32(fn3_iy + fn3_q // 2) * gs.u32(19349663) ^ gs.u32(fn3_iz) * gs.u32(83492791) ^ gs.u32(fn3_o * 977 + fn3_k * 131)
+                        fn3_ha = (fn3_ha ^ (fn3_ha >> gs.u32(13))) * gs.u32(1274126177)
+                        fn3_hb = gs.u32(fn3_ix + fn3_q % 2) * gs.u32(73856093) ^ gs.u32(fn3_iy + fn3_q // 2) * gs.u32(19349663) ^ gs.u32(fn3_iz + 1) * gs.u32(83492791) ^ gs.u32(fn3_o * 977 + fn3_k * 131)
+                        fn3_hb = (fn3_hb ^ (fn3_hb >> gs.u32(13))) * gs.u32(1274126177)
+                        fn3_c[fn3_q] = float((fn3_ha >> gs.u32(8)) & gs.u32(1023)) / 1023.0 * (1.0 - fn3_gz) + float((fn3_hb >> gs.u32(8)) & gs.u32(1023)) / 1023.0 * fn3_gz
+                    fn3_acc += fn3_amp * ((fn3_c[0] * (1.0 - fn3_gx) + fn3_c[1] * fn3_gx) * (1.0 - fn3_gy) + (fn3_c[2] * (1.0 - fn3_gx) + fn3_c[3] * fn3_gx) * fn3_gy)
+                    fn3_amp *= 0.5
+                    fn3_x = fn3_x * 2.3 + 1.7
+                    fn3_y = fn3_y * 2.3 - 3.1
+                    fn3_z = fn3_z * 2.3 + 0.6
+                fn3_v[fn3_o] = fn3_acc / 1.05
             # Albedo by biome, varied in patches (fields, clumps of trees)
-            fhq = gs.u32(int(fqx * 0.25)) * gs.u32(73856093) ^ gs.u32(int(fqy * 0.25)) * gs.u32(19349663)
-            fhq = (fhq ^ (fhq >> gs.u32(13))) * gs.u32(1274126177)
-            fvar = 0.8 + 0.4 * float((fhq >> gs.u32(8)) & gs.u32(255)) / 255.0
+            fvar = 0.8 + 0.4 * gs.min(gs.max((fn3_v[0] - 0.5) * 1.6 + 0.5, 0.0), 1.0)
+            # (each cube a shade of its own, as the voxels near: from its cell in the land)
+            fcb_i = int(gs.floor((fn3_lx - ffx * 0.05) / fcc))
+            fcb_j = int(gs.floor((fn3_ly - ffy * 0.05) / fcc))
+            fcb_k = int(gs.floor((prm[66] + vdz * tm + prm[112] - ffz * 0.05) / fcc))
+            fcb_h = gs.u32(fcb_i) * gs.u32(73856093) ^ gs.u32(fcb_j) * gs.u32(19349663) ^ gs.u32(fcb_k) * gs.u32(83492791)
+            fcb_h = (fcb_h ^ (fcb_h >> gs.u32(13))) * gs.u32(1274126177)
+            fvar = fvar * (0.93 + 0.14 * float((fcb_h >> gs.u32(8)) & gs.u32(255)) / 255.0)
             fr = 0.09
             fg = 0.17
             fb = 0.05
@@ -1452,17 +1545,20 @@ def vox_render(
             # Altitude in the land (m) of this point: strata of the rock and how steep the snow holds depend on it
             falt = hf + prm[112]
             if canopy == 0 and fnz < 0.5 + 0.25 * (fvar - 1.0):
-                # Bare rock in strata of some 60 m, warm grey to ochre and rose, the bands a little wavy
-                fst = falt / 60.0 + gs.sin(fqx * 0.0021 + fqy * 0.0017) * 1.3
+                # Bare rock in faint strata of some 35 m, warm grey to ochre, the bands broken by the noise (no stripes
+                # across a whole range)
+                fst = falt / 35.0 + (fn3_v[0] - 0.5) * 2.2
                 fsb = fst - gs.floor(fst)
-                fband = 0.5 + 0.5 * gs.sin(gs.floor(fst) * 2.39)
-                fr = 0.30 + 0.10 * fband + 0.03 * fsb
-                fg = 0.28 + 0.05 * fband + 0.02 * fsb
-                fb = 0.27 - 0.02 * fband
-                # Gullies: darker streaks down the faces (where the slope turns across)
-                fr = fr * (0.82 + 0.18 * gs.abs(gs.sin(fqx * 0.031 + fqy * 0.027 + falt * 0.004)))
-                fg = fg * (0.82 + 0.18 * gs.abs(gs.sin(fqx * 0.031 + fqy * 0.027 + falt * 0.004)))
-                fb = fb * (0.85 + 0.15 * gs.abs(gs.sin(fqx * 0.031 + fqy * 0.027 + falt * 0.004)))
+                fsb = fsb * fsb * (3.0 - 2.0 * fsb)
+                fband = 0.5 + 0.5 * (gs.sin(gs.floor(fst) * 2.39) * (1.0 - fsb) + gs.sin((gs.floor(fst) + 1.0) * 2.39) * fsb)
+                fr = 0.31 + 0.06 * fband
+                fg = 0.29 + 0.03 * fband
+                fb = 0.27 - 0.015 * fband
+                # Gullies: darker streaks running down the faces
+                fgul = 0.78 + 0.3 * gs.min(gs.max((fn3_v[1] - 0.35) * 1.8, 0.0), 1.0)
+                fr = fr * fgul
+                fg = fg * fgul
+                fb = fb * (0.06 + 0.94 * fgul)
             elif canopy == 0 and (bio == 1 or bio == 5) and fnz < 0.85:
                 # (between the crowns, where the forest thins out: undergrowth)
                 fr = 0.055
@@ -1471,7 +1567,7 @@ def vox_render(
             # Snow: from the snow line up (ragged), holding on steeper faces the higher it lies (on ledges of the cliffs
             # high up), in streaks down the gullies
             fsn = (falt - prm[80] - prm[112]) / 900.0
-            if hf > prm[80] - 120.0 * (fvar - 0.8) * 5.0 and fnz > 0.55 - gs.min(gs.max(fsn, 0.0), 1.0) * 0.3 - 0.08 * gs.sin(fqx * 0.05 + fqy * 0.043):
+            if hf > prm[80] - 120.0 * (fvar - 0.8) * 5.0 and fnz > 0.55 - gs.min(gs.max(fsn, 0.0), 1.0) * 0.3 - 0.16 * (fn3_v[1] - 0.5):
                 fr = 0.80
                 fg = 0.83
                 fb = 0.88
@@ -1489,8 +1585,13 @@ def vox_render(
             fr = fr * fvar
             fg = fg * fvar
             fb = fb * fvar
-            fcos = gs.max(fnx * prm[4] + fny * prm[5] + fnz * prm[6], 0.0)
-            fup = 0.5 + 0.5 * fnz
+            # (lit by the face of the cube met; a little shade on the sides, as in the voxels near)
+            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0)
+            fup = 0.5 + 0.5 * ffz
+            if ffz < 0.5:
+                fr = fr * 0.9
+                fg = fg * 0.9
+                fb = fb * 0.9
             fcol_r = fr * (prm[7] * fcos / 3.14159265 + prm[10] * fup + prm[13] * (1.0 - fup))
             fcol_g = fg * (prm[8] * fcos / 3.14159265 + prm[11] * fup + prm[14] * (1.0 - fup))
             fcol_b = fb * (prm[9] * fcos / 3.14159265 + prm[12] * fup + prm[15] * (1.0 - fup))

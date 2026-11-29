@@ -937,6 +937,7 @@ class VoxelWorld:
         # The vast map (rows after the coarse one): the great ranges up to 30 km away
         prm[107:110], prm[110], prm[111] = self._far_vast, self.FINE_CELLS + self.FAR_CELLS, self.VAST_CELLS
         prm[112] = self.config.floor  # (the world's floor in the land: altitudes for the strata)
+        prm[113] = getattr(self, "far_cube", 0.008)  # (the far relief's cubes: m wide per m away, about 4 pixels)
         if not self.far_enabled:
             prm[46] = 0.0
         fp = getattr(self, "sea_footprint", None)
