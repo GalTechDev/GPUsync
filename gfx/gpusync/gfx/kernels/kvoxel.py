@@ -416,9 +416,11 @@ def vox_render(
         ccx = 0
         ccy = 0
         ccz = 0
+        # Left to the coarser world by the cross-fade band (the view ray stops there: no hit)
+        band_cut = 0
         if t1 > t0:
             for it in range(768):
-                if t >= t1 or found != 0 or it >= steps:
+                if t >= t1 or found != 0 or it >= steps or band_cut != 0:
                     break
                 # Above the highest brick that holds anything, going up: nothing more to meet
                 if dz > 0.0 and oz + dz * t > prm[81]:
@@ -448,6 +450,13 @@ def vox_render(
                     hx = cx
                     hy = cy
                     hz = cz
+                    if prm[83] > 0.0 and walk == 0:
+                        fvx = (float(cx) + 0.5) * vs
+                        fvy = (float(cy) + 0.5) * vs
+                        fde = gs.min(gs.min(fvx, fvy), gs.min(wsz_x - fvx, wsz_y - fvy))
+                        if fde < prm[83] and dith <= 1.0 - fde / prm[83]:
+                            found = 0
+                            band_cut = 1
                 elif v == -1:
                     # Empty brick: jump to its exit
                     texit = 1e30
@@ -519,6 +528,8 @@ def vox_render(
                             fde = gs.min(gs.min(fvx, fvy), gs.min(wsz_x - fvx, wsz_y - fvy))
                             if fde < prm[83] and dith <= 1.0 - fde / prm[83]:
                                 m = 0
+                                band_cut = 1
+                                break
                         if ob_on and ((m >= 30 and m <= 36) or m == 46):
                             # A plant that is a free object in the window: drawn as that object, not here
                             ob_ci = cx - ob_wox

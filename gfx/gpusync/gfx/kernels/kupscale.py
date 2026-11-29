@@ -23,7 +23,8 @@ def tu_resolve(
     prm: gs.f32["c8"],
 ) -> (gs.f32["H", "W"], gs.f32["H", "W"], gs.f32["H", "W"], gs.f32["H", "W"], gs.i32["H", "W"]):
     """Full image (RGB, distance, voxel seen). `prm`: 0-1 where the samples of this frame sit in their 2 × 2 block
-    (0 or 1), 2 history usable (0 / 1), 3 camera still (the history is taken whole: exact after four frames)."""
+    (0 or 1), 2 history usable (0 / 1), 3 camera still (the history is taken whole: exact after four frames), 4 frames
+    it has been still (from the ninth, every new sample is blended into the pixel's past)."""
     y, x = gs.index()
     hh = tpl.shape[0]
     ww = tpl.shape[1]
@@ -56,6 +57,28 @@ def tu_resolve(
         out_r = cr[nj, ni]
         out_g = cg[nj, ni]
         out_b = cb[nj, ni]
+        if prm[2] > 0.0 and prm[3] > 0.5 and prm[4] > 8.5 and (cell < 0 or ((cell >> 20) & 2047) != 2047):
+            # Still camera: the new sample blended into the pixel's past (within the colours of the new samples around:
+            # no trail), so that what changes from frame to frame by design (the cross-fade dither between two
+            # worlds, the samples of the sun's disc) settles to its average instead of a frozen speckle
+            elo_r = 1e30
+            elo_g = 1e30
+            elo_b = 1e30
+            ehi_r = -1e30
+            ehi_g = -1e30
+            ehi_b = -1e30
+            for en in range(9):
+                eqi = gs.min(gs.max(ni + en % 3 - 1, 0), sw - 1)
+                eqj = gs.min(gs.max(nj + en // 3 - 1, 0), sh - 1)
+                elo_r = gs.min(elo_r, cr[eqj, eqi])
+                elo_g = gs.min(elo_g, cg[eqj, eqi])
+                elo_b = gs.min(elo_b, cb[eqj, eqi])
+                ehi_r = gs.max(ehi_r, cr[eqj, eqi])
+                ehi_g = gs.max(ehi_g, cg[eqj, eqi])
+                ehi_b = gs.max(ehi_b, cb[eqj, eqi])
+            out_r = gs.min(gs.max(hr[y, x], elo_r), ehi_r) * 0.7 + out_r * 0.3
+            out_g = gs.min(gs.max(hg[y, x], elo_g), ehi_g) * 0.7 + out_g * 0.3
+            out_b = gs.min(gs.max(hb[y, x], elo_b), ehi_b) * 0.7 + out_b * 0.3
     elif prm[2] > 0.0 and (cell < 0 or ((cell >> 20) & 2047) != 2047):
         # (not on a moving model, `vox_render` marks it: the new samples only, sharp)
         # Colours of the new samples around: the history is kept within them

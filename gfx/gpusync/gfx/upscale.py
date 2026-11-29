@@ -45,8 +45,9 @@ class TemporalUpscaler:
         cam32 = np.asarray(cam, np.float32)
         prev = self.prev if self.prev is not None else cam32
         still = float(np.array_equal(prev, cam32))
+        self.still_frames = (getattr(self, "still_frames", 0) + 1) if still > 0.5 and valid > 0.5 else 0
         out = tu_resolve(tpl, r, g, b, dist, cell, *self.history, upload_f32(cam32, device=self.device),
-                         upload_f32(prev, device=self.device), np.array([jx, jy, valid, still, 0, 0, 0, 0], np.float32),
+                         upload_f32(prev, device=self.device), np.array([jx, jy, valid, still, self.still_frames, 0, 0, 0], np.float32),
                          device=self.device)  # fmt: skip
         self.history = out[:4]
         self.prev = cam32

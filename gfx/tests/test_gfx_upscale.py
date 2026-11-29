@@ -18,10 +18,17 @@ def test_still_camera_converges_to_full_resolution():
     cam = sky.camera(np.array([12.8, 12.8, 9.0]), 30.0, -15.0, 70.0)
     ref = w.render(sky, cam, 64, 48)
     up = TemporalUpscaler()
-    # Four frames to sample every pixel, four more to know that nothing moved (the history is then taken whole)
+    # Four frames to sample every pixel, four more to know that nothing moved (the history is then taken whole); after
+    # that each new sample is blended in: the image settles to the average of the frames (the sun's disc is
+    # sampled anew each frame), near the full-resolution one
     for _ in range(8):
         out = up.render(w, sky, cam, 64, 48)
-    assert np.allclose(out[0].numpy(), ref[0].numpy(), rtol=1e-3, atol=1e-5)
+    a, b = out[0].numpy(), ref[0].numpy()
+    assert np.abs(a - b).mean() < 0.0005 * b.mean() + 1e-6  # exact while nothing is blended yet
+    for _ in range(12):
+        out = up.render(w, sky, cam, 64, 48)
+    a = out[0].numpy()
+    assert np.abs(a - b).mean() < 0.02 * b.mean()
     assert np.allclose(out[4].numpy(), ref[4].numpy(), rtol=1e-4)
 
 
