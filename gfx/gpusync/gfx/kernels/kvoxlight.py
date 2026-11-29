@@ -97,12 +97,13 @@ def vl_spread(
     ls: gs.f32["lz", "ly", "lx"],
     roof: gs.f32["ly", "lx"],
     shift: gs.i32["c3"],
-    prm: gs.f32["c4"],
+    prm: gs.f32["c8"],
 ) -> (gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"]):
     """One step of propagation of the light reaching each cell (not what is left after crossing it: a face reads the
     light of the cell in front of it whole). A neighbour passes on its light times what its cells let through along
     that axis. `shift`: how far (cells) the window moved since `lr…ls` were computed. `prm`: 0 loss per cell of the
-    glow, 1 sideways loss of the sky light, 2 gain of emission. `roof`: the sky light coming down into each column
+    glow, 1 sideways loss of the sky light, 2 gain of emission, 3 brightness of a lantern (0: none) at the cell `prm[4:7]`
+    (x, y, z in the window), warm. `roof`: the sky light coming down into each column
     from above the window (1: open sky, 0: under the ground there)."""
     k, j, i = gs.index()
     nz = er.shape[0]
@@ -163,8 +164,11 @@ def vl_spread(
             pj = gs.min(gs.max(qj, 0), ny - 1)
             pk = gs.min(gs.max(qk, 0), nz - 1)
             sky_side = gs.max(sky_side, ls[pk, pj, pi] * through)
-    out_r = gs.max(er[k, j, i] * prm[2], br * prm[0])
-    out_g = gs.max(eg[k, j, i] * prm[2], bg * prm[0])
-    out_b = gs.max(eb[k, j, i] * prm[2], bb * prm[0])
+    lan = 0.0
+    if prm[3] > 0.0 and i == int(prm[4]) and j == int(prm[5]) and k == int(prm[6]):
+        lan = prm[3]
+    out_r = gs.max(gs.max(er[k, j, i] * prm[2], br * prm[0]), lan)
+    out_g = gs.max(gs.max(eg[k, j, i] * prm[2], bg * prm[0]), lan * 0.72)
+    out_b = gs.max(gs.max(eb[k, j, i] * prm[2], bb * prm[0]), lan * 0.42)
     sky = gs.max(sky_top, sky_side * prm[1])
     return out_r, out_g, out_b, sky
