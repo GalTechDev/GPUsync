@@ -16,7 +16,7 @@ A ray walks the cells it crosses (2D, within the heights they hold) and meets th
 
 import gpusync as gs
 
-HEADER = 16
+HEADER = 24
 SLOTS = 56
 RECORD = 20
 
@@ -27,7 +27,7 @@ def obj_extract(
     index: gs.i32["nb"],
     mat: gs.u32["words"],
     dims: gs.i32["c3"],
-    hdr: gs.i32["c16"],
+    hdr: gs.i32["c24"],
 ) -> (gs.i32["n"], gs.i32["n"]):
     """The tuft of each column of the window: the first stack of plant voxels from the top (grass, flowers, ferns,
     clover), as `foot | height << 16` (height 0: none, at most 4) and its materials (one byte each, from the foot)."""
@@ -82,11 +82,11 @@ def obj_extract(
 
 
 @gs.kernel(grid="cells")
-def obj_clear(cells: gs.i32["nc"], hdr: gs.i32["c16"], objs: gs.Out[gs.i32["no"]]):
+def obj_clear(cells: gs.i32["nc"], hdr: gs.i32["c24"], objs: gs.Out[gs.i32["no"]]):
     """Empties the cells (one thread each); the first also writes the header."""
     c = gs.index()
     if c == 0:
-        for h in range(16):
+        for h in range(24):
             gs.write(objs, h, hdr[h])
     cb = hdr[5] + c * (3 + hdr[2])
     if c >= hdr[1] * hdr[1]:
@@ -101,7 +101,7 @@ def obj_tufts(
     tfoot: gs.i32["n"],
     tmat: gs.i32["n"],
     state: gs.f32["n2"],
-    hdr: gs.i32["c16"],
+    hdr: gs.i32["c24"],
     prm: gs.f32["c16"],
     objs: gs.Out[gs.i32["no"]],
     nstate: gs.Out[gs.f32["n2"]],
@@ -251,7 +251,7 @@ def obj_tufts(
 
 
 @gs.kernel(grid="params")
-def obj_models(params: gs.f32["n", "c16"], hdr: gs.i32["c16"], objs: gs.Out[gs.i32["no"]]):
+def obj_models(params: gs.f32["n", "c16"], hdr: gs.i32["c24"], objs: gs.Out[gs.i32["no"]]):
     """The models placed this frame (after the tufts' records) and their places in the cells. `params` of each: 0-2
     its corner (voxels, the world's frame), 3-11 its rotation block → world (row-major), 12-14 its size (voxels; 0:
     none), 15 the first word of its voxels in the models."""

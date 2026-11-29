@@ -629,6 +629,18 @@ def vox_render(
                     oc_tend = gs.min(oc_tend, gs.max((oc_wy0 - oy) / dy, (oc_wy1 - oy) / dy))
                 elif oy < oc_wy0 or oy >= oc_wy1:
                     oc_ta = 1e30
+                if oc_pass == 1:
+                    # Only through the box holding all the models (`objs[16:22]`: x0 y0 x1 y1 z0 z1)
+                    for oc_a in range(3):
+                        oc_o = ox if oc_a == 0 else (oy if oc_a == 1 else oz)
+                        oc_d = dx if oc_a == 0 else (dy if oc_a == 1 else dz)
+                        oc_b0 = float(objs[16 + oc_a]) if oc_a < 2 else float(objs[20])
+                        oc_b1 = float(objs[18 + oc_a]) if oc_a < 2 else float(objs[21])
+                        if gs.abs(oc_d) > 1e-9:
+                            oc_ta = gs.max(oc_ta, gs.min((oc_b0 - oc_o) / oc_d, (oc_b1 - oc_o) / oc_d))
+                            oc_tend = gs.min(oc_tend, gs.max((oc_b0 - oc_o) / oc_d, (oc_b1 - oc_o) / oc_d))
+                        elif oc_o < oc_b0 or oc_o > oc_b1:
+                            oc_ta = 1e30
                 if oc_ta < oc_tend:
                     oc_px = ox - oc_wx0
                     oc_py = oy - oc_wy0

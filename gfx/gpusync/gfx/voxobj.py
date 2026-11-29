@@ -45,6 +45,7 @@ class VoxelObjects:
         self.model_cell_base = self.object_base + (self.size * self.size + self.MODELS) * RECORD
         self.model_base = self.model_cell_base + self.MODEL_CELLS**2 * (3 + self.MODEL_SLOTS)
         self.model_origin = np.zeros(2, np.int32)
+        self._model_box = [0, 0, 0, 0, 0, 0]  # x0 y0 x1 y1 z0 z1 of all the models placed (voxels)
         dev = world.device
         self.buffer = upload_i32(np.zeros(self.model_base + self.MODEL_WORDS, np.int32), device=dev)
         self.models: list = []  # (first word, size x y z) of each model
@@ -102,7 +103,7 @@ class VoxelObjects:
     def _header(self) -> np.ndarray:
         return np.array([self.size, self.cells, SLOTS, self.origin[0], self.origin[1], self.cell_base, self.object_base, RECORD,
                          self.model_base, len(self.placed) + len(self.bodies), self.model_origin[0], self.model_origin[1], self.MODEL_CELLS,
-                         self.model_cell_base, self.MODEL_CELL, self.MODEL_SLOTS], np.int32)  # fmt: skip
+                         self.model_cell_base, self.MODEL_CELL, self.MODEL_SLOTS, *self._model_box, 0, 0], np.int32)  # fmt: skip
 
     def update(self, eye) -> None:
         """Moves the window under the camera (in steps of 1.6 m), reads the tufts again if needed, poses them."""
@@ -118,6 +119,20 @@ class VoxelObjects:
             self.dirty = True
         if w.time - self._last > self.refresh or w.time < self._last:
             self.dirty = True
+        placed = list(self.placed) + list(self.bodies)
+        # The box holding every model placed (voxels): rays that miss it skip the models' grid
+        if placed:
+            pts = []
+            for model, corner, rot in placed[: self.MODELS]:
+                size = np.array(self.models[model][1], float)
+                cc = np.array([[a, b, c] for a in (0, size[0]) for b in (0, size[1]) for c in (0, size[2])])
+                pts.append(np.asarray(corner, float) + cc @ np.asarray(rot, float).T)
+            pts = np.concatenate(pts)
+            lo, hi = np.floor(pts.min(0)) - 1, np.ceil(pts.max(0)) + 1
+            box = [int(lo[0]), int(lo[1]), int(hi[0]), int(hi[1]), int(lo[2]), int(hi[2])]
+        else:
+            box = [0, 0, 0, 0, 0, 0]
+        self._model_box = box
         mc = self.MODEL_CELL
         self.model_origin = (np.floor(np.asarray(eye[:2], float) / vs / mc).astype(int) - self.MODEL_CELLS // 2) * mc
         hdr = self._header()

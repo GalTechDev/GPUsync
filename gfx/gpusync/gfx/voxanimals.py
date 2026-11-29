@@ -467,7 +467,14 @@ class Animals:
             z0 = a.pos[2] + 0.55
             pts += [(nx, ny, z0, 3.0), (nx + fx * reach, ny + fy * reach, z0, 3.0), (nx - fx * back, ny - fy * back, z0, 3.0)]
             steps.append((nx, ny, reach, back))
-        g = self._ground(pts).reshape(-1, 3)
+        # (asked of the GPU one frame in three: reading it back stalls the frame; in between, the last answers)
+        self._tick = getattr(self, "_tick", 0) + 1
+        cache = getattr(self, "_gcache", {})
+        if self._tick % 3 == 0 or any(id(a) not in cache for a in self.animals):
+            g = self._ground(pts).reshape(-1, 3)
+            self._gcache = {id(a): row for a, row in zip(self.animals, g)}
+        else:
+            g = np.array([cache[id(a)] for a in self.animals])
         for a, (nx, ny, reach, back), (gc, gf, gb) in zip(self.animals, steps, g):
             sp = SPECIES[a.species]
             inside = 1.0 < nx < size[0] - 1.0 and 1.0 < ny < size[1] - 1.0
