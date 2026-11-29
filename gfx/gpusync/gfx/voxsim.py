@@ -66,8 +66,12 @@ class VoxelPhysics:
         self.rigid = True
         self.bodies: list = []
         self._moved: dict = {}
-        self.max_body_voxels = 4000  # larger loose pieces fall voxel by voxel
-        self.max_body_size = 3.0  # (m) so do longer ones (the bricks along a body's path stay allocated)
+        # A piece in motion is drawn as a free object (`voxobj.py`: smooth turns, nothing written along its path) and
+        # rejoins the world where it comes to rest: whole trees fall as one. Without free objects it is written
+        # into the world at each pose (voxel steps), and only small pieces do
+        self.smooth = True
+        self.max_body_voxels = 60000 if self.smooth else 4000  # larger loose pieces fall voxel by voxel
+        self.max_body_size = 18.0 if self.smooth else 3.0  # (m) so do longer ones
         self.max_bodies = 6
         world.physics = self
 
@@ -322,15 +326,25 @@ class VoxelPhysics:
             body = RigidBody(w, part, mats, density[mats])
             # The cut gives way: a slight turn about a horizontal axis (a balanced trunk on its stump still topples)
             a = np.random.default_rng(self.frame + len(part)).uniform(0, 2 * np.pi)
-            body.w = np.array([np.cos(a), np.sin(a), 0.0]) * 0.25
-            body.write()
+            # (a tall piece, a felled tree, toward the side its weight leans to, harder: it falls rather than stands)
+            base = (part[part[:, 2] <= part[:, 2].min() + 2].mean(0) + 0.5) * w.config.voxel
+            lean = body.com[:2] - base[:2]
+            if np.linalg.norm(lean) > 0.05:
+                a = float(np.arctan2(lean[1], lean[0]))
+            tall = (part[:, 2].max() - part[:, 2].min()) * w.config.voxel > 3.0
+            # (turning toward +x is a spin about +y)
+            body.w = np.array([-np.sin(a), np.cos(a), 0.0]) * (0.9 if tall else 0.25)
+            if not self._drawn(body):
+                body.write()
             self.bodies.append(body)
 
     def _step_bodies(self, dt: float) -> None:
         if not self.bodies:
             return
-        from .voxels import SOLID
+        from .voxels import MATERIALS, SOLID
 
+        # What stops a falling piece: not the foliage of the trees around (a felled crown sweeps through it)
+        stops = SOLID & ~np.array([i < len(MATERIALS) and ("leaves" in MATERIALS[i].name or "needles" in MATERIALS[i].name) for i in range(256)])
         w = self.world
         vs = w.config.voxel
         for body in list(self.bodies):
@@ -343,18 +357,40 @@ class VoxelPhysics:
             lo = np.maximum(lo - reach, 0)
             hi = np.minimum(hi + reach, w.dims * 8)
             block = w.probe(lo, tuple((hi - lo)[::-1]))
-            body.step(dt, SOLID[block], lo)
+            body.step(dt, stops[block], lo)
             if body.asleep:
-                body.settle(SOLID[block], lo)
-            body.write()
+                body.settle(stops[block], lo)
+            drawn = body.model is not None and not body.asleep
+            if not drawn:
+                body.write()
             if body.asleep or body.com[2] < -2.0:
                 self.bodies.remove(body)
                 # At rest: it is part of the world again; wake the area (what it lies on may give way)
                 self.activate(body.com, 1.0)
+        self._show_bodies()
         w.version += 1
         if w.water is not None:
             # Bodies in motion move the ground of the water without taking its volume away
             w.water.ground_changed(displace=False)
+
+    def _drawn(self, body) -> bool:
+        """Whether `body` is drawn as a free object while it moves (else written into the world at each pose)."""
+        if not self.smooth:
+            return False
+        w = self.world
+        if getattr(w, "objects", None) is None:
+            from .voxobj import VoxelObjects
+
+            w.objects = VoxelObjects(w)
+        return body.pose(w.objects) is not None
+
+    def _show_bodies(self) -> None:
+        objs = getattr(self.world, "objects", None)
+        if objs is None:
+            return
+        objs.bodies = [p for p in (b.pose(objs) for b in self.bodies if b.model is not None) if p is not None]
+        if not self.bodies:
+            objs.clear_passing()
 
     def settle_all(self) -> None:
         """Every body in flight rejoins the world where it is (before a save or an undo snapshot)."""
@@ -362,6 +398,7 @@ class VoxelPhysics:
             body.write(clear=True)
             body.write()
         self.bodies.clear()
+        self._show_bodies()
 
     # ── Actions ──
 

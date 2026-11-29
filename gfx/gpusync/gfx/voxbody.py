@@ -96,6 +96,7 @@ class RigidBody:
         self.rest = 0
         self.age = 0.0
         self.placed = None  # the pose last written into the world
+        self.model = None  # its block among the free objects (drawn there while it moves), or None
 
     # ── Into and out of the world ──
 
@@ -135,6 +136,17 @@ class RigidBody:
         cap = int((self.grid != 0).sum() * 2 + 64)
         w.mat, self.placed, _ = vb_raster(tpl, self.grid, w.index, w.dims, lo.astype(np.int32), prm,
                                           out=(w.mat, np.full(cap, -1, np.int32), np.zeros(1, np.int32)), device=w.device)  # fmt: skip
+
+    def pose(self, objects):
+        """Its block placed as a free object at its pose (exact rotation, no voxel steps): (model, corner, rotation),
+        or None (no room among the models)."""
+        if self.model is None:
+            self.model = objects.add_model(self.grid.astype(np.uint8), passing=True)
+            if self.model is None:
+                return None
+        vs = self.world.config.voxel
+        corner = self.com / vs - self.R @ self.com_grid
+        return self.model, corner, self.R.copy()
 
     @property
     def inside(self) -> bool:

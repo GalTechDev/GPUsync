@@ -301,9 +301,10 @@ def obj_models(params: gs.f32["n", "c16"], hdr: gs.i32["c16"], objs: gs.Out[gs.i
             zlo = int(gs.floor(lz))
             zhi = int(gs.ceil(hz))
             mnc = hdr[12]
-            for k in range(16):
-                ci = c0x + k % 4
-                cj = c0y + k // 4
+            # (up to 12 × 12 cells: a felled tree of 19 m)
+            for k in range(144):
+                ci = c0x + k % 12
+                cj = c0y + k // 12
                 if ci <= c1x and cj <= c1y and ci >= 0 and cj >= 0 and ci < mnc and cj < mnc:
                     cb = hdr[13] + (cj * mnc + ci) * (3 + hdr[15])
                     slot = gs.atomic_add(objs, cb, 1)

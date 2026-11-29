@@ -710,7 +710,7 @@ def vox_render(
                                                     oc_mtm[oc_a] = (float(oc_mc[oc_a] + (1 if oc_ld[oc_a] > 0.0 else 0)) - oc_lo[oc_a]) / oc_ld[oc_a] if gs.abs(oc_ld[oc_a]) > 1e-9 else 1e30
                                                 oc_ax_ = oc_ea
                                                 oc_tc = oc_th
-                                                for oc_k2 in range(48):
+                                                for oc_k2 in range(160):
                                                     if oc_tc >= oc_tout or oc_tc >= oc_best:
                                                         break
                                                     oc_vi = (oc_mc[2] * objs[oc_r + 13] + oc_mc[1]) * objs[oc_r + 12] + oc_mc[0]

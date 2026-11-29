@@ -115,3 +115,37 @@ def test_rigid_body_topples_a_cut_pillar():
     blk = count(w, MI["planks"])
     z = np.nonzero(blk)[0]
     assert z.max() < int(gz / 0.1) + 22, "it fell over (3.3 m tall standing)"
+
+
+def test_felled_tree_falls_whole_and_smoothly():
+    """A tree cut at its foot leaves the world as one body, drawn as a free object while it falls (any angle), and
+    rejoins the world with all its wood where it lies."""
+    import numpy as np
+
+    from gpusync.gfx.voxels import MATERIAL_INDEX as MI
+    from gpusync.gfx.voxels import VoxelConfig, VoxelWorld
+    from gpusync.gfx.voxsim import VoxelPhysics
+
+    w = VoxelWorld(VoxelConfig(nx=256, ny=256, nz=256, trees=False, caves=0.0, sea_level=-10.0, base_height=2.0, hills=0.0,
+                               mountains=0.0, erosion=0, rivers=0))  # fmt: skip
+    gz = w.height(12.8, 12.8)
+    w.edit((12.85, 12.85, gz + 3.5), (0.15, 0.15, 3.5), MI["beech bark"], shape="cylinder")
+    w.edit((13.1, 12.85, gz + 7.5), (1.8, 1.8, 1.4), MI["beech leaves"], shape="sphere")
+    bark = int((w.probe((0, 0, 0), (256, 256, 256)) == MI["beech bark"]).sum())
+    phys = VoxelPhysics(w)
+    w.edit((12.85, 12.85, gz + 0.5), (0.3, 0.3, 0.12), 0, shape="cylinder")
+    phys.activate((12.85, 12.85, gz + 0.5), 1.0)
+    for _ in range(50):
+        w.time += 1 / 30
+        phys.step(1 / 30)
+    assert len(phys.bodies) == 1 and len(w.objects.bodies) == 1
+    body = phys.bodies[0]
+    tilt = np.degrees(np.arccos(np.clip(body.R[2, 2], -1.0, 1.0)))
+    assert 30.0 < tilt < 100.0  # well on its way down, at an angle the grid could not hold
+    # Not in the world while it falls: only the stump's wood is there
+    lying = int((w.probe((0, 0, 0), (256, 256, 256)) == MI["beech bark"]).sum())
+    assert lying < bark * 0.3
+    phys.settle_all()
+    assert not phys.bodies and not w.objects.bodies
+    after = int((w.probe((0, 0, 0), (256, 256, 256)) == MI["beech bark"]).sum())
+    assert after > bark * 0.8

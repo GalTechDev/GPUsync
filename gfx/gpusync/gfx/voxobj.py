@@ -50,6 +50,7 @@ class VoxelObjects:
         self.models: list = []  # (first word, size x y z) of each model
         self._model_top = 0
         self.placed: list = []  # this frame: (model, corner (voxels), rotation 3 × 3)
+        self.bodies: list = []  # the same, for the falling pieces (`voxsim.py`)
         self._cols = np.zeros(self.size * self.size, np.int32)
         self._cells = np.zeros(n_cells + self.MODEL_CELLS**2, np.int32)
         self._tufts = None
@@ -71,24 +72,36 @@ class VoxelObjects:
     MODEL_CELLS = 96  # the models' grid: cells on a side (154 m at 10 cm)
     MODEL_CELL = 16  # voxels on a side of a cell
     MODEL_SLOTS = 24  # models listed in a cell
-    MODEL_WORDS = 1 << 17  # their voxels (four to a word)
+    MODEL_WORDS = 1 << 20  # their voxels (four to a word): kept ones from the start, passing ones from the end
 
-    def add_model(self, voxels: np.ndarray) -> int:
-        """A block of voxels (materials, `(z, y, x)`, 0 air) to place as a free object (`placed`): its number."""
+    def add_model(self, voxels: np.ndarray, *, passing: bool = False) -> int:
+        """A block of voxels (materials, `(z, y, x)`, 0 air) to place as a free object (`placed`): its number.
+        `passing`: for a while only (a falling piece): its room is taken back by `clear_passing`. None: no room."""
         v = np.ascontiguousarray(voxels, np.uint8)
         flat = v.reshape(-1)
         flat = np.concatenate([flat, np.zeros((-len(flat)) % 4, np.uint8)])
         words = flat.view(np.uint32).astype(np.int64).astype(np.int32) if flat.size else np.zeros(1, np.int32)
-        if self._model_top + len(words) > self.MODEL_WORDS:
+        bottom = getattr(self, "_passing_bottom", self.MODEL_WORDS)
+        if self._model_top + len(words) > bottom:
+            if passing:
+                return None
             raise ValueError("VoxelObjects: no room left for models")
-        self.buffer = obj_put_words(words, int(self.model_base + self._model_top), out=self.buffer, device=self.world.device)
-        self.models.append((self._model_top, (v.shape[2], v.shape[1], v.shape[0])))
-        self._model_top += len(words)
+        at = bottom - len(words) if passing else self._model_top
+        self.buffer = obj_put_words(words, int(self.model_base + at), out=self.buffer, device=self.world.device)
+        self.models.append((at, (v.shape[2], v.shape[1], v.shape[0])))
+        if passing:
+            self._passing_bottom = at
+        else:
+            self._model_top += len(words)
         return len(self.models) - 1
+
+    def clear_passing(self) -> None:
+        """The room of the passing models back (when none is placed any more)."""
+        self._passing_bottom = self.MODEL_WORDS
 
     def _header(self) -> np.ndarray:
         return np.array([self.size, self.cells, SLOTS, self.origin[0], self.origin[1], self.cell_base, self.object_base, RECORD,
-                         self.model_base, len(self.placed), self.model_origin[0], self.model_origin[1], self.MODEL_CELLS,
+                         self.model_base, len(self.placed) + len(self.bodies), self.model_origin[0], self.model_origin[1], self.MODEL_CELLS,
                          self.model_cell_base, self.MODEL_CELL, self.MODEL_SLOTS], np.int32)  # fmt: skip
 
     def update(self, eye) -> None:
@@ -133,17 +146,18 @@ class VoxelObjects:
         self._time, self._state_ok = w.time, True
         self._shift[:] = 0
         # The models placed this frame (and a record of size 0 where one was last frame and is not now)
-        n = max(len(self.placed), getattr(self, "_placed_last", 0))
+        placed = list(self.placed) + list(self.bodies)
+        n = max(len(placed), getattr(self, "_placed_last", 0))
         if n:
             prm = np.zeros((min(n, self.MODELS), 16), np.float32)
-            for k, (model, corner, rot) in enumerate(self.placed[: self.MODELS]):
+            for k, (model, corner, rot) in enumerate(placed[: self.MODELS]):
                 word, size = self.models[model]
                 prm[k, 0:3] = corner
                 prm[k, 3:12] = np.asarray(rot, np.float32).reshape(-1)
                 prm[k, 12:15] = size
                 prm[k, 15] = word
             self.buffer = obj_models(prm, hdr, out=self.buffer, device=w.device)
-        self._placed_last = len(self.placed)
+        self._placed_last = len(placed)
 
     def count(self) -> int:
         """Tufts in the window (read back: for tests)."""
