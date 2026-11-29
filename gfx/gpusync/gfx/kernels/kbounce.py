@@ -146,35 +146,42 @@ def vox_bounce(
                             found = 1
                             hit_m = -2 - v
                         elif v == -1:
+                            # (a whole block of 8 × 8 × 8 bricks of air in one jump: the coarse level after the bricks in `index`)
+                            esz = 8
+                            if index[bxn * byn * bzn + ((cz >> 6) * ((byn + 7) >> 3) + (cy >> 6)) * ((bxn + 7) >> 3) + (cx >> 6)] == 0:
+                                esz = 64
+                            ebx = (cx // esz) * esz
+                            eby = (cy // esz) * esz
+                            ebz = (cz // esz) * esz
                             texit = 1e30
                             for a in range(3):
                                 d = dx
                                 o = ox
-                                c = cx >> 3
+                                c = ebx
                                 if a == 1:
                                     d = dy
                                     o = oy
-                                    c = cy >> 3
+                                    c = eby
                                 elif a == 2:
                                     d = dz
                                     o = oz
-                                    c = cz >> 3
+                                    c = ebz
                                 if gs.abs(d) > 1e-9:
-                                    edge = float(c * 8 + 8) if d > 0.0 else float(c * 8)
+                                    edge = float(c + esz) if d > 0.0 else float(c)
                                     te = (edge - o) / d
                                     if te < texit:
                                         texit = te
                                         last = a
                             t = gs.max(texit, t)
-                            ccx = gs.min(gs.max(int(gs.floor(ox + dx * t)), (cx >> 3) * 8), (cx >> 3) * 8 + 7)
-                            ccy = gs.min(gs.max(int(gs.floor(oy + dy * t)), (cy >> 3) * 8), (cy >> 3) * 8 + 7)
-                            ccz = gs.min(gs.max(int(gs.floor(oz + dz * t)), (cz >> 3) * 8), (cz >> 3) * 8 + 7)
+                            ccx = gs.min(gs.max(int(gs.floor(ox + dx * t)), ebx), ebx + esz - 1)
+                            ccy = gs.min(gs.max(int(gs.floor(oy + dy * t)), eby), eby + esz - 1)
+                            ccz = gs.min(gs.max(int(gs.floor(oz + dz * t)), ebz), ebz + esz - 1)
                             if last == 0:
-                                ccx = (cx >> 3) * 8 + 8 if dx > 0.0 else (cx >> 3) * 8 - 1
+                                ccx = ebx + esz if dx > 0.0 else ebx - 1
                             elif last == 1:
-                                ccy = (cy >> 3) * 8 + 8 if dy > 0.0 else (cy >> 3) * 8 - 1
+                                ccy = eby + esz if dy > 0.0 else eby - 1
                             else:
-                                ccz = (cz >> 3) * 8 + 8 if dz > 0.0 else (cz >> 3) * 8 - 1
+                                ccz = ebz + esz if dz > 0.0 else ebz - 1
                             carry = 1
                         else:
                             sx = 1 if dx > 0.0 else -1

@@ -16,7 +16,7 @@ import gpusync as gs
 
 from .kernels.k3d import upload_f32
 from .kernels.k3d import upload_i32, upload_u32
-from .kernels.kvoxel import vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore, vox_write, vox_write_mask
+from .kernels.kvoxel import vox_coarse, vox_edit_alloc, vox_edit_fill, vox_edit_sphere, vox_gather, vox_probe, vox_render, vox_restore, vox_write, vox_write_mask
 from .kernels.kvoxgen import ero_apply, ero_droplets, vox_classify_map, vox_columns, vox_fill_map, vox_stamp_segments, vox_stamp_tufts
 from .procedural import sky_light
 
@@ -990,7 +990,7 @@ class VoxelWorld:
             gi.params(prm)
         prm_dev = upload_f32(prm, device=self.device)
         out = vox_render(
-            tpl, self.index, self.mat, self._palette, sky._sky, prm_dev, *planes, *maps, far[0], objs, device=self.device,
+            tpl, self.coarse(), self.mat, self._palette, sky._sky, prm_dev, *planes, *maps, far[0], objs, device=self.device,
         )  # fmt: skip
         if gi is None:
             return out[:5]
@@ -1001,11 +1001,31 @@ class VoxelWorld:
             qt = getattr(self, "_qtpl", None)
             if qt is None or qt.shape != ((height + 1) // 2, (width + 1) // 2):
                 self._qtpl = qt = np.zeros(((height + 1) // 2, (width + 1) // 2), np.float32)
-            gr, gg, gb = vox_bounce(qt, self.index, self.mat, self._palette, sky._sky, prm_dev, planes[3], out[4], out[11],
+            gr, gg, gb = vox_bounce(qt, self.coarse(), self.mat, self._palette, sky._sky, prm_dev, planes[3], out[4], out[11],
                                     out=(out[5], out[6], out[7]), device=self.device)  # fmt: skip
             out = (*out[:5], gr, gg, gb, *out[8:])
         r, g, b = gi.resolve(out, cam, (prm[42], prm[43]))
         return r, g, b, out[3], out[4]
+
+    # ── The coarse level of the bricks ──
+
+    @property
+    def index(self):
+        return self._index
+
+    @index.setter
+    def index(self, value) -> None:
+        # (every write of the index goes through here, in place or not: the coarse level is made again when needed)
+        self._index = value
+        self._coarse = None
+
+    def coarse(self):
+        """The index followed by, per block of 8 × 8 × 8 bricks, whether it holds anything (`vox_coarse`): what the
+        rendering reads as its index; made again after a change."""
+        if getattr(self, "_coarse", None) is None:
+            n = self.bricks + int(np.prod((self.dims + 7) // 8))
+            self._coarse = vox_coarse(np.zeros(n, np.int32), self._index, self.dims, device=self.device)
+        return self._coarse
 
     # ── Far terrain ──
 

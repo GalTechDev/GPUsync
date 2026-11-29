@@ -56,6 +56,20 @@ def test_dig_and_build_in_place(world):
     assert world.height(x, y) == pytest.approx(z + 2.3, abs=0.11)
 
 
+def test_a_block_built_in_open_air_is_seen_at_once(sky):
+    """The rays cross blocks of 64 voxels of air in one jump (the coarse level of the bricks): a block built in the
+    middle of one is seen the next frame, and the image is the same as without the jump."""
+    w = VoxelWorld(VoxelConfig(nx=256, ny=256, nz=256, sea_level=3.0, base_height=5.0, hills=2.0, mountains=0.0, snow_line=11.0))
+    top = float(w.heightmap.max())
+    centre = np.array([12.8, 12.8, top + 12.0])
+    cam = sky.camera(centre + np.array([-8.0, 0.0, 0.0]), 90.0, 0.0, 30.0)
+    before = w.render(sky, cam, 32, 32, gi=False)[4].numpy()
+    assert before[16, 16] > 1e29 or before[16, 16] > 20.0
+    w.edit_sphere(centre, 0.6, 8)
+    after = w.render(sky, cam, 32, 32, gi=False)[4].numpy()
+    assert after[16, 16] == pytest.approx(7.4, abs=0.3)
+
+
 def test_every_ray_looking_down_hits_the_ground(world, sky):
     """From many places and headings, a downward view is all ground: no ray lost in the brick walk (f32)."""
     rng = np.random.default_rng(3)

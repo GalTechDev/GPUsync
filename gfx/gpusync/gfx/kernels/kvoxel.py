@@ -158,6 +158,32 @@ def vox_probe(
 
 
 @gs.kernel
+def vox_coarse(tpl: gs.i32["n"], index: gs.i32["nb"], dims: gs.i32["c3"]) -> gs.i32["n"]:
+    """The index of the bricks followed by its coarse level (what `vox_render` reads as its index): per block of 8 × 8
+    × 8 bricks (64 voxels a side), 1 if any of them holds something (stored or uniform), 0 if all are air: the rays
+    cross an empty block in one jump."""
+    j = gs.index()
+    nb = dims[0] * dims[1] * dims[2]
+    if j < nb:
+        return index[j]
+    c = j - nb
+    sbx = (dims[0] + 7) // 8
+    sby = (dims[1] + 7) // 8
+    cx = c % sbx
+    cy = (c // sbx) % sby
+    cz = c // (sbx * sby)
+    full = 0
+    for k in range(512):
+        bx = cx * 8 + k % 8
+        by = cy * 8 + (k // 8) % 8
+        bz = cz * 8 + k // 64
+        if full == 0 and bx < dims[0] and by < dims[1] and bz < dims[2]:
+            if index[(bz * dims[1] + by) * dims[0] + bx] != -1:
+                full = 1
+    return full
+
+
+@gs.kernel
 def vox_render(
     tpl: gs.f32["h", "w"],
     index: gs.i32["nb"],
@@ -469,38 +495,46 @@ def vox_render(
                             found = 0
                             band_cut = 1
                 elif v == -1:
-                    # Empty brick: jump to its exit
+                    # Empty brick: jump to its exit, or to the exit of its block of 8 × 8 × 8 bricks when the whole
+                    # block is air (the coarse level: open air crossed 64 voxels at a time)
+                    esz = 8
+                    # (`index` holds the coarse level after the bricks: `vox_coarse`)
+                    if index[bxn * byn * bzn + ((cz >> 6) * ((byn + 7) >> 3) + (cy >> 6)) * ((bxn + 7) >> 3) + (cx >> 6)] == 0:
+                        esz = 64
+                    ebx = (cx // esz) * esz
+                    eby = (cy // esz) * esz
+                    ebz = (cz // esz) * esz
                     texit = 1e30
                     for a in range(3):
                         d = dx
                         o = ox
-                        c = cx >> 3
+                        c = ebx
                         if a == 1:
                             d = dy
                             o = oy
-                            c = cy >> 3
+                            c = eby
                         elif a == 2:
                             d = dz
                             o = oz
-                            c = cz >> 3
+                            c = ebz
                         if gs.abs(d) > 1e-9:
-                            edge = float(c * 8 + 8) if d > 0.0 else float(c * 8)
+                            edge = float(c + esz) if d > 0.0 else float(c)
                             te = (edge - o) / d
                             if te < texit:
                                 texit = te
                                 last = a
                     # Next cell: across the face of exit; along the other axes, the exit point, which lies within the
-                    # brick (clamped: in f32 it could round to the far side of a face already crossed)
+                    # block (clamped: in f32 it could round to the far side of a face already crossed)
                     t = gs.max(texit, t)
-                    ccx = gs.min(gs.max(int(gs.floor(ox + dx * t)), (cx >> 3) * 8), (cx >> 3) * 8 + 7)
-                    ccy = gs.min(gs.max(int(gs.floor(oy + dy * t)), (cy >> 3) * 8), (cy >> 3) * 8 + 7)
-                    ccz = gs.min(gs.max(int(gs.floor(oz + dz * t)), (cz >> 3) * 8), (cz >> 3) * 8 + 7)
+                    ccx = gs.min(gs.max(int(gs.floor(ox + dx * t)), ebx), ebx + esz - 1)
+                    ccy = gs.min(gs.max(int(gs.floor(oy + dy * t)), eby), eby + esz - 1)
+                    ccz = gs.min(gs.max(int(gs.floor(oz + dz * t)), ebz), ebz + esz - 1)
                     if last == 0:
-                        ccx = (cx >> 3) * 8 + 8 if dx > 0.0 else (cx >> 3) * 8 - 1
+                        ccx = ebx + esz if dx > 0.0 else ebx - 1
                     elif last == 1:
-                        ccy = (cy >> 3) * 8 + 8 if dy > 0.0 else (cy >> 3) * 8 - 1
+                        ccy = eby + esz if dy > 0.0 else eby - 1
                     else:
-                        ccz = (cz >> 3) * 8 + 8 if dz > 0.0 else (cz >> 3) * 8 - 1
+                        ccz = ebz + esz if dz > 0.0 else ebz - 1
                     carry = 1
                 else:
                     # Stored brick: voxel by voxel until a solid voxel or the exit of the brick
