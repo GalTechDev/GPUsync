@@ -132,6 +132,10 @@ def chalet(seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
         _box(b, GW - 1, 0, z, GW, GD, z + 1, MI["wood"])
     gate = dx0
     _box(b, gate, 0, G, gate + 12, 2, G + 8, 0)
+    # Openings in the other three sides too: a garden one walks out of on any side
+    _box(b, GW // 2 - 6, GD - 2, G, GW // 2 + 6, GD, G + 8, 0)
+    _box(b, 0, GD // 2 - 6, G, 2, GD // 2 + 6, G + 8, 0)
+    _box(b, GW - 2, GD // 2 - 6, G, GW, GD // 2 + 6, G + 8, 0)
     _box(b, gate, 0, G - 1, gate + 12, ty0 - 9, G, MI["gravel"])
     flowers = (MI["red flower"], MI["yellow flower"], MI["white flower"], MI["blue flower"])
     # Each bed in clumps of about a metre, one colour each, the flowers on stems among their leaves
