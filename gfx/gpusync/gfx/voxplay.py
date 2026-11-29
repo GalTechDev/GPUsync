@@ -62,9 +62,62 @@ class Inventory:
         self.counts[material] = have - n
         return True
 
+    def craft(self, recipe: "Recipe", times: int = 1) -> int:
+        """Makes `recipe` up to `times` times from what the bag holds (any of its alternative inputs, the most
+        plentiful first); returns how many times it was made. In creative, nothing to make."""
+        if self.creative:
+            return 0
+        made = 0
+        for _ in range(times):
+            use = []
+            for names, n in recipe.inputs:
+                options = sorted((MATERIAL_INDEX[x] for x in names), key=lambda m: -self.counts.get(m, 0))
+                if self.counts.get(options[0], 0) < n:
+                    break
+                use.append((options[0], n))
+            else:
+                for m, n in use:
+                    self.counts[m] -= n
+                out = MATERIAL_INDEX[recipe.output]
+                self.counts[out] = self.counts.get(out, 0) + recipe.count
+                made += 1
+                continue
+            break
+        return made
+
+    def can_craft(self, recipe: "Recipe") -> int:
+        """How many times `recipe` could be made now."""
+        if self.creative:
+            return 0
+        k = 10**9
+        for names, n in recipe.inputs:
+            k = min(k, sum(self.counts.get(MATERIAL_INDEX[x], 0) for x in names) // n)  # (its alternatives one after another)
+        return int(k)
+
     def assign(self, material: int) -> None:
         """Puts `material` in the selected slot of the hotbar."""
         self.slots[self.selected] = int(material)
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """`inputs`: (alternative materials, voxels) each; makes `count` voxels of `output`."""
+
+    output: str
+    count: int
+    inputs: tuple
+
+
+LOGS = ("wood", "beech bark", "birch bark", "pine bark", "dead wood")
+# What the bag can turn into building material (voxels in, voxels out)
+RECIPES = (
+    Recipe("planks", 2, ((LOGS, 1),)),  # a log sawn into boards
+    Recipe("cobblestone", 1, ((("stone", "granite", "basalt"), 1),)),
+    Recipe("glass", 1, ((("sand",), 2),)),  # sand melted
+    Recipe("brick", 1, ((("clay",), 2),)),  # clay fired
+    Recipe("lamp", 2, ((("glass",), 2), (("coal ore", "charcoal"), 1))),
+    Recipe("charcoal", 1, ((LOGS, 2),)),
+)
 
 
 def mining_time(material: int, voxels: int, *, creative: bool = False) -> float:

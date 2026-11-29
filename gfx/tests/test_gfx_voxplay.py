@@ -75,3 +75,19 @@ def test_harvest_takes_a_log_whole_not_a_standing_trunk():
     assert (w.probe((0, 0, 0), (64, 64, 64)) == MI["beech bark"]).sum() == 0
     assert harvest(w, np.array([10, 10, int((gz + 2.0) / 0.1)])) is None
     assert (w.probe((0, 0, 0), (64, 64, 64)) == MI["wood"]).sum() > 0
+
+
+def test_crafting_turns_the_bag_into_building_material():
+    from gpusync.gfx.voxplay import RECIPES, Inventory
+    from gpusync.gfx.voxels import MATERIAL_INDEX as MI
+
+    inv = Inventory(creative=False)
+    inv.collect(np.array([MI["beech bark"]] * 5 + [MI["pine bark"]] * 2 + [MI["sand"]] * 5))
+    planks = next(r for r in RECIPES if r.output == "planks")
+    glass = next(r for r in RECIPES if r.output == "glass")
+    assert inv.can_craft(planks) == 7 and inv.can_craft(glass) == 2
+    assert inv.craft(planks, 6) == 6  # beech and pine, the most plentiful first
+    assert inv.count(MI["planks"]) == 12 and inv.count(MI["beech bark"]) + inv.count(MI["pine bark"]) == 1
+    assert inv.craft(planks, 10) == 1 and inv.count(MI["planks"]) == 14
+    assert inv.craft(glass, 9) == 2 and inv.count(MI["sand"]) == 1
+    assert Inventory(creative=True).craft(planks) == 0
