@@ -990,11 +990,14 @@ class VoxelWorld:
         tall = np.where(np.isin(bm, (5, 4, 8)), 9.0, 7.0)
         # The canopy smoothed over its neighbours: crowns are wider than a cell (no pits of ten metres between two
         # cells of trees, no spikes); a cell is under the leaves where the smoothed canopy is high enough
-        lift = np.where(wood, tall * (0.6 + 0.6 * r2), 0.0)
+        raw = np.where(wood, tall * (0.6 + 0.6 * r2), 0.0)
+        lift = raw
         for _ in range(2 if cell < 4.0 else 1):
             p_ = np.pad(lift, 1, mode="edge")
             lift = sum(p_[1 + dy : 1 + dy + n, 1 + dx : 1 + dx + n] for dy in (-1, 0, 1) for dx in (-1, 0, 1)) / 9.0
         cover = lift > 0.35 * tall
+        # A little of each cell's own crown kept: lumps of a few metres, the canopy reads as trees
+        lift = lift * 0.7 + raw * 0.3
         h = h + np.where(cover, lift, lift * 0.5)
         bm = np.where(cover, bm + 16, bm)
         return h, bm, (prm[16] * vs, prm[17] * vs)

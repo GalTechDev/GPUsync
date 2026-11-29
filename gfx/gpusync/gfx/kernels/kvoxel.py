@@ -1367,7 +1367,8 @@ def vox_render(
             # Steep slopes are bare rock, and above the snow line the ground is white (whatever the biome), except
             # where it is too steep to hold
             # (as steep as the cliffs of the voxels: 60 degrees; in the woods, between the crowns, the dark floor)
-            if canopy == 0 and fnz < 0.5:
+            # (the edge of the rock ragged: its threshold varies in patches)
+            if canopy == 0 and fnz < 0.5 + 0.25 * (fvar - 1.0):
                 fr = 0.33
                 fg = 0.32
                 fb = 0.31
