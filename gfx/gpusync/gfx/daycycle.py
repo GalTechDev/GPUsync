@@ -95,6 +95,8 @@ class DayCycle:
         else:
             main_dir, irr = moon, moon_e * moon_part
         night_sky = np.array([0.0015, 0.0025, 0.006])
+        # What the eye adapts to: the light falling on open ground (green)
+        self._seen = float(irr[1] * max(main_dir[2], 0.0) / math.pi + (down * day + night_sky * night)[1])
         return {
             "dir": main_dir,
             "irradiance": irr,
@@ -110,8 +112,14 @@ class DayCycle:
 
     @property
     def exposure_gain(self) -> float:
-        """Exposure factor as eyes adapt: about 12 times more at night than by day."""
-        return 1.0 + 11.0 * (1.0 - self.daylight) ** 1.5
+        """Exposure factor as eyes adapt, from the light on open ground (`light()`): none in full day, up to about 20
+        times at night; part of the change only (a night stays darker than a day), smooth through the twilight
+        (when neither the sun nor the moon is up yet)."""
+        seen = getattr(self, "_seen", None)
+        if seen is None:
+            self.light()
+            seen = self._seen
+        return max(1.0, (1.5 / max(seen, 1e-4)) ** 0.6)
 
     def clock(self) -> str:
         h = int(self.hour)
