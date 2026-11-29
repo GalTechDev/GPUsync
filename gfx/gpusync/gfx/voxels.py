@@ -146,9 +146,13 @@ MATERIALS += [
     Material("crystal", (0.45, 0.30, 0.75), emission=0.4, density=2600.0, hardness=1.2, span=20, transparent=False),
     # (animals added later: after the underground, whose numbers are fixed)
     Material("wolf fur", (0.10, 0.095, 0.09), density=1000.0, hardness=0.3, span=10),
+    # The surface of a lake in a coarse world seen from afar (the detailed world has real water)
+    Material("lake water", (0.05, 0.16, 0.19), density=1000.0, hardness=0.0, span=4),
 ]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
-from .kernels.kvoxgen import CRYSTAL as _CRYSTAL, GLOWSHROOM as _GLOWSHROOM  # noqa: E402
+from .kernels.kvoxgen import CRYSTAL as _CRYSTAL, GLOWSHROOM as _GLOWSHROOM, LAKE as _LAKE  # noqa: E402
+
+assert MATERIAL_INDEX["lake water"] == _LAKE, "kvoxgen: lake material"
 
 assert (MATERIAL_INDEX["glowshroom"], MATERIAL_INDEX["crystal"]) == (_GLOWSHROOM, _CRYSTAL), "kvoxgen: underground materials"
 # Voxels that stop a body (not air, not plants)
@@ -316,8 +320,8 @@ class VoxelWorld:
             from .voxtrees import cell_rng, cells_over
 
             cell = 2.5 / vs
-            boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08, 6: 0.15, 7: 0.02, 8: 0.08}
-            bush = {0: 0.10, 1: 0.18, 2: 0.10, 3: 0.0, 4: 0.02, 5: 0.06, 6: 0.0, 7: 0.01, 8: 0.02}
+            boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08, 6: 0.15, 7: 0.02, 8: 0.08, 10: 0.0}
+            bush = {0: 0.10, 1: 0.18, 2: 0.10, 3: 0.0, 4: 0.02, 5: 0.06, 6: 0.0, 7: 0.01, 8: 0.02, 10: 0.0}
             for gi, gj, ox_, oy_ in cells_over(self._origin_vox(), (cfg.nx, cfg.ny), cell, margin=pad):
                 crng = cell_rng(cfg.seed, 11, gi, gj)
                 x = (gi + crng.uniform(0.15, 0.85)) * cell - ox_
@@ -516,6 +520,19 @@ class VoxelWorld:
         pprm[17] -= pad
         maps = vox_columns(np.zeros((cfg.ny + 2 * pad, cfg.nx + 2 * pad), np.float32), pprm, device=dev)
         hp, bmp, _, wp = (a.numpy() for a in maps)
+        if cfg.mountains > 0.0:
+            # Mountain lakes (`voxlakes.py`): real water in a fine world, a water-coloured surface in a coarse one
+            from .voxlakes import dig
+
+            vs_ = cfg.voxel
+            hm_ = hp.astype(np.float64) * vs_ + cfg.floor
+            corner_ = (cfg.origin[0] - pad * vs_, cfg.origin[1] - pad * vs_) if cfg.origin is not None else (-pad * vs_, -pad * vs_)
+            fine_ = vs_ <= 0.15
+            wm_ = np.where(wp > 0, wp.astype(np.float64) * vs_ + cfg.floor, 0.0) if fine_ else None
+            dig(cfg, hm_, corner_, vs_, bmp, wm_, flat=not fine_)
+            hp = ((hm_ - cfg.floor) / vs_).astype(np.float32)
+            if fine_:
+                wp = np.where(wm_ > 0, (wm_ - cfg.floor) / vs_, 0.0).astype(np.float32)
         inner = (slice(pad, pad + cfg.ny), slice(pad, pad + cfg.nx))
         h, bm, water = hp[inner].copy(), bmp[inner].copy(), wp[inner]
         height, biome = upload_f32(h, device=dev), upload_i32(bm, device=dev)
@@ -992,6 +1009,13 @@ class VoxelWorld:
         prm[18] = cell / vs
         h, bm, _, _ = vox_columns(np.zeros((n, n), np.float32), prm, device=self.device)
         h, bm = h.numpy() * vs, bm.numpy()
+        if cfg.mountains > 0.0:
+            # The mountain lakes, flat at their level (the far relief draws their water: biome 10)
+            from .voxlakes import dig
+
+            habs = h.astype(np.float64) + cfg.floor
+            dig(cfg, habs, (prm[16] * vs, prm[17] * vs), cell, bm, None, flat=True)
+            h = (habs - cfg.floor).astype(np.float32)
         # Woods: the canopy over the ground where trees stand (a closed one in forests and taiga, single crowns
         # elsewhere), lumpy, marked by biome + 16 (shaded as leaves): from afar a forest is a dark mass with an edge
         gi = np.floor(prm[16] * vs / cell).astype(np.int64) + np.arange(n)

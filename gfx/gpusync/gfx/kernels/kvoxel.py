@@ -1257,6 +1257,12 @@ def vox_render(
             col_r += glow * prm[33] * palette[hit_m, 0] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
             col_g += glow * prm[33] * palette[hit_m, 1] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
             col_b += glow * prm[33] * palette[hit_m, 2] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
+        if hit_m == 78:
+            # The surface of a lake in a coarse world: the sky mirrored, more at grazing angles
+            gloss = (0.03 + 0.97 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)) * 0.9
+            col_r = col_r * (1.0 - gloss)
+            col_g = col_g * (1.0 - gloss)
+            col_b = col_b * (1.0 - gloss)
         # A wet surface mirrors a little of the sky
         col_r += gloss * sky_r
         col_g += gloss * sky_g
@@ -1488,7 +1494,14 @@ def vox_render(
             fcol_r = fr * (prm[7] * fcos / 3.14159265 + prm[10] * fup + prm[13] * (1.0 - fup))
             fcol_g = fg * (prm[8] * fcos / 3.14159265 + prm[11] * fup + prm[14] * (1.0 - fup))
             fcol_b = fb * (prm[9] * fcos / 3.14159265 + prm[12] * fup + prm[15] * (1.0 - fup))
-            if hf < prm[47] and prm[82] < 0.5:
+            if bio == 10:
+                # A mountain lake: deep green-blue water, the sky mirrored more at grazing angles
+                lfre = 0.03 + 0.97 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
+                ldeep = (prm[7] * gs.max(prm[6], 0.0) + 3.14159265 * prm[11]) / 3.14159265
+                fcol_r = 0.012 * ldeep * (1.0 - lfre) + sky_r * lfre
+                fcol_g = 0.055 * ldeep * (1.0 - lfre) + sky_g * lfre
+                fcol_b = 0.065 * ldeep * (1.0 - lfre) + sky_b * lfre
+            elif hf < prm[47] and prm[82] < 0.5:
                 # The sea: deep water, the sky mirrored more at grazing angles
                 fre = 0.02 + 0.98 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
                 deep = (prm[7] * gs.max(prm[6], 0.0) + 3.14159265 * prm[11]) / 3.14159265

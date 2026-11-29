@@ -20,6 +20,7 @@ GRAVEL, CLAY, COAL, IRON, GOLD, GRANITE, BASALT, GLASS, LAMP, LAVA, PLANKS, COBB
 PLAINS, FOREST, DRY, SHORE, MOUNTAIN, TAIGA = range(6)
 # Underground (appended to `voxels.MATERIALS`, which checks these numbers)
 GLOWSHROOM, CRYSTAL = 75, 76
+LAKE = 78  # the surface of a lake in a coarse world
 
 
 @gs.kernel
@@ -379,7 +380,10 @@ def vox_fill_map(
                                     m = 24
                                 if kind == 5 and pick < 0.4:
                                     m = 22
-                            if kind == 6:
+                            if kind == 10:
+                                # A lake drawn by a coarse world: its surface, water-coloured (`voxlakes.py`)
+                                m = LAKE
+                            elif kind == 6:
                                 # River bed: pebbles, sand in the slow parts
                                 m = 9 if ((wx * 7 + wy * 13) // gs.max(int(4.0 * prm[19]), 1)) % 5 != 0 else 4
                             elif cliff != 0:
