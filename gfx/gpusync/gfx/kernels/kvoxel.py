@@ -555,6 +555,10 @@ def vox_render(
                         elif m != 0 and walk == 0 and t * vs < 0.2:
                             # Nearer than 20 cm to the eye (its head in a branch): not drawn (a near plane)
                             m = 0
+                        elif m != 0 and walk == 0 and t * vs < 0.5 and (m == 7 or m == 22 or m == 37 or (m >= 42 and m <= 45)):
+                            # Leaves within half a metre of the eye (walking through a bush, a crown): not drawn, they
+                            # would fill the view with a few huge blocks (those beyond, lit through, are seen)
+                            m = 0
                         elif m != 0:
                             found = 1
                             hit_m = m
@@ -1179,6 +1183,13 @@ def vox_render(
             amb_r = 0.0
             amb_g = 0.0
             amb_b = 0.0
+        # Leaves let light through: inside a crown or a bush, light of the sky and the sun scattered by the leaves
+        # around (a dim green shade, not black)
+        if hit_m == 7 or hit_m == 22 or hit_m == 37 or (hit_m >= 42 and hit_m <= 45):
+            lsun = gs.max(prm[6], 0.0) * 0.025
+            amb_r += prm[10] * 0.14 + prm[7] * lsun
+            amb_g += prm[11] * 0.14 + prm[8] * lsun
+            amb_b += prm[12] * 0.14 + prm[9] * lsun
         amb_r += glow_r
         amb_g += glow_g
         amb_b += glow_b
