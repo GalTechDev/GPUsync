@@ -587,8 +587,9 @@ def vox_render(
                             ccz = cz
                             carry = 1
                             break
-        # (their shadows only near the camera: beyond, too small to see)
-        if ob_on and walk < 2 and t1 > t0 and (walk == 0 or hit_t * vs < 14.0):
+        # (their shadows over the whole window of the tufts, 21 m: its plants are drawn as objects only, a ring
+        # without their shadows would be lighter; beyond, the models alone, too small to see)
+        if ob_on and walk < 2 and t1 > t0 and (walk == 0 or hit_t * vs < 21.0):
             # Free voxel objects, up to the hit in the grid: the cells of the window the ray crosses (2D, within the
             # heights they hold), and in each the blocks it lists, met in their own frame
             oc_skip = p_obj if walk == 1 else -1
