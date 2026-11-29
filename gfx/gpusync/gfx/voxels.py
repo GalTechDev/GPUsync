@@ -889,6 +889,9 @@ class VoxelWorld:
         prm[82] = 0.0 if getattr(self, "sea_plane", True) else 1.0
         # Cross-fade with the coarser world around (as the finer one) or the finer one inside (as the coarser one)
         prm[83], prm[84], prm[85] = getattr(self, "band", 0.0), getattr(self, "dither_frame", 0), getattr(self, "hole_band", 0.0)
+        # The world's corner in the land (voxels; + 2^21: positive): textures drawn in the land's coordinates
+        o_ = self._origin_vox()
+        prm[100:103] = (float(o_[0] + 2097152), float(o_[1] + 2097152), float(round(self.config.floor / self.config.voxel) + 2097152))
         prm[0:3] = self.dims
         prm[3] = self.config.voxel
         prm[32], prm[33] = self.time, EMISSION

@@ -101,3 +101,23 @@ def test_a_long_jump_is_caught_up_at_once():
     c = ((np.array([3.5, 3.5]) - back) / 0.1).round().astype(int)
     blk = w.probe((int(c[0]), int(c[1]), int(gz / 0.1)), (12, 12, 12))
     assert (blk == MI["brick"]).sum() == 8 * 8 * 8
+
+
+def test_textures_stay_put_when_the_world_moves():
+    """The shades and textures of the voxels are drawn in the land's coordinates: after a move of the world (and of
+    the camera with it) the same view is drawn the same."""
+    import gpusync.gfx as gfx
+
+    w = VoxelWorld(VoxelConfig(nx=256, ny=256, nz=256, trees=True))
+    small = gfx.Atmosphere(gfx.AtmosphereConfig(nx=8, ny=8, nz=20, dx=1000.0, dy=1000.0, dz=150.0, rain=False))
+    sky = gfx.CloudRenderer(small)
+    eye = np.array([14.0, 12.8, w.height(14.0, 12.8) + 1.7])
+    o = w.render(sky, sky.camera(eye, 0.0, -20.0, 60.0), 96, 64)
+    a, ca = o[0].numpy(), o[3].numpy()
+    off = w.shift(8, 0)
+    o = w.render(sky, sky.camera(eye - off, 0.0, -20.0, 60.0), 96, 64)
+    b, cb = o[0].numpy(), o[3].numpy()
+    # Where the same voxel is seen (64 voxels further in the moved world), the same colour
+    same = (ca >= 0) & ((ca & 1023) - 64 == (cb & 1023)) & ((ca >> 10) == (cb >> 10))
+    assert same.mean() > 0.4
+    assert np.allclose(a[same], b[same], rtol=2e-3, atol=1e-4)

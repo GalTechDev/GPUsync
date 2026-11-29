@@ -1027,8 +1027,14 @@ def vox_render(
             ao = ob_ao
         cosine = gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) * lit
         up = 0.5 + 0.5 * nz
+        # The voxel in the land (`prm[100:103]`: the world's corner in the land, voxels, plus a margin keeping them
+        # positive): its texture and shades are drawn from there, the same wherever the streamed world lies (from the
+        # world's own coordinates, they all changed at each of its moves)
+        lgx = hx + int(prm[100])
+        lgy = hy + int(prm[101])
+        lgz = hz + int(prm[102])
         # Slight variation from voxel to voxel (as real materials)
-        hv = gs.u32(hx) * gs.u32(73856093) ^ gs.u32(hy) * gs.u32(19349663) ^ gs.u32(hz) * gs.u32(83492791)
+        hv = gs.u32(lgx) * gs.u32(73856093) ^ gs.u32(lgy) * gs.u32(19349663) ^ gs.u32(lgz) * gs.u32(83492791)
         hv = (hv ^ (hv >> gs.u32(13))) * gs.u32(1274126177)
         jitter = 0.92 + 0.16 * float((hv >> gs.u32(8)) & gs.u32(255)) / 255.0
         if (hit_m >= 30 and hit_m <= 31) or hit_m == 46:
@@ -1041,9 +1047,9 @@ def vox_render(
         # at the scale `palette[m, 6]`, its strength `palette[m, 7]`, a hue shift by kind
         if palette[hit_m, 7] > 0.0:
             tsc = palette[hit_m, 6]
-            wpx = (float(hx) + 0.5) * vs / tsc
-            wpy = (float(hy) + 0.5) * vs / tsc
-            wpz = (float(hz) + 0.5) * vs / tsc
+            wpx = (float(lgx % 65536) + 0.5) * vs / tsc
+            wpy = (float(lgy % 65536) + 0.5) * vs / tsc
+            wpz = (float(lgz % 65536) + 0.5) * vs / tsc
             # Stone and rock: strata, flattened along z
             if hit_m == 3 or hit_m == 14 or hit_m == 15 or hit_m == 20:
                 wpz = wpz * 3.0
@@ -1083,7 +1089,13 @@ def vox_render(
                 # White bark, a little variation, and dark marks where the noise is low: the same pattern near and
                 # far (a random shade per voxel read as blotches near, as stripes far)
                 tn = tex / gs.max(palette[hit_m, 7], 1e-3)
-                tex = tn * 0.12 - (0.78 if tn < -0.42 else 0.0)
+                tex = tn * 0.12
+                if tn < -0.36:
+                    # A mark: dark brown-black (not through the shift below: the darkest would turn blue)
+                    alb_r = alb_r * 0.2
+                    alb_g = alb_g * 0.17
+                    alb_b = alb_b * 0.14
+                    tex = 0.0
             # Lighter and darker, and a little warmer where lighter (dry) and cooler where darker (damp)
             alb_r = alb_r * (1.0 + tex * 1.1)
             alb_g = alb_g * (1.0 + tex)
@@ -1092,19 +1104,11 @@ def vox_render(
             if hit_m == 1 or hit_m == 23:
                 alb_r = alb_r * (1.0 + tex * 0.9)
                 alb_b = alb_b * (1.0 - tex * 0.5)
-        # Birch bark: black dashes across the white
-        if hit_m == 39:
-            hb_ = gs.u32(hx // 2) * gs.u32(73856093) ^ gs.u32(hy // 2) * gs.u32(19349663) ^ gs.u32(hz) * gs.u32(83492791)
-            hb_ = (hb_ ^ (hb_ >> gs.u32(13))) * gs.u32(1274126177)
-            if float((hb_ >> gs.u32(8)) & gs.u32(255)) / 255.0 < 0.22:
-                alb_r = alb_r * 0.12
-                alb_g = alb_g * 0.12
-                alb_b = alb_b * 0.12
         # Wind: gusts running over the grass and the crowns (lighter where the blades bend and the leaves turn over),
         # along the wind `prm[59:61]` (m/s), their strength growing with it
         if prm[61] > 0.0 and (hit_m == 7 or hit_m == 22 or (hit_m >= 30 and hit_m <= 37) or (hit_m >= 42 and hit_m <= 46)):
-            wpx_ = (float(hx) + 0.5) * vs
-            wpy_ = (float(hy) + 0.5) * vs
+            wpx_ = (float(lgx % 65536) + 0.5) * vs
+            wpy_ = (float(lgy % 65536) + 0.5) * vs
             wsp = gs.sqrt(prm[59] * prm[59] + prm[60] * prm[60]) + 1e-3
             ux_ = prm[59] / wsp
             uy_ = prm[60] / wsp
@@ -1122,7 +1126,7 @@ def vox_render(
         # Seasons: the leaves of each tree turn their own colour in autumn; grass dries
         if (hit_m == 7 or (hit_m >= 42 and hit_m <= 44)) and prm[40] > 0.0:
             tree_cell = gs.max(int(3.2 / vs), 1)
-            ht = gs.u32(hx // tree_cell) * gs.u32(2654435761) ^ gs.u32(hy // tree_cell) * gs.u32(2246822519)
+            ht = gs.u32(lgx // tree_cell) * gs.u32(2654435761) ^ gs.u32(lgy // tree_cell) * gs.u32(2246822519)
             ht = (ht ^ (ht >> gs.u32(15))) * gs.u32(2246822519)
             hue = float((ht >> gs.u32(8)) & gs.u32(255)) / 255.0
             tr = 0.30 if hue < 0.33 else (0.36 if hue < 0.7 else 0.24)
