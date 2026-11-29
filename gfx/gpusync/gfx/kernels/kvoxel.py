@@ -1148,7 +1148,11 @@ def vox_render(
                 gg += lg[iw + dw, iv + dv, iu + du] * wgt
                 gb += lb[iw + dw, iv + dv, iu + du] * wgt
                 gsk += ls[iw + dw, iv + dv, iu + du] * wgt
-            gsk = gsk * (1.0 - wout) + wout
+            # (beyond the window: open sky, unless the face lies under the top of its column: a cave, a mine)
+            sky_out = 1.0
+            if prm[39] > 0.0 and hx >= 0 and hy >= 0 and hx < top.shape[1] and hy < top.shape[0]:
+                sky_out = gs.min(gs.max(1.0 - (top[hy, hx] - float(hz + 1) * vs) / 3.0, 0.0), 1.0)
+            gsk = gsk * (1.0 - wout) + wout * sky_out
             gr = gr * (1.0 - wout)
             gg = gg * (1.0 - wout)
             gb = gb * (1.0 - wout)

@@ -18,6 +18,8 @@ AIR, GRASS, DIRT, STONE, SAND, SNOW, WOOD, LEAVES, BRICK = 0, 1, 2, 3, 4, 5, 6, 
 GRAVEL, CLAY, COAL, IRON, GOLD, GRANITE, BASALT, GLASS, LAMP, LAVA, PLANKS, COBBLE, ICE, PINE, DRY_GRASS, MOSS = range(9, 25)
 # Plants (see `voxels.MATERIALS`): 30 tall grass, 31 dry tall grass, 32-35 flowers, 36 fern, 37 bush leaves
 PLAINS, FOREST, DRY, SHORE, MOUNTAIN, TAIGA = range(6)
+# Underground (appended to `voxels.MATERIALS`, which checks these numbers)
+GLOWSHROOM, CRYSTAL = 75, 76
 
 
 @gs.kernel
@@ -245,6 +247,32 @@ def vox_classify_map(
                     # Margin: the noise varies within the brick
                     if cave < prm[12] * 2.5:
                         stored = 1
+                    # Caverns, deeper (the same coarse noise as the fill)
+                    if stored == 0 and lo - z0 - 8.0 > 120.0 * prm[19]:
+                        cv = 0.0
+                        for f in range(2):
+                            csc = prm[13] * (5.0 if f == 0 else 2.2)
+                            u = px / csc + float(f) * 17.1
+                            v = py / csc - float(f) * 8.3
+                            w = pz / (csc * 0.45) + float(f) * 2.9
+                            iu = int(gs.floor(u))
+                            iv = int(gs.floor(v))
+                            iw = int(gs.floor(w))
+                            fu = u - float(iu)
+                            fv = v - float(iv)
+                            fw = w - float(iw)
+                            fu = fu * fu * (3.0 - 2.0 * fu)
+                            fv = fv * fv * (3.0 - 2.0 * fv)
+                            fw = fw * fw * (3.0 - 2.0 * fw)
+                            for c in range(8):
+                                hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + (c // 2) % 2) * gs.u32(668265263) + gs.u32(iw + c // 4) * gs.u32(2147483647) + gs.u32(int(prm[3]) * 29 + 5003 + f * 311)
+                                hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
+                                hh = hh ^ (hh >> gs.u32(16))
+                                corner[c] = float(hh & gs.u32(65535)) / 65535.0 * 2.0 - 1.0
+                            n = ((corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv) * (1.0 - fw) + ((corner[4] * (1.0 - fu) + corner[5] * fu) * (1.0 - fv) + (corner[6] * (1.0 - fu) + corner[7] * fu) * fv) * fw
+                            cv += n * (0.7 if f == 0 else 0.3)
+                        if cv > 0.34:
+                            stored = 1
         if stored == 0:
             gs.write(index, b, -2 - 3)
         else:
@@ -412,31 +440,98 @@ def vox_fill_map(
                                 m = 13
                             elif roll > 960:
                                 m = 14
-                        # Caves: worms where two 3D noises are both near zero
+                        # Caves: worms where two 3D noises are both near zero; deeper, caverns (rooms of tens of
+                        # metres) where a coarse noise is high. `fz` < 1: air; 1 to 1.3: the skin of a cave. The voxel
+                        # above is looked at for the skin (a floor: air over it)
                         if depth > int(prm[14]) and z + zfl > 2:
-                            cave = 0.0
-                            for f in range(2):
-                                u = float(wx) / prm[13] + float(f) * 31.7
-                                v = float(wy) / prm[13] - float(f) * 12.9
-                                w = float(z + zfl) / (prm[13] * 0.6) + float(f) * 5.3
-                                iu = int(gs.floor(u))
-                                iv = int(gs.floor(v))
-                                iw = int(gs.floor(w))
-                                fu = u - float(iu)
-                                fv = v - float(iv)
-                                fw = w - float(iw)
-                                fu = fu * fu * (3.0 - 2.0 * fu)
-                                fv = fv * fv * (3.0 - 2.0 * fv)
-                                fw = fw * fw * (3.0 - 2.0 * fw)
-                                for c in range(8):
-                                    hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + (c // 2) % 2) * gs.u32(668265263) + gs.u32(iw + c // 4) * gs.u32(2147483647) + gs.u32(int(prm[3]) * 13 + f * 977)
-                                    hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
-                                    hh = hh ^ (hh >> gs.u32(16))
-                                    corner[c] = float(hh & gs.u32(65535)) / 65535.0 * 2.0 - 1.0
-                                n = ((corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv) * (1.0 - fw) + ((corner[4] * (1.0 - fu) + corner[5] * fu) * (1.0 - fv) + (corner[6] * (1.0 - fu) + corner[7] * fu) * fv) * fw
-                                cave += n * n
-                            if cave < prm[12]:
+                            dm = float(depth) / (10.0 * prm[19])
+                            f0 = 9.0
+                            f1 = 9.0
+                            cv = 0.0
+                            for zo in range(2):
+                                zcv = z + zfl + zo
+                                cave = 0.0
+                                for f in range(2):
+                                    u = float(wx) / prm[13] + float(f) * 31.7
+                                    v = float(wy) / prm[13] - float(f) * 12.9
+                                    w = float(zcv) / (prm[13] * 0.6) + float(f) * 5.3
+                                    iu = int(gs.floor(u))
+                                    iv = int(gs.floor(v))
+                                    iw = int(gs.floor(w))
+                                    fu = u - float(iu)
+                                    fv = v - float(iv)
+                                    fw = w - float(iw)
+                                    fu = fu * fu * (3.0 - 2.0 * fu)
+                                    fv = fv * fv * (3.0 - 2.0 * fv)
+                                    fw = fw * fw * (3.0 - 2.0 * fw)
+                                    for c in range(8):
+                                        hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + (c // 2) % 2) * gs.u32(668265263) + gs.u32(iw + c // 4) * gs.u32(2147483647) + gs.u32(int(prm[3]) * 13 + f * 977)
+                                        hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
+                                        hh = hh ^ (hh >> gs.u32(16))
+                                        corner[c] = float(hh & gs.u32(65535)) / 65535.0 * 2.0 - 1.0
+                                    n = ((corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv) * (1.0 - fw) + ((corner[4] * (1.0 - fu) + corner[5] * fu) * (1.0 - fv) + (corner[6] * (1.0 - fu) + corner[7] * fu) * fv) * fw
+                                    cave += n * n
+                                fz = cave / prm[12]
+                                if dm > 12.0:
+                                    cv = 0.0
+                                    for f in range(2):
+                                        csc = prm[13] * (5.0 if f == 0 else 2.2)
+                                        u = float(wx) / csc + float(f) * 17.1
+                                        v = float(wy) / csc - float(f) * 8.3
+                                        w = float(zcv) / (csc * 0.45) + float(f) * 2.9
+                                        iu = int(gs.floor(u))
+                                        iv = int(gs.floor(v))
+                                        iw = int(gs.floor(w))
+                                        fu = u - float(iu)
+                                        fv = v - float(iv)
+                                        fw = w - float(iw)
+                                        fu = fu * fu * (3.0 - 2.0 * fu)
+                                        fv = fv * fv * (3.0 - 2.0 * fv)
+                                        fw = fw * fw * (3.0 - 2.0 * fw)
+                                        for c in range(8):
+                                            hh = gs.u32(iu + c % 2) * gs.u32(374761393) + gs.u32(iv + (c // 2) % 2) * gs.u32(668265263) + gs.u32(iw + c // 4) * gs.u32(2147483647) + gs.u32(int(prm[3]) * 29 + 5003 + f * 311)
+                                            hh = (hh ^ (hh >> gs.u32(13))) * gs.u32(1274126177)
+                                            hh = hh ^ (hh >> gs.u32(16))
+                                            corner[c] = float(hh & gs.u32(65535)) / 65535.0 * 2.0 - 1.0
+                                        n = ((corner[0] * (1.0 - fu) + corner[1] * fu) * (1.0 - fv) + (corner[2] * (1.0 - fu) + corner[3] * fu) * fv) * (1.0 - fw) + ((corner[4] * (1.0 - fu) + corner[5] * fu) * (1.0 - fv) + (corner[6] * (1.0 - fu) + corner[7] * fu) * fv) * fw
+                                        cv += n * (0.7 if f == 0 else 0.3)
+                                    # (they close up toward 12 m under the ground)
+                                    fz = gs.min(fz, 1.0 + (0.4 + gs.max(18.0 - dm, 0.0) * 0.04 - cv) / 0.08)
+                                if zo == 0:
+                                    f0 = fz
+                                    if f0 >= 1.3:
+                                        break
+                                else:
+                                    f1 = fz
+                            if f0 < 1.0:
                                 m = 0
+                            elif f0 < 1.3:
+                                # The skin of a cave: a floor of gravel, clay and moss with patches of glowing fungi,
+                                # pools of lava far down; on the walls, rare clusters of crystals (40 cm) and fungi
+                                cl = gs.max(int(2.0 * prm[19]), 1)
+                                hcv = gs.u32(wx // cl) * gs.u32(73856093) ^ gs.u32(wy // cl) * gs.u32(19349663) ^ gs.u32((z + zfl) // cl) * gs.u32(83492791) ^ gs.u32(int(prm[3]) * 7 + 41)
+                                hcv = (hcv ^ (hcv >> gs.u32(13))) * gs.u32(1274126177)
+                                hcv = hcv ^ (hcv >> gs.u32(16))
+                                rc = int(hcv % gs.u32(1000))
+                                hk = gs.u32(wx // (2 * cl)) * gs.u32(83492791) ^ gs.u32(wy // (2 * cl)) * gs.u32(73856093) ^ gs.u32((z + zfl) // (2 * cl)) * gs.u32(19349663) ^ gs.u32(int(prm[3]) * 3 + 977)
+                                hk = (hk ^ (hk >> gs.u32(13))) * gs.u32(1274126177)
+                                hk = hk ^ (hk >> gs.u32(16))
+                                rk = int(hk % gs.u32(1000))
+                                if f1 < 1.0:
+                                    if dm > 60.0 and rk < 8:
+                                        m = LAVA
+                                    elif rc < 380:
+                                        m = GRAVEL
+                                    elif rc < 520:
+                                        m = CLAY
+                                    elif rc < 700 and dm < 40.0:
+                                        m = MOSS
+                                    elif rk < 12:
+                                        m = GLOWSHROOM
+                                elif rk < 5 and dm > 10.0:
+                                    m = CRYSTAL
+                                elif rk >= 995:
+                                    m = GLOWSHROOM
                     else:
                         # Props of this brick column: trees (trunk, branches, crown), boulders, bushes
                         k10 = prm[19]

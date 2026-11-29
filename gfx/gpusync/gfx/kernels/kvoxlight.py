@@ -95,13 +95,15 @@ def vl_spread(
     lg: gs.f32["lz", "ly", "lx"],
     lb: gs.f32["lz", "ly", "lx"],
     ls: gs.f32["lz", "ly", "lx"],
+    roof: gs.f32["ly", "lx"],
     shift: gs.i32["c3"],
     prm: gs.f32["c4"],
 ) -> (gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"], gs.f32["lz", "ly", "lx"]):
     """One step of propagation of the light reaching each cell (not what is left after crossing it: a face reads the
     light of the cell in front of it whole). A neighbour passes on its light times what its cells let through along
     that axis. `shift`: how far (cells) the window moved since `lr…ls` were computed. `prm`: 0 loss per cell of the
-    glow, 1 sideways loss of the sky light, 2 gain of emission."""
+    glow, 1 sideways loss of the sky light, 2 gain of emission. `roof`: the sky light coming down into each column
+    from above the window (1: open sky, 0: under the ground there)."""
     k, j, i = gs.index()
     nz = er.shape[0]
     ny = er.shape[1]
@@ -153,6 +155,8 @@ def vl_spread(
                 sky_top = ls[qk, qj, qi] * through
             elif n < 4:
                 sky_side = gs.max(sky_side, ls[qk, qj, qi] * through)
+        elif n == 5:
+            sky_top = roof[j, i]
         elif n < 4:
             # Beyond the sides of the window: the sky light of the last cell seen there
             pi = gs.min(gs.max(qi, 0), nx - 1)

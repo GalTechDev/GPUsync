@@ -140,7 +140,15 @@ MATERIALS += [
 ]
 # The outline of the build tool where it will act (drawn as free objects, glowing)
 MATERIALS += [Material("ghost", (0.40, 0.44, 0.50), emission=0.06, density=1.0, hardness=0.0)]
+# Underground: on the walls of caves (`kernels/kvoxgen.py` has their numbers)
+MATERIALS += [
+    Material("glowshroom", (0.10, 0.45, 0.40), emission=0.5, density=300.0, hardness=0.05, span=6),
+    Material("crystal", (0.45, 0.30, 0.75), emission=0.4, density=2600.0, hardness=1.2, span=20, transparent=False),
+]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
+from .kernels.kvoxgen import CRYSTAL as _CRYSTAL, GLOWSHROOM as _GLOWSHROOM  # noqa: E402
+
+assert (MATERIAL_INDEX["glowshroom"], MATERIAL_INDEX["crystal"]) == (_GLOWSHROOM, _CRYSTAL), "kvoxgen: underground materials"
 # Voxels that stop a body (not air, not plants)
 SOLID = np.array([i > 0 and not MATERIALS[i].passable for i in range(len(MATERIALS))] + [True] * (256 - len(MATERIALS)))
 

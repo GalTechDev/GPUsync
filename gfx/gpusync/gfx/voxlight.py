@@ -29,7 +29,7 @@ class VoxelLight:
         self.planes = None
         self.decay, self.sky_side, self.gain = 0.72, 0.75, 1.0
         # How the volume enters the image: gain of the glow, weight of the sky light on the ambient light
-        self.glow, self.occlusion = 3.0, 0.85
+        self.glow, self.occlusion = 3.0, 0.95  # (closed caves keep 5 % of the sky: their glowing walls light them)
         self._tpl = np.zeros(self.shape, np.float32)
         world.light = self
 
@@ -62,9 +62,26 @@ class VoxelLight:
         if self._gathered is None or key != self._key or self._frames % self.regather == 0:
             self._gathered = vl_gather(self._tpl, w.index, w.mat, w._palette, w.dims, origin, device=dev)
             self._key = key
+            self._roof = self._roof_map(origin)
         prm = np.array([self.decay, self.sky_side, self.gain, 0.0], np.float32)
         for k in range(self.steps):
-            self.planes = vl_spread(*self._gathered, *self.planes, shift if k == 0 else np.zeros(3, np.int32), prm, device=dev)
+            self.planes = vl_spread(*self._gathered, *self.planes, self._roof, shift if k == 0 else np.zeros(3, np.int32), prm, device=dev)
+
+    def _roof_map(self, origin) -> np.ndarray:
+        """Whether the sky comes down into each column of the window from above it: not where the ground rises
+        above the window's top (deep in a cave, a mine), from the world's height map (1: open, 0: covered)."""
+        w = self.world
+        n = self.size
+        hm = getattr(w, "heightmap", None)
+        if hm is None:
+            return np.ones((n, n), np.float32)
+        vs = w.config.voxel
+        top = (origin[2] + self.shape[0]) * 4 * vs
+        x0, y0 = origin[0] * 4, origin[1] * 4
+        ys = np.clip(np.arange(y0, y0 + n * 4), 0, hm.shape[0] - 1)
+        xs = np.clip(np.arange(x0, x0 + n * 4), 0, hm.shape[1] - 1)
+        cell = hm[np.ix_(ys, xs)].reshape(n, 4, n, 4).max((1, 3))
+        return (cell <= top).astype(np.float32)
 
     def render_params(self, prm: np.ndarray) -> None:
         prm[34:37] = self.origin
