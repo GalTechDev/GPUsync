@@ -29,7 +29,8 @@ class VoxelLight:
         self.planes = None
         self.decay, self.sky_side, self.gain = 0.72, 0.75, 1.0
         # How the volume enters the image: gain of the glow, weight of the sky light on the ambient light
-        self.lantern, self.lantern_power = None, 1.5  # a carried light: its position (m), or None (a few metres around)
+        self.lantern, self.lantern_power = None, 1.5  # a carried light: its position (m), or None; its brightness
+        self.lantern_in_volume = False
         self.glow, self.occlusion = 3.0, 0.95  # (closed caves keep 5 % of the sky: their glowing walls light them)
         self._tpl = np.zeros(self.shape, np.float32)
         world.light = self
@@ -65,8 +66,9 @@ class VoxelLight:
             self._key = key
             self._roof = self._roof_map(origin)
         prm = np.array([self.decay, self.sky_side, self.gain, 0.0, 0, 0, 0, 0], np.float32)
-        if self.lantern is not None:
-            # A lantern carried by the player: a warm light at its cell, spread like the glow of a lamp
+        if self.lantern is not None and self.lantern_in_volume:
+            # (the lantern as a light of the volume, spread like the glow of a lamp; by default it is a point light of
+            # the rendering instead, `voxels.render`)
             cell = (np.asarray(self.lantern[:3]) / vs / 4).astype(int) - origin
             if (cell >= 0).all() and (cell < np.array([self.size, self.size, self.shape[0]])).all():
                 prm[3], prm[4:7] = self.lantern_power, cell

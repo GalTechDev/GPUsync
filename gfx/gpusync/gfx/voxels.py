@@ -881,7 +881,7 @@ class VoxelWorld:
             light["ground"] = None
         # Light sent back by the terrain around (mean albedo ≈ 0.25), not by the dark ground of the sky model
         ground = 0.25 * (light["irradiance"] * max(light["dir"][2], 0.0) + math.pi * light["down"]) / math.pi
-        prm = np.zeros(96, dtype=np.float32)
+        prm = np.zeros(128, dtype=np.float32)
         prm[80] = self.config.snow_line - self.config.floor
         prm[81] = self.ceiling()
         prm[82] = 0.0 if getattr(self, "sea_plane", True) else 1.0
@@ -925,6 +925,9 @@ class VoxelWorld:
         tpl = getattr(self, "_tpl", None)
         if tpl is None or tpl.shape != (height, width):
             self._tpl = tpl = np.zeros((height, width), np.float32)
+        if self.light is not None and getattr(self.light, "lantern", None) is not None:
+            # A lantern: a point light at `prm[96:99]` (m), its brightness `prm[99]`
+            prm[96:99], prm[99] = self.light.lantern[:3], self.light.lantern_power
         if self.light is not None and self.light.planes is not None:
             self.light.render_params(prm)
             planes = self.light.planes

@@ -18,7 +18,7 @@ def vox_bounce(
     mat: gs.u32["words"],
     palette: gs.f32["c256", "c8"],
     sky: gs.f32["sr", "sc", "c3"],
-    prm: gs.f32["c96"],
+    prm: gs.f32["c128"],
     ls: gs.f32["lz", "ly", "lx"],
     dist: gs.f32["h", "w"],
     face: gs.i32["h", "w"],

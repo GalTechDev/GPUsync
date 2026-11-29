@@ -164,7 +164,7 @@ def vox_render(
     mat: gs.u32["words"],
     palette: gs.f32["c256", "c8"],
     sky: gs.f32["sr", "sc", "c3"],
-    prm: gs.f32["c96"],
+    prm: gs.f32["c128"],
     lr: gs.f32["lz", "ly", "lx"],
     lg: gs.f32["lz", "ly", "lx"],
     lb: gs.f32["lz", "ly", "lx"],
@@ -1182,6 +1182,18 @@ def vox_render(
         amb_r += glow_r
         amb_g += glow_g
         amb_b += glow_b
+        # A lantern carried by the player: a warm point light, falling off with the distance (soft near it, gone by
+        # 12 m), mostly on the faces turned to it; no shadow (it is by the eye: what it lights is mostly what is seen)
+        if prm[99] > 0.0:
+            lnx = prm[96] - (float(hx) + 0.5 + nx * 0.5) * vs
+            lny = prm[97] - (float(hy) + 0.5 + ny * 0.5) * vs
+            lnz = prm[98] - (float(hz) + 0.5 + nz * 0.5) * vs
+            ld2 = lnx * lnx + lny * lny + lnz * lnz
+            if ld2 < 144.0:
+                lfac = (gs.max((nx * lnx + ny * lny + nz * lnz) / (gs.sqrt(ld2) + 1e-4), 0.0) * 0.8 + 0.2) * prm[99] / (ld2 + 1.0) * (1.0 - ld2 / 144.0)
+                amb_r += lfac
+                amb_g += lfac * 0.72
+                amb_b += lfac * 0.42
         if gi_on:
             # The sunlight is added after its visibility is averaged over frames
             sun_g = alb_g * prm[8] * gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0) / 3.14159265
