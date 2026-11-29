@@ -28,6 +28,10 @@ class SkyLayers:
     def __init__(self, *, device: str | None = None, seed: int = 3, mid: float = 3500.0, high: float = 8500.0) -> None:
         self.device, self.seed, self.mid, self.high = device, seed, mid, high
         self.time = 0.0
+        # Where the sheets have drifted to (m), and the direction they stretch along (eased toward the wind's): the
+        # drift is the wind summed frame by frame (wind × total time would jump with every veer of the wind)
+        self.drift = np.zeros(2)
+        self.axis = None
 
     def covers(self, weather) -> tuple[float, float]:
         """(altocumulus, cirrus) cover from the regime: cirrus come before a change, altocumulus in grey weather."""
@@ -43,9 +47,18 @@ class SkyLayers:
         self.time += dt
         alto, cirrus = self.covers(weather)
         wind = np.asarray(weather.wind if weather is not None else (6.0, 2.0), float) * 3.0  # stronger aloft
+        self.drift += wind * dt
+        u = wind / (np.linalg.norm(wind) + 1e-9)
+        if self.axis is None:
+            self.axis = u
+        else:
+            k = min(dt / 600.0, 1.0)
+            a = self.axis + (u - self.axis) * k
+            self.axis = a / (np.linalg.norm(a) + 1e-9)
         prm = np.zeros(32, np.float32)
         prm[0:3], prm[3:6], prm[6:9] = light["dir"], light["irradiance"], light["down"]
-        prm[9], prm[10:12] = self.time % 20000.0, wind
+        prm[9], prm[10:12] = 0.0, self.axis
+        prm[19:21] = self.drift % 1.0e6
         prm[12], prm[13], prm[14] = alto, cirrus, self.seed
         prm[15:17], prm[17], prm[18] = origin, self.mid - floor, self.high - floor  # (heights in the camera's frame)
         r, g, b = rgb

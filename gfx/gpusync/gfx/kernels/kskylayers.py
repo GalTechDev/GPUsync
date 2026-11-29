@@ -17,9 +17,9 @@ def sky_layers(
     cam: gs.f32["c16"],
     prm: gs.f32["c32"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"]):
-    """`prm`: 0-2 direction of the sun, 3-5 its irradiance, 6-8 sky radiance from above, 9 time (s), 10-11 wind aloft
-    (m/s), 12 cover of the altocumulus (0 to 1), 13 of the cirrus, 14 seed, 15-16 where the camera's frame sits in the
-    land (m), 17 height of the altocumulus (m), 18 of the cirrus (m)."""
+    """`prm`: 0-2 direction of the sun, 3-5 its irradiance, 6-8 sky radiance from above, 9 (unused), 10-11 the
+    direction the sheets stretch along (the wind's, eased), 12 cover of the altocumulus (0 to 1), 13 of the cirrus, 14 seed, 15-16 where the camera's frame sits in the
+    land (m), 17 height of the altocumulus (m), 18 of the cirrus (m), 19-20 how far the sheets have drifted (m)."""
     py, px = gs.index()
     hh = r.shape[0]
     ww = r.shape[1]
@@ -48,8 +48,8 @@ def sky_layers(
             t = (hgt - cam[2]) / dz
             if cover > 0.01 and t > 0.0 and t < depth[py, px]:
                 # Where in the land (moving with the wind), in the frame of the wind
-                qx = cam[0] + dx * t + prm[15] - prm[10] * prm[9]
-                qy = cam[1] + dy * t + prm[16] - prm[11] * prm[9]
+                qx = cam[0] + dx * t + prm[15] - prm[19]
+                qy = cam[1] + dy * t + prm[16] - prm[20]
                 along = qx * wux + qy * wuy
                 across = -qx * wuy + qy * wux
                 acc = 0.0
