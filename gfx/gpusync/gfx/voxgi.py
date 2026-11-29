@@ -37,8 +37,13 @@ class VoxelGI:
         self.history = None
 
     def shift(self, dx: int, dy: int, dz: int = 0) -> None:
-        """The world moved through the land: the voxels seen got new numbers; the light settles again."""
-        self.reset()
+        """The world moved by (dx, dy, dz) voxels through the land: the history is kept, the previous camera moved
+        with it (the faces are matched by their direction and distance: they are the same faces). Wiping it would
+        bring the raw noise of the bounced light back over the whole image at every move."""
+        if self.prev is not None:
+            vs = self.world.config.voxel
+            self.prev = self.prev.copy()
+            self.prev[0:3] -= np.array([dx, dy, dz], np.float32) * vs
 
     def params(self, prm: np.ndarray) -> None:
         self.sun = prm[7:10].copy()
