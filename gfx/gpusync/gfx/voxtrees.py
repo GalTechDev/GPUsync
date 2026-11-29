@@ -67,6 +67,42 @@ MIX = {
 }
 
 
+CHANCE = {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.12, 5: 0.45, 6: 0.0, 7: 0.0, 8: 0.03}
+CONIFERS = (("spruce", 0.65), ("pine", 0.35))
+
+
+def _site(rng, height_vox, biome, x: float, y: float, voxel: float, ground: float, tree_line: float, chance: dict,
+          lo: int = 0) -> tuple:  # fmt: skip
+    """The tree of a cell, if any: (species name, scale), or (None, 0) — the same draws whoever asks (the detailed
+    world, the coarse ring). `ground`, `tree_line`: heights in one frame (m). Forests thin out over the last 260 m
+    below the tree line, conifers take over and trees grow smaller toward it; none on slopes steeper than about 55°;
+    the biome is read a few metres off the tree (a ragged edge where two meet, not a line)."""
+    ny, nx = biome.shape
+    jx, jy = rng.normal(0.0, 7.0 / voxel, 2)
+    bi = min(max(math.floor(x + jx) + lo, 0), nx - 1)
+    bj = min(max(math.floor(y + jy) + lo, 0), ny - 1)
+    kind = int(biome[bj, bi])
+    i = min(max(math.floor(x) + lo, 0), nx - 1)
+    j = min(max(math.floor(y) + lo, 0), ny - 1)
+    k = max(int(round(1.0 / voxel)), 1)
+    i0, i1, j0, j1 = max(i - k, 0), min(i + k, nx - 1), max(j - k, 0), min(j + k, ny - 1)
+    slope = max(abs(float(height_vox[j, i1]) - float(height_vox[j, i0])) / max(i1 - i0, 1),
+                abs(float(height_vox[j1, i]) - float(height_vox[j0, i])) / max(j1 - j0, 1))  # fmt: skip
+    alt = min(max((tree_line - ground) / 260.0, 0.0), 1.0)
+    steep = min(max((1.4 - slope) / 0.5, 0.0), 1.0)
+    p = chance.get(kind, 0.0) * alt**0.7 * steep
+    u = rng.random()
+    high = min(max((ground - (tree_line - 380.0)) / 250.0, 0.0), 1.0)
+    v = rng.random()
+    if u >= p:
+        return None, 0.0, kind
+    mix = CONIFERS if v < high else MIX.get(kind, MIX[0])
+    names, weights = zip(*mix)
+    name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
+    scale = rng.uniform(0.65, 1.15) * (1.0 - 0.45 * min(max((ground - (tree_line - 180.0)) / 180.0, 0.0), 1.0))
+    return name, scale, kind
+
+
 def _orthonormal(d) -> tuple:
     """Two unit vectors across `d` (plain floats: numpy is slow on vectors of three)."""
     dx, dy, dz = float(d[0]), float(d[1]), float(d[2])
@@ -261,7 +297,7 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
     """Trees over a map of the ground (voxels) by biome, on a jittered grid of `spacing` m over the endless land (each
     cell draws its own tree: the same whichever world grows it; `origin`: the map's corner, voxels): `(segments,
     tufts)` as float32 arrays in voxels, and the list of trunk positions."""
-    chance = chance or {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.12, 5: 0.45, 6: 0.0, 7: 0.0, 8: 0.03}
+    chance = chance or CHANCE
     ny, nx = height_vox.shape
     cell = spacing / voxel
     segs, tufts, trunks = [], [], []
@@ -273,28 +309,23 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
         if not (0 <= x < nx and 0 <= y < ny):
             continue
         i, j = int(x), int(y)
-        kind = int(biome[j, i])
         # (in the land: the map's heights are above the world's floor, `floor` voxels up)
         ground = (math.floor(height_vox[j, i]) + 1 + floor) * voxel
         if ground < sea + 0.3 or ground > tree_line:
             continue  # no tree in the sea or on its edge, nor above the tree line
+        name, scale, kind = _site(rng, height_vox, biome, x, y, voxel, ground, tree_line, chance)
         # Each cell's tree is grown once (in voxels of the land) and kept: a world moving through the land meets the
         # same cells again and again
-        key = (seed, voxel, gi, gj, kind, int(math.floor(height_vox[j, i])) + floor, id(material))
+        key = (seed, voxel, gi, gj, kind, name, int(math.floor(height_vox[j, i])) + floor, id(material))
         grown = _GROWN.get(key)
         if grown is None:
             s, t, trunk = [], [], None
             lx, ly = (x + ox) * voxel, (y + oy) * voxel
-            if rng.random() >= chance.get(kind, 0.0):
+            if name is None:
                 # No tree here: in a forest, sometimes what an old one left (a log, a stump) or mushrooms
                 if kind in (1, 5) and rng.random() < 0.35:
                     s, t = remains(np.array([lx, ly, ground]), rng, material)
             else:
-                mix = MIX.get(kind, MIX[0])
-                names, weights = zip(*mix)
-                name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
-                # Young and old trees
-                scale = rng.uniform(0.65, 1.15)
                 s, t = grow(SPECIES[name], np.array([lx, ly, ground]), rng, material, scale)
                 trunk = (lx, ly, name)
             S_ = np.array(s, np.float64).reshape(-1, 9)
@@ -339,7 +370,7 @@ def simple_forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed:
     """The trees `forest` grows, at the same places, of the same species and sizes, as rows for the fill kernel (x, y,
     base, trunk, radius, crown radius, crown height, kind + 4 (leaves + 256 bark)) in voxels of this map (`height_vox`,
     `biome` with a margin of `pad` voxels; `origin`: the corner of the map without it). Nothing is grown: cheap."""
-    chance = {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.12, 5: 0.45, 6: 0.0, 7: 0.0, 8: 0.03}
+    chance = CHANCE
     ny, nx = height_vox.shape[0] - 2 * pad, height_vox.shape[1] - 2 * pad
     cell = spacing / voxel
     to_vox = 1.0 / voxel
@@ -351,14 +382,12 @@ def simple_forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed:
         if not (-pad <= x < nx + pad and -pad <= y < ny + pad):
             continue
         i, j = int(math.floor(x)) + pad, int(math.floor(y)) + pad
-        kind = int(biome[j, i])
         gz_ = (math.floor(height_vox[j, i]) + 1) * voxel
-        if gz_ < sea + 0.3 or gz_ > tree_line or rng.random() >= chance.get(kind, 0.0):
+        if gz_ < sea + 0.3 or gz_ > tree_line:
             continue
-        mix = MIX.get(kind, MIX[0])
-        names, weights = zip(*mix)
-        name = str(rng.choice(names, p=np.array(weights) / sum(weights)))
-        scale = rng.uniform(0.65, 1.15)
+        name, scale, kind = _site(rng, height_vox, biome, x, y, voxel, gz_, tree_line, chance, lo=pad)
+        if name is None:
+            continue
         sp = SPECIES[name]
         height = rng.uniform(*sp.height) * scale * to_vox
         r0 = rng.uniform(*sp.radius) * scale * to_vox

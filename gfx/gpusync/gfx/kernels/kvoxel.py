@@ -530,8 +530,9 @@ def vox_render(
                                 m = 0
                                 band_cut = 1
                                 break
-                        if ob_on and ((m >= 30 and m <= 36) or m == 46):
-                            # A plant that is a free object in the window: drawn as that object, not here
+                        if ob_on and ((m >= 30 and m <= 36) or m == 46) and (walk == 0 or hit_t * vs < 8.0):
+                            # A plant that is a free object in the window: drawn as that object, not here (for a
+                            # shadow ray from beyond 8 m, the plant of the grid itself: the same shadow, cheaper)
                             ob_ci = cx - ob_wox
                             ob_cj = cy - ob_woy
                             if ob_ci >= 0 and ob_cj >= 0 and ob_ci < ob_w and ob_cj < ob_w:
@@ -587,9 +588,9 @@ def vox_render(
                             ccz = cz
                             carry = 1
                             break
-        # (their shadows over the whole window of the tufts, 21 m: its plants are drawn as objects only, a ring
-        # without their shadows would be lighter; beyond, the models alone, too small to see)
-        if ob_on and walk < 2 and t1 > t0 and (walk == 0 or hit_t * vs < 21.0):
+        # (their shadows within 8 m of the camera, where they sway visibly; beyond, the shadow rays meet the plants of
+        # the grid instead, at rest: the same shadows, a fraction of the cost)
+        if ob_on and walk < 2 and t1 > t0 and (walk == 0 or hit_t * vs < 8.0):
             # Free voxel objects, up to the hit in the grid: the cells of the window the ray crosses (2D, within the
             # heights they hold), and in each the blocks it lists, met in their own frame
             oc_skip = p_obj if walk == 1 else -1
@@ -1429,8 +1430,9 @@ def vox_render(
                 fg = 0.32
                 fb = 0.31
             elif canopy == 0 and (bio == 1 or bio == 5) and fnz < 0.85:
-                fr = 0.07
-                fg = 0.075
+                # (between the crowns, where the forest thins out: undergrowth)
+                fr = 0.055
+                fg = 0.105
                 fb = 0.04
             if hf > prm[80] and fnz > 0.55:
                 fr = 0.80

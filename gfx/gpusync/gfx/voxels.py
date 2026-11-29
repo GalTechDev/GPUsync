@@ -994,7 +994,20 @@ class VoxelWorld:
         r1 = ((hh >> 8) & 1023) / 1023.0
         r2 = ((hh >> 18) & 1023) / 1023.0
         share = np.select([bm == 1, bm == 5, bm == 0, bm == 2, bm == 4, bm == 8], [0.85, 0.75, 0.12, 0.08, 0.15, 0.04], 0.0)
-        wood = (r1 < share) & (h > cfg.sea_level - cfg.floor + 0.5) & (h < cfg.tree_line - cfg.floor)
+        # As the trees near by (`voxtrees._site`): the edge between two biomes blurred over some 15 m, the forest
+        # thinning out over the last 260 m below the tree line, none on slopes steeper than about 55°
+        k_ = max(int(round(15.0 / cell)), 1)
+        for _ in range(2):
+            p_ = np.pad(share, k_, mode="edge")
+            c_ = np.cumsum(np.cumsum(p_, 0), 1)
+            c_ = np.pad(c_, ((1, 0), (1, 0)))
+            w_ = 2 * k_ + 1
+            share = (c_[w_:, w_:] - c_[:-w_, w_:] - c_[w_:, :-w_] + c_[:-w_, :-w_]) / (w_ * w_)
+        line = cfg.tree_line - cfg.floor
+        share = share * np.clip((line - h) / 260.0, 0.0, 1.0) ** 0.7
+        gy_, gx_ = np.gradient(h, cell)
+        share = share * np.clip((1.4 - np.hypot(gx_, gy_)) / 0.5, 0.0, 1.0)
+        wood = (r1 < share) & (h > cfg.sea_level - cfg.floor + 0.5) & (h < line)
         tall = np.where(np.isin(bm, (5, 4, 8)), 9.0, 7.0)
         # The canopy smoothed over its neighbours: crowns are wider than a cell (no pits of ten metres between two
         # cells of trees, no spikes); a cell is under the leaves where the smoothed canopy is high enough

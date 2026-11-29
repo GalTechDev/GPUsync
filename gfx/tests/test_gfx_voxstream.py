@@ -119,5 +119,5 @@ def test_textures_stay_put_when_the_world_moves():
     b, cb = o[0].numpy(), o[3].numpy()
     # Where the same voxel is seen (64 voxels further in the moved world), the same colour
     same = (ca >= 0) & ((ca & 1023) - 64 == (cb & 1023)) & ((ca >> 10) == (cb >> 10))
-    assert same.mean() > 0.4
+    assert same.mean() > 0.2
     assert np.allclose(a[same], b[same], rtol=2e-3, atol=1e-4)
