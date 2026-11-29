@@ -1082,10 +1082,17 @@ def vw_render(
                 col_r = col_r * (1.0 - foam) + light_r * foam
                 col_g = col_g * (1.0 - foam) + light_g * foam
                 col_b = col_b * (1.0 - foam) + light_b * foam
-            haze = gs.exp(-tw / prm[13])
-            out_r = col_r * haze + sky_vr * (1.0 - haze)
-            out_g = col_g * haze + sky_vg * (1.0 - haze)
-            out_b = col_b * haze + sky_vb * (1.0 - haze)
+            # Haze thinning with the height (scale `prm[42]` m above the sea), fading to the sky tinted `prm[39:42]`
+            # (as the land: `vox_render`)
+            hz_h0 = gs.max(oz - prm[36], 0.0)
+            hz_e0 = gs.exp(-hz_h0 / gs.max(prm[42], 1.0))
+            hz_avg = hz_e0
+            if hz_h0 > 1.0:
+                hz_avg = prm[42] * (1.0 - hz_e0) / hz_h0
+            haze = gs.exp(-tw * hz_avg / prm[13])
+            out_r = col_r * haze + sky_vr * prm[39] * (1.0 - haze)
+            out_g = col_g * haze + sky_vg * prm[40] * (1.0 - haze)
+            out_b = col_b * haze + sky_vb * prm[41] * (1.0 - haze)
             out_d = tw
         else:
             # Under water: the scene fades into the colour of the water; the surface seen from below shows the sky

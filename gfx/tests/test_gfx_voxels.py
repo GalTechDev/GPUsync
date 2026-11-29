@@ -82,7 +82,7 @@ def test_endless_land_is_the_same_wherever_generated_and_has_rivers():
     b = other.probe((0, 0, 0), (384, 256, 128))
     assert (a == b).mean() > 0.999
     # Rivers: somewhere in a large land, a channel whose water lies above its bed and below its banks
-    big = VoxelWorld(VoxelConfig(nx=1024, ny=1024, nz=384, trees=False, origin=(4644.8, -2787.2)))  # a river there
+    big = VoxelWorld(VoxelConfig(nx=1024, ny=1024, nz=384, trees=False, origin=(4556.8, 11200.0)))  # a river there
     level = big.river_level
     assert (level > 0).any()
     wet = level > 0

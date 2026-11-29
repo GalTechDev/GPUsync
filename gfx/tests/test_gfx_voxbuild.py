@@ -11,7 +11,7 @@ def test_chalet_is_a_house_and_sits_on_the_ground():
     block, door = chalet()
     for name in ("cobblestone", "wood", "planks", "glass", "brick", "lamp"):
         assert (block == MI[name]).sum() > 0, name
-    w = VoxelWorld(VoxelConfig(nx=256, ny=256, nz=256, trees=False))
+    w = VoxelWorld(VoxelConfig(nx=256, ny=256, nz=512, trees=False))  # (tall enough for the house on the ground there)
     origin = place(w, block, (12.8, 12.8))
     o = np.floor(origin / 0.1).astype(int)
     got = w.probe(o, block.shape)

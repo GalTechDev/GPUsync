@@ -167,14 +167,14 @@ class VoxelConfig:
     sea_level: float = 10.0
     base_height: float = 12.0  # height of the land away from the coast
     hills: float = 6.0  # amplitude of the hills
-    mountains: float = 1400.0  # extra height of the mountain ranges (summits of 1 to 1.5 km)
+    mountains: float = 3400.0  # extra height of the mountain ranges (great ranges: summits of 3 to 4.5 km)
     scale: float = 55.0  # horizontal size of the hills
-    range_size: float = 5000.0  # size of the regions where mountains rise
-    mountain_size: float = 2400.0  # size of the mountains
+    range_size: float = 12000.0  # size of the regions where mountains rise
+    mountain_size: float = 10000.0  # size of the mountains (wide: slopes of 45 degrees, cliffs where steeper)
     continents: float = 9000.0  # size of the land and the seas
     moisture_scale: float = 1500.0  # size of the forests and dry areas
-    snow_line: float = 900.0
-    tree_line: float = 700.0  # no tree above it
+    snow_line: float = 2400.0
+    tree_line: float = 1800.0  # no tree above it
     climate: float = 4000.0  # size of the warm and cold regions (deserts, taiga, tundra)
     river_size: float = 2500.0  # size of the network of rivers (0: none)
     dirt_depth: float = 0.6
@@ -871,7 +871,7 @@ class VoxelWorld:
 
     # ── Rendering ──
 
-    def render(self, sky, cam: np.ndarray, width: int, height: int, *, haze: float = 3000.0, light: dict | None = None,
+    def render(self, sky, cam: np.ndarray, width: int, height: int, *, haze: float = 6000.0, light: dict | None = None,
                jitter: tuple | None = None, gi: bool | None = None) -> tuple:
         """`(r, g, b, cell, distance)`: radiance planes, to tone-map with `sky.tonemap`, the voxel seen by each pixel
         (`x | y << 10 | z << 20`, -1 for the sky) and its distance (m). `sky`: a `SkyRenderer` (sun, sky light);
@@ -890,8 +890,8 @@ class VoxelWorld:
         # Cross-fade with the coarser world around (as the finer one) or the finer one inside (as the coarser one)
         prm[83], prm[84], prm[85] = getattr(self, "band", 0.0), getattr(self, "dither_frame", 0), getattr(self, "hole_band", 0.0)
         # Aerial perspective: the tint of the distance and the scale height of the haze (m)
-        prm[103:106] = getattr(self, "aerial", (0.86, 0.93, 1.12))
-        prm[106] = getattr(self, "haze_height", 1400.0)
+        prm[103:106] = getattr(self, "aerial", (0.68, 0.78, 1.0))  # (a little darker than the sky: layered ranges)
+        prm[106] = getattr(self, "haze_height", 1100.0)
         # The world's corner in the land (voxels; + 2^21: positive): textures drawn in the land's coordinates
         o_ = self._origin_vox()
         prm[100:103] = (float(o_[0] + 2097152), float(o_[1] + 2097152), float(round(self.config.floor / self.config.voxel) + 2097152))
@@ -917,6 +917,9 @@ class VoxelWorld:
         prm[44:48] = (*far[2], self.sea_local + self.tide)
         prm[87], prm[88] = far[3], self._far_top
         prm[89:92], prm[92], prm[93], prm[94] = far[1], self.FINE_CELLS, self.FINE_CELLS, self.FAR_CELLS
+        # The vast map (rows after the coarse one): the great ranges up to 30 km away
+        prm[107:110], prm[110], prm[111] = self._far_vast, self.FINE_CELLS + self.FAR_CELLS, self.VAST_CELLS
+        prm[112] = self.config.floor  # (the world's floor in the land: altitudes for the strata)
         if not self.far_enabled:
             prm[46] = 0.0
         fp = getattr(self, "sea_footprint", None)
@@ -978,6 +981,7 @@ class VoxelWorld:
 
     FAR_CELLS, FAR_CELL = 2048, 6.0  # beyond the voxels: a height field of 12 km at 6 m
     FINE_CELLS, FINE_CELL = 1024, 2.0  # and of 2 km at 2 m near
+    VAST_CELLS, VAST_CELL = 1024, 64.0  # and of 65 km at 64 m: the great ranges on the horizon
 
     def _far_map(self, centre, n: int, cell: float) -> tuple:
         """Heights (m above the floor) and biomes of `n` × `n` cells of `cell` m around `centre` (land, m), with woods."""
@@ -1028,8 +1032,8 @@ class VoxelWorld:
 
     def far_terrain(self):
         """`(maps, fine, (x0, y0, cell), offset)`: the landscape around the voxel world, from the same noise, so that it
-        goes on without an edge: a fine map of 2 km at 2 m near and a coarse one of 12 km at 6 m to the horizon, in one
-        array (`maps[..., 0]` heights in m above the floor they were made with, `offset` m below this world's frame;
+        goes on without an edge: a fine map of 2 km at 2 m near, a coarse one of 12 km at 6 m and a vast one of 65 km
+        at 64 m (its corner: `_far_vast`) to the horizon, in one array (`maps[..., 0]` heights in m above the floor they were made with, `offset` m below this world's frame;
         `[..., 1]` biomes); `fine`: its corner (x0, y0, cell) in this frame. Made in the coordinates of the land and kept
         while the world moves through it (made again when it nears the edge of the fine map)."""
         cfg = self.config
@@ -1039,11 +1043,15 @@ class VoxelWorld:
         if far is None or np.abs(centre - far[3]).max() > self.FINE_CELLS * self.FINE_CELL / 4:
             hc, bc, cc = self._far_map(centre, n, cell)
             hf_, bf, cf = self._far_map(centre, self.FINE_CELLS, self.FINE_CELL)
-            both = np.zeros((self.FINE_CELLS + n, max(n, self.FINE_CELLS), 2), np.float32)
+            hv, bv, cv = self._far_map(centre, self.VAST_CELLS, self.VAST_CELL)
+            nv = self.VAST_CELLS
+            both = np.zeros((self.FINE_CELLS + n + nv, max(n, self.FINE_CELLS, nv), 2), np.float32)
             both[: self.FINE_CELLS, : self.FINE_CELLS] = np.stack([hf_, bf], -1)
-            both[self.FINE_CELLS :, :n] = np.stack([hc, bc], -1)
-            self._far_land = far = (upload_f32(both, device=self.device), (cc, cf), cfg.floor, centre, float(max(hc.max(), hf_.max())))
-        arr, (cc, cf), floor, _, top = far
+            both[self.FINE_CELLS : self.FINE_CELLS + n, :n] = np.stack([hc, bc], -1)
+            both[self.FINE_CELLS + n :, :nv] = np.stack([hv, bv], -1)
+            self._far_land = far = (upload_f32(both, device=self.device), (cc, cf, cv), cfg.floor, centre, float(max(hc.max(), hf_.max(), hv.max())))
+        arr, (cc, cf, cv), floor, _, top = far
+        self._far_vast = (cv[0] - cfg.origin[0], cv[1] - cfg.origin[1], self.VAST_CELL)
         self._far_top = top + floor - cfg.floor
         self._far_fine = (cf[0] - cfg.origin[0], cf[1] - cfg.origin[1], self.FINE_CELL)
         return arr, self._far_fine, (cc[0] - cfg.origin[0], cc[1] - cfg.origin[1], cell), floor - cfg.floor

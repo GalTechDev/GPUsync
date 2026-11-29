@@ -32,9 +32,9 @@ class VoxelLandscape:
         n = (np.array([cfg.nx, cfg.ny]) * extent // scale) // 8 * 8
         ring_size = n * vs
         origin = (np.array(cfg.origin) + (size - ring_size) / 2.0) // (8 * vs) * (8 * vs)
-        # Tall enough for the mountains around (2.2 km at 40 cm: no summit cut flat at its top), streamed up and down
+        # Tall enough for the mountains around (3.2 km at 40 cm above its floor, which follows the player up and down: no summit cut flat at its top), streamed up and down
         # with the detailed world; the far relief answers above it
-        nz = max(int(np.ceil(cfg.nz * cfg.voxel / vs / 8)) * 8, int(np.ceil(2200.0 / vs / 8)) * 8 if scale >= 4 else 8)
+        nz = max(int(np.ceil(cfg.nz * cfg.voxel / vs / 8)) * 8, int(np.ceil(3200.0 / vs / 8)) * 8 if scale >= 4 else 8)
         from dataclasses import replace
 
         # Simple trees (drawn by the fill kernel): from 50 m away, at 40 cm, grown branches would not show
@@ -93,7 +93,7 @@ class VoxelLandscape:
             self._far_h, self._far_key = far[0].numpy()[..., 0], key
         # The fine map near (rows from 0), the coarse one beyond (rows after it)
         nf, nc = ring.FINE_CELLS, ring.FAR_CELLS
-        for (x0, y0, cell), row, side in ((far[1], 0, nf), (far[2], nf, nc)):
+        for (x0, y0, cell), row, side in ((far[1], 0, nf), (far[2], nf, nc), (ring._far_vast, nf + nc, ring.VAST_CELLS)):
             i, j = int(math.floor((rx - x0) / cell)), int(math.floor((ry - y0) / cell))
             if 0 <= i < side and 0 <= j < side:
                 return float(self._far_h[row + j, i]) + far[3] - self.shift[2]

@@ -1294,8 +1294,8 @@ def vox_render(
         lv_n = prm[94]
         tm = 0.0
         prev = tm
-        for fit in range(256):
-            if tm > 14000.0:
+        for fit in range(512):
+            if tm > 60000.0:
                 break
             fqx = prm[64] + vdx * tm
             fqy = prm[65] + vdy * tm
@@ -1326,6 +1326,16 @@ def vox_render(
                     lv_n = prm[93]
             ffu = (fqx - lv_x0) / fcs - 0.5
             ffv = (fqy - lv_y0) / fcs - 0.5
+            # Beyond the coarse map (and over its last 64 cells, more and more, by the dither): the vast one
+            fce = gs.min(gs.min(ffu, ffv), gs.min(lv_n - 1.0 - ffu, lv_n - 1.0 - ffv))
+            if prm[109] > 0.0 and lv_off != 0 and dith >= fce / 64.0:
+                lv_x0 = prm[107]
+                lv_y0 = prm[108]
+                fcs = prm[109]
+                lv_off = int(prm[110])
+                lv_n = prm[111]
+                ffu = (fqx - lv_x0) / fcs - 0.5
+                ffv = (fqy - lv_y0) / fcs - 0.5
             if ffu < 0.0 or ffv < 0.0 or ffu >= lv_n - 1.0 or ffv >= lv_n - 1.0:
                 break
             fiu = int(ffu)
@@ -1433,19 +1443,32 @@ def vox_render(
             # where it is too steep to hold
             # (as steep as the cliffs of the voxels: 60 degrees; in the woods, between the crowns, the dark floor)
             # (the edge of the rock ragged: its threshold varies in patches)
+            # Altitude in the land (m) of this point: strata of the rock and how steep the snow holds depend on it
+            falt = hf + prm[112]
             if canopy == 0 and fnz < 0.5 + 0.25 * (fvar - 1.0):
-                fr = 0.33
-                fg = 0.32
-                fb = 0.31
+                # Bare rock in strata of some 60 m, warm grey to ochre and rose, the bands a little wavy
+                fst = falt / 60.0 + gs.sin(fqx * 0.0021 + fqy * 0.0017) * 1.3
+                fsb = fst - gs.floor(fst)
+                fband = 0.5 + 0.5 * gs.sin(gs.floor(fst) * 2.39)
+                fr = 0.30 + 0.10 * fband + 0.03 * fsb
+                fg = 0.28 + 0.05 * fband + 0.02 * fsb
+                fb = 0.27 - 0.02 * fband
+                # Gullies: darker streaks down the faces (where the slope turns across)
+                fr = fr * (0.82 + 0.18 * gs.abs(gs.sin(fqx * 0.031 + fqy * 0.027 + falt * 0.004)))
+                fg = fg * (0.82 + 0.18 * gs.abs(gs.sin(fqx * 0.031 + fqy * 0.027 + falt * 0.004)))
+                fb = fb * (0.85 + 0.15 * gs.abs(gs.sin(fqx * 0.031 + fqy * 0.027 + falt * 0.004)))
             elif canopy == 0 and (bio == 1 or bio == 5) and fnz < 0.85:
                 # (between the crowns, where the forest thins out: undergrowth)
                 fr = 0.055
                 fg = 0.105
                 fb = 0.04
-            if hf > prm[80] and fnz > 0.55:
+            # Snow: from the snow line up (ragged), holding on steeper faces the higher it lies (on ledges of the cliffs
+            # high up), in streaks down the gullies
+            fsn = (falt - prm[80] - prm[112]) / 900.0
+            if hf > prm[80] - 120.0 * (fvar - 0.8) * 5.0 and fnz > 0.55 - gs.min(gs.max(fsn, 0.0), 1.0) * 0.3 - 0.08 * gs.sin(fqx * 0.05 + fqy * 0.043):
                 fr = 0.80
-                fg = 0.82
-                fb = 0.86
+                fg = 0.83
+                fb = 0.88
                 canopy = 0
             if canopy != 0:
                 # Crowns: dark greens, needles darker, some lit and some in shade (autumn colours too)

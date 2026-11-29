@@ -41,12 +41,12 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
     y = prm[17] + (float(j) + 0.5) * step
     k10 = prm[19]
     # Fields, in this order: 0-1 warp of the domain, then 2 continents, 3 hills (eroded), 4 mountains (ridged,
-    # eroded), 5 where the ranges rise, 6 moisture, 7 temperature, 8 rivers, 9 dunes
-    val = gs.local(gs.f32, 10)
+    # eroded), 5 where the ranges rise, 6 moisture, 7 temperature, 8 rivers, 9 dunes, 10 spires (ridged, sharp)
+    val = gs.local(gs.f32, 11)
     corner = gs.local(gs.f32, 4)
     climate = prm[21] if prm[21] > 0.0 else prm[9]
     rivsz = prm[20] if prm[20] > 0.0 else prm[9]
-    for f in range(10):
+    for f in range(11):
         scale = prm[8]
         octaves = 2
         if f < 2:
@@ -73,6 +73,9 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
         elif f == 9:
             scale = 70.0 * k10
             octaves = 3
+        elif f == 10:
+            scale = (prm[24] if prm[24] > 0.0 else prm[8] * 4.0) * 0.22
+            octaves = 4
         px = x
         py = y
         if f >= 2:
@@ -109,7 +112,12 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
                 kb = corner[2] - corner[0]
                 kc = corner[0] - corner[1] - corner[2] + corner[3]
                 n = corner[0] + ka * su + kb * sv + kc * su * sv
-                if f == 3 or f == 4:
+                if f == 10:
+                    # Spires: ridged, sharpened (thin crests and needles)
+                    n = 1.0 - gs.abs(n * 2.0 - 1.0)
+                    n = n * n * n
+                    acc += amp * n
+                elif f == 3 or f == 4:
                     # Erosion-like: an octave counts less where the slope so far is steep
                     gdx += amp * du * (ka + kc * sv)
                     gdy += amp * dv * (kb + kc * su)
@@ -121,7 +129,7 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
                 else:
                     acc += amp * n
                 norm += amp
-                amp *= 0.5 if f != 4 else 0.47
+                amp *= 0.5 if f != 4 else 0.45
                 freq *= 2.03
         val[f] = acc / norm
     sea = prm[4]
@@ -131,11 +139,14 @@ def vox_columns(tpl: gs.f32["ny", "nx"], prm: gs.f32["c32"]) -> (gs.f32["ny", "n
     land = land * land * (3.0 - 2.0 * land)
     base = sea - 70.0 * k10 * gs.max(-cont, 0.0) + (prm[5] - sea) * land + gs.max(cont, 0.0) * prm[6] * 0.8
     hills = (val[3] - 0.45) * 2.0 * prm[6] * (0.35 + 0.65 * land)
-    ranges = gs.min(gs.max((val[5] - 0.43) * 3.4, 0.0), 1.0) * gs.min(gs.max(cont * 3.0, 0.0), 1.0)
+    ranges = gs.min(gs.max((val[5] - 0.48) * 3.4, 0.0), 1.0) * gs.min(gs.max(cont * 3.0, 0.0), 1.0)
     ranges = ranges * ranges * (3.0 - 2.0 * ranges)
-    # Peaks: the ridged field sharpened (high summits, long slopes below them)
+    # Peaks: the ridged field sharpened (high summits, long slopes below them), crowned by spires and sharp crests
+    # where it is already high (the jagged tops of great ranges)
     peak = val[4] * val[4] * 1.6
-    height = base + hills + peak * prm[7] * ranges
+    crown = gs.min(gs.max((peak - 0.35) / 0.5, 0.0), 1.0)
+    spire = val[10] * crown * crown * 0.3
+    height = base + hills + (peak + spire) * prm[7] * ranges
     # Climate: cooler up high
     temp = gs.min(gs.max((val[7] - 0.5) * 2.6 + 0.5, 0.0), 1.0) - gs.max(height - sea, 0.0) / gs.max(prm[11] - sea, 1.0) * 0.22
     moisture = gs.min(gs.max((val[6] - 0.5) * 2.6 + 0.5, 0.0), 1.0)

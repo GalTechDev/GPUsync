@@ -237,7 +237,7 @@ class VoxelWater:
 
     # ── Rendering ──
 
-    def render(self, image, dist, sky, cam: np.ndarray, light: dict | None = None, *, haze: float = 3000.0) -> tuple:
+    def render(self, image, dist, sky, cam: np.ndarray, light: dict | None = None, *, haze: float = 6000.0) -> tuple:
         """`(r, g, b, distance)`: the image of the terrain with the water and its spray over it."""
         dev = self.device
         r, g, b = image
@@ -273,5 +273,8 @@ class VoxelWater:
                 self._no_ls = upload_f32(np.ones((1, 1, 1), np.float32), device=dev)
             ls = self._no_ls
         prm[31] = self.raindrops
+        w_ = self.world
+        prm[39:42] = getattr(w_, "aerial", (0.68, 0.78, 1.0))
+        prm[42] = getattr(w_, "haze_height", 1100.0)
         return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), ls,
                          self.shore(), device=dev)  # fmt: skip
