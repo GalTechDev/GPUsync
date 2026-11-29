@@ -1735,7 +1735,9 @@ def vox_render(
             # (the edge of the rock ragged: its threshold varies in patches)
             # Altitude in the land (m) of this point: strata of the rock and how steep the snow holds depend on it
             falt = hf + prm[112]
-            if canopy == 0 and fnz < 0.5 + 0.25 * (fvar - 1.0):
+            # (as the voxels near: rock showing through in patches from some 40°, the whole face from some 60°)
+            ftan = gs.sqrt(gs.max(1.0 - fnz * fnz, 0.0)) / gs.max(fnz, 1e-3)
+            if canopy == 0 and ftan > 0.85 + 0.9 * gs.min(gs.max((fn3_v[0] - 0.25) * 2.0, 0.0), 1.0):
                 # Bare rock in faint strata of some 35 m, warm grey to ochre, the bands broken by the noise (no stripes
                 # across a whole range)
                 fst = falt / 35.0 + (fn3_v[0] - 0.5) * 2.2

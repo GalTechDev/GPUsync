@@ -338,6 +338,27 @@ def vox_fill_map(
             yb = gs.max(y - 1, 0)
             slope = gs.max(gs.abs(height[y, xa] - height[y, xb]), gs.abs(height[ya, x] - height[yb, x])) * 0.5
             cliff = 1 if slope > 2.0 and kind != 3 and kind != 6 else 0
+            # How steep for what grows (0 up to some 29°, 1 from 45°): flowers and tall grass thin out, and from some
+            # 40° the ground breaks into patches of rock, scree and bare earth, more and more toward the cliffs
+            steepf = gs.min(gs.max((slope - 0.55) / 0.45, 0.0), 1.0)
+            # (the patches from smooth noise of 4 m and 1.5 m: rounded outcrops and tongues of scree, not squares)
+            stv = 0.0
+            for st_o in range(2):
+                scs = (40.0 if st_o == 0 else 15.0) * prm[19]
+                sxf = float(wx) / scs
+                syf = float(wy) / scs
+                six = int(gs.floor(sxf))
+                siy = int(gs.floor(syf))
+                sux = sxf - float(six)
+                suy = syf - float(siy)
+                sux = sux * sux * (3.0 - 2.0 * sux)
+                suy = suy * suy * (3.0 - 2.0 * suy)
+                for st_c in range(4):
+                    sth = gs.u32(six + st_c % 2) * gs.u32(83492791) ^ gs.u32(siy + st_c // 2) * gs.u32(2654435761) ^ gs.u32(int(prm[3]) + 313 + st_o * 17)
+                    sth = (sth ^ (sth >> gs.u32(13))) * gs.u32(1274126177)
+                    stv += (0.65 if st_o == 0 else 0.35) * float((sth >> gs.u32(8)) & gs.u32(1023)) / 1023.0 * (sux if st_c % 2 == 1 else 1.0 - sux) * (suy if st_c // 2 == 1 else 1.0 - suy)
+            stv = gs.min(gs.max((stv - 0.5) * 2.2 + 0.5, 0.0), 1.0)
+            bare = 1 if cliff == 0 and kind != 3 and kind != 6 and kind != 10 and stv < (slope - 0.85) / 0.75 else 0
             # Mountains: a smooth field (value noise of 8 m and 2.4 m) shares the ground between alpine meadow, bare
             # rock, scree and patches of old snow, by altitude; the plants of the meadow use it too
             a4v = 0.0
@@ -360,7 +381,7 @@ def vox_fill_map(
             a4up = (hg - prm[4]) / gs.max(prm[11] - prm[4], 1.0) if kind == 4 else 0.0
             # Meadow where the field is above a threshold rising with the altitude (none from a little below the
             # snow line), scree where it is low, old snow in hollows near the line, rock between
-            a4mead = 1 if kind == 4 and a4v > 0.1 + a4up * a4up * a4up * 0.6 and cliff == 0 else 0
+            a4mead = 1 if kind == 4 and a4v > 0.1 + a4up * a4up * a4up * 0.6 + steepf * 0.3 and cliff == 0 and bare == 0 else 0
             for half in range(2):
                 word = gs.u32(0)
                 for k in range(4):
@@ -391,6 +412,11 @@ def vox_fill_map(
                                 m = 9 if ((wx * 7 + wy * 13) // gs.max(int(4.0 * prm[19]), 1)) % 5 != 0 else 4
                             elif cliff != 0:
                                 m = 3 if ((z + zfl) // gs.max(int(3.0 * prm[19]), 1)) % 4 != 0 else 14
+                            elif bare != 0 and float(z) <= prm[11]:
+                                # A steep slope: rock showing through, scree, bare earth (by patches)
+                                # (rock in the heart of a patch, scree around it, bare earth at its edge)
+                                bthr = gs.max((slope - 0.85) / 0.75, 1e-3)
+                                m = 3 if stv < bthr * 0.55 else (9 if stv < bthr * 0.85 else 2)
                             elif kind == 2:
                                 m = 23
                             elif kind == 3:
@@ -424,7 +450,7 @@ def vox_fill_map(
                             # A coarse world (voxels larger than the plants): its top takes the colour of what covers the
                             # ground near by, from the same fields (meadows of flowers in patches of one colour, clover,
                             # dry grass): the land looks the same from afar as up close
-                            if prm[19] < 0.99 and m == 1 and cliff == 0 and (kind == 0 or kind == 2) and float(top) > prm[4] + 2.0 * prm[19] and float(top) < prm[11] - 12.0 * prm[19]:
+                            if prm[19] < 0.99 and m == 1 and cliff == 0 and bare == 0 and (kind == 0 or kind == 2) and float(top) > prm[4] + 2.0 * prm[19] and float(top) < prm[11] - 12.0 * prm[19]:
                                 cs5 = 50.0 * prm[19]
                                 bx5 = float(wx) / cs5
                                 by5 = float(wy) / cs5
@@ -447,7 +473,7 @@ def vox_fill_map(
                                 gc5 = gc5 ^ (gc5 >> gs.u32(13))
                                 r5 = float((gc5 >> gs.u32(20)) & gs.u32(1023)) / 1023.0
                                 m = 46 if kind == 0 else 31
-                                if kind == 0 and bloom5 > 0.5 and r5 < (bloom5 - 0.5) * 2.6:
+                                if kind == 0 and bloom5 - steepf * 0.6 > 0.5 and r5 < (bloom5 - steepf * 0.6 - 0.5) * 2.6:
                                     m = 34 if hue5 == 4 else 32 + hue5 % 4
                         elif depth <= dirt:
                             m = 2
@@ -676,7 +702,7 @@ def vox_fill_map(
                         gcol = gs.u32(wx) * gs.u32(2246822519) ^ gs.u32(wy) * gs.u32(3266489917) ^ gs.u32(int(prm[3]) * 101)
                         gcol = (gcol ^ (gcol >> gs.u32(15))) * gs.u32(2654435761)
                         gcol = gcol ^ (gcol >> gs.u32(13))
-                        if m == 0 and cliff == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2 or (a4mead != 0 and a4up < 0.82)) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
+                        if m == 0 and cliff == 0 and bare == 0 and (kind == 0 or kind == 1 or kind == 5 or kind == 2 or (a4mead != 0 and a4up < 0.82)) and float(top) > prm[4] + 2.0 * k10 and float(top) < prm[11] - 12.0 * k10:
                             lush = 0.0
                             bloom = 0.0
                             hue = 0
@@ -712,7 +738,7 @@ def vox_fill_map(
                             r3 = float((gcol >> gs.u32(20)) & gs.u32(1023)) / 1023.0
                             # Blades: sparse, taller where lush
                             # Blades: sparse, mostly one voxel over the carpet, the tall ones only where very lush
-                            blade = 0.06 + 0.22 * lush
+                            blade = (0.06 + 0.22 * lush) * (1.0 - 0.7 * steepf)
                             if forest_floor:
                                 blade = blade * 0.4
                             if kind == 4:
@@ -724,6 +750,8 @@ def vox_fill_map(
                                 gh = (1.0 + gs.floor(r2 * r2 * r2 * (1.0 + 4.0 * lush * lush))) * k10
                             # Flowers: in blooming patches (meadows), one colour per patch, a few others mixed in
                             fh = 0.0
+                            # (fewer on a steep slope, none from some 45°)
+                            bloom = bloom - steepf * 0.6
                             if not forest_floor and kind != 2 and bloom > 0.5 and r3 < (bloom - 0.5) * 1.3:
                                 fh = (1.0 + gs.floor(r2 * 2.0)) * k10 + k10
                             # Ferns in forests: clumps
@@ -744,9 +772,9 @@ def vox_fill_map(
                                     m = 31 if kind == 2 else 30
                                 elif dzg <= k10 and kind != 2:
                                     # The carpet: clover over most of the ground, less in forests (litter there)
-                                    carpet = 0.45 + 0.45 * lush
+                                    carpet = (0.45 + 0.45 * lush) * (1.0 - 0.6 * steepf)
                                     if forest_floor:
-                                        carpet = 0.25 + 0.35 * lush
+                                        carpet = (0.25 + 0.35 * lush) * (1.0 - 0.6 * steepf)
                                     if r2 < carpet:
                                         m = 46
                     word = word | (gs.u32(m) << gs.u32(k * 8))

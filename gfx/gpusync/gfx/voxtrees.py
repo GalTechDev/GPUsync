@@ -75,7 +75,7 @@ def _site(rng, height_vox, biome, x: float, y: float, voxel: float, ground: floa
           lo: int = 0) -> tuple:  # fmt: skip
     """The tree of a cell, if any: (species name, scale), or (None, 0) — the same draws whoever asks (the detailed
     world, the coarse ring). `ground`, `tree_line`: heights in one frame (m). Forests thin out over the last 260 m
-    below the tree line, conifers take over and trees grow smaller toward it; none on slopes steeper than about 55°;
+    below the tree line, conifers take over and trees grow smaller toward it; none on slopes steeper than about 50°;
     the biome is read a few metres off the tree (a ragged edge where two meet, not a line)."""
     ny, nx = biome.shape
     jx, jy = rng.normal(0.0, 7.0 / voxel, 2)
@@ -89,7 +89,7 @@ def _site(rng, height_vox, biome, x: float, y: float, voxel: float, ground: floa
     slope = max(abs(float(height_vox[j, i1]) - float(height_vox[j, i0])) / max(i1 - i0, 1),
                 abs(float(height_vox[j1, i]) - float(height_vox[j0, i])) / max(j1 - j0, 1))  # fmt: skip
     alt = min(max((tree_line - ground) / 260.0, 0.0), 1.0)
-    steep = min(max((1.4 - slope) / 0.5, 0.0), 1.0)
+    steep = min(max((1.2 - slope) / 0.45, 0.0), 1.0)
     p = chance.get(kind, 0.0) * alt**0.7 * steep
     u = rng.random()
     high = min(max((ground - (tree_line - 380.0)) / 250.0, 0.0), 1.0)
