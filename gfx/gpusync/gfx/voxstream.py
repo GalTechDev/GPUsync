@@ -71,12 +71,13 @@ def strips(world, sx: int, sy: int, sz: int = 0) -> list:
     bricks of the land on a grid (the same piece serves any move that brings it in), for `make_piece`."""
     bx, by, bz = (int(d) for d in world.dims)
     n = origin_bricks(world) + np.array([sx, sy, sz])
+    # (a move longer than the world brings it all in anew)
     if sx:
-        boxes = [(n[0] + (bx - sx if sx > 0 else 0), n[1], n[2], n[0] + (bx if sx > 0 else -sx), n[1] + by, n[2] + bz)]
+        boxes = [(n[0] + (max(bx - sx, 0) if sx > 0 else 0), n[1], n[2], n[0] + (bx if sx > 0 else min(-sx, bx)), n[1] + by, n[2] + bz)]
     elif sy:
-        boxes = [(n[0], n[1] + (by - sy if sy > 0 else 0), n[2], n[0] + bx, n[1] + (by if sy > 0 else -sy), n[2] + bz)]
+        boxes = [(n[0], n[1] + (max(by - sy, 0) if sy > 0 else 0), n[2], n[0] + bx, n[1] + (by if sy > 0 else min(-sy, by)), n[2] + bz)]
     elif sz:
-        boxes = [(n[0], n[1], n[2] + (bz - sz if sz > 0 else 0), n[0] + bx, n[1] + by, n[2] + (bz if sz > 0 else -sz))]
+        boxes = [(n[0], n[1], n[2] + (max(bz - sz, 0) if sz > 0 else 0), n[0] + bx, n[1] + by, n[2] + (bz if sz > 0 else min(-sz, bz)))]
     else:
         return []
     step = PIECE_V if sz else PIECE
@@ -266,6 +267,11 @@ class Streamer:
         move, dist = moves[0]
         if dist < step:
             return np.zeros(3)
+        if dist > 2.5 * step:
+            # Far from the middle (a jump, a fall from high, a fast flight): the whole way at once along this axis
+            # (beyond the world's size, it all comes in anew), not a chunk a frame for seconds
+            k = int(dist // step)
+            move = tuple(int(m * k) for m in move)
         keys = strips(w, *move)
         offset = w.shift(*move, pieces={k: self.ready[k] for k in keys if k in self.ready})
         # Pieces used are in the world now; those of the land still to come are kept (a move along another axis)

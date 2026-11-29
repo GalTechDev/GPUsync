@@ -73,3 +73,31 @@ def test_world_moved_up_is_the_land_there():
     w.shift(0, 0, -32)
     blk = w.probe((int(3.5 / 0.1), int(3.5 / 0.1), int(gz / 0.1)), (12, 12, 12))
     assert (blk == MI["brick"]).sum() == 8 * 8 * 8
+
+
+def test_a_long_jump_is_caught_up_at_once():
+    """A player far from the middle (a jump of 300 m): the world moves the whole way in one move per axis, and is the
+    land there; an edit left behind is kept and comes back."""
+    cfg = VoxelConfig(nx=256, ny=256, nz=384, trees=False)
+    w = VoxelWorld(cfg)
+    home = w.config.origin
+    gz = w.height(4.0, 4.0)
+    w.edit((4.0, 4.0, gz + 0.5), (0.4, 0.4, 0.4), MI["brick"], shape="box")
+    st = Streamer(w)
+    st.vertical = False
+    pos = np.array([12.8 + 300.0, 12.8 - 120.0, 0.0])
+    for _ in range(4):
+        pos -= st.follow(pos, prefetch=False)
+    assert st.moves == 2 and (abs(pos[:2] - 12.8) < 6.4).all()
+    fresh = VoxelWorld(replace(cfg, origin=w.config.origin))
+    assert (w.probe((0, 0, 0), (384, 256, 256)) == fresh.probe((0, 0, 0), (384, 256, 256))).mean() > 0.9999
+    assert w.stash
+    pos -= np.array([300.0, -120.0, 0.0])
+    for _ in range(4):
+        pos -= st.follow(pos, prefetch=False)
+    # Back near home (within a chunk: the moves are whole chunks), the edit where it was in the land
+    back = np.array(w.config.origin) - np.array(home)
+    assert (abs(back) <= 6.4 + 1e-6).all()
+    c = ((np.array([3.5, 3.5]) - back) / 0.1).round().astype(int)
+    blk = w.probe((int(c[0]), int(c[1]), int(gz / 0.1)), (12, 12, 12))
+    assert (blk == MI["brick"]).sum() == 8 * 8 * 8
