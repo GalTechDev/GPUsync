@@ -95,7 +95,7 @@ MATERIALS += [
     Material("bush leaves", (0.05, 0.12, 0.04), texture=(0.4, 0.45), density=200.0, hardness=0.1, span=10, burns="burning leaves"),
     # Trees (voxtrees.py): barks and foliage by species
     Material("beech bark", (0.30, 0.29, 0.27), texture=(0.3, 0.25), density=700.0, hardness=0.8, span=60, burns="burning wood", ashes="charcoal"),
-    Material("birch bark", (0.62, 0.60, 0.55), texture=(0.12, 0.7), density=650.0, hardness=0.7, span=50, burns="burning wood", ashes="charcoal"),
+    Material("birch bark", (0.66, 0.64, 0.60), texture=(0.35, 0.7), density=650.0, hardness=0.7, span=50, burns="burning wood", ashes="charcoal"),
     Material("pine bark", (0.20, 0.11, 0.07), texture=(0.2, 0.4), density=550.0, hardness=0.7, span=60, burns="burning wood", ashes="charcoal"),
     Material("dead wood", (0.24, 0.22, 0.20), texture=(0.25, 0.3), density=450.0, hardness=0.5, span=40, burns="burning wood", ashes="charcoal"),
     Material("beech leaves", (0.08, 0.17, 0.04), texture=(0.5, 0.4), density=200.0, hardness=0.1, span=45, burns="burning leaves"),

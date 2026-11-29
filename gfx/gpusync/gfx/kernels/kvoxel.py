@@ -1049,6 +1049,11 @@ def vox_render(
                 wpz = wpz * 3.0
                 wpx = wpx * 0.5
                 wpy = wpy * 0.5
+            # Birch bark: dark marks drawn out around the trunk (long across, thin up and down)
+            if hit_m == 39:
+                wpz = wpz * 2.2
+                wpx = wpx * 0.35
+                wpy = wpy * 0.35
             tex = 0.0
             tamp = 0.62
             for to in range(2):
@@ -1074,6 +1079,11 @@ def vox_render(
                 wpz = wpz * 2.7 + 1.7
                 tamp = tamp * 0.38
             tex = (tex / 0.855 - 0.5) * 2.0 * palette[hit_m, 7]
+            if hit_m == 39:
+                # White bark, a little variation, and dark marks where the noise is low: the same pattern near and
+                # far (a random shade per voxel read as blotches near, as stripes far)
+                tn = tex / gs.max(palette[hit_m, 7], 1e-3)
+                tex = tn * 0.12 - (0.78 if tn < -0.42 else 0.0)
             # Lighter and darker, and a little warmer where lighter (dry) and cooler where darker (damp)
             alb_r = alb_r * (1.0 + tex * 1.1)
             alb_g = alb_g * (1.0 + tex)
