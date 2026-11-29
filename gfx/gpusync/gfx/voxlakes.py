@@ -128,7 +128,7 @@ def dig(cfg, height: np.ndarray, corner, cell: float, biome: np.ndarray | None =
         # and where the land falls away, a moraine holding the water (sloping down outward)
         out = np.maximum(rr - 1.0, 0.0) * r
         bank = level + 0.4 + out * 0.55
-        moraine = level + 0.6 - out * 0.9
+        moraine = level + 0.6 - np.maximum(out - max(8.0, 1.5 * cell), 0.0) * 0.9  # (its crest a few metres wide)
         outside = np.minimum(np.maximum(sub, moraine), bank)
         new = np.where(inside, np.full_like(sub, level) if flat else np.minimum(sub, bed), outside)
         height[j0:j1, i0:i1] = new

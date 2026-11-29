@@ -20,8 +20,10 @@ def test_lakes_are_the_same_wherever_asked_and_lie_flat():
     h = np.full((n, n), level - 30.0)  # land falling away everywhere: a moraine must hold it
     bm = np.zeros((n, n), np.int32)
     voxlakes.dig(cfg, h, corner, cell, bm, None, flat=True)
-    lake = bm == voxlakes.BIOME
+    yy, xx = np.mgrid[0:n, 0:n]
+    near = np.hypot(corner[0] + (xx + 0.5) * cell - cx, corner[1] + (yy + 0.5) * cell - cy) < r * 1.7  # (this lake, not another)
+    lake = (bm == voxlakes.BIOME) & near
     assert lake.sum() > 100 and np.allclose(h[lake], level)
     ring = np.zeros_like(lake)
     ring[1:-1, 1:-1] = ~lake[1:-1, 1:-1] & (lake[:-2, 1:-1] | lake[2:, 1:-1] | lake[1:-1, :-2] | lake[1:-1, 2:])
-    assert (h[ring] >= level).all()
+    assert (h[ring & near] >= level).all()
