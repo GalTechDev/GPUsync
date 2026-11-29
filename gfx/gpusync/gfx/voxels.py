@@ -988,8 +988,15 @@ class VoxelWorld:
         share = np.select([bm == 1, bm == 5, bm == 0, bm == 2, bm == 4, bm == 8], [0.85, 0.75, 0.12, 0.08, 0.15, 0.04], 0.0)
         wood = (r1 < share) & (h > cfg.sea_level - cfg.floor + 0.5) & (h < cfg.tree_line - cfg.floor)
         tall = np.where(np.isin(bm, (5, 4, 8)), 9.0, 7.0)
-        h = np.where(wood, h + tall * (0.6 + 0.6 * r2), h)
-        bm = np.where(wood, bm + 16, bm)
+        # The canopy smoothed over its neighbours: crowns are wider than a cell (no pits of ten metres between two
+        # cells of trees, no spikes); a cell is under the leaves where the smoothed canopy is high enough
+        lift = np.where(wood, tall * (0.6 + 0.6 * r2), 0.0)
+        for _ in range(2 if cell < 4.0 else 1):
+            p_ = np.pad(lift, 1, mode="edge")
+            lift = sum(p_[1 + dy : 1 + dy + n, 1 + dx : 1 + dx + n] for dy in (-1, 0, 1) for dx in (-1, 0, 1)) / 9.0
+        cover = lift > 0.35 * tall
+        h = h + np.where(cover, lift, lift * 0.5)
+        bm = np.where(cover, bm + 16, bm)
         return h, bm, (prm[16] * vs, prm[17] * vs)
 
     def far_terrain(self):
