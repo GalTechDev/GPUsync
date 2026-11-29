@@ -889,6 +889,9 @@ class VoxelWorld:
         prm[82] = 0.0 if getattr(self, "sea_plane", True) else 1.0
         # Cross-fade with the coarser world around (as the finer one) or the finer one inside (as the coarser one)
         prm[83], prm[84], prm[85] = getattr(self, "band", 0.0), getattr(self, "dither_frame", 0), getattr(self, "hole_band", 0.0)
+        # Aerial perspective: the tint of the distance and the scale height of the haze (m)
+        prm[103:106] = getattr(self, "aerial", (0.86, 0.93, 1.12))
+        prm[106] = getattr(self, "haze_height", 1400.0)
         # The world's corner in the land (voxels; + 2^21: positive): textures drawn in the land's coordinates
         o_ = self._origin_vox()
         prm[100:103] = (float(o_[0] + 2097152), float(o_[1] + 2097152), float(round(self.config.floor / self.config.voxel) + 2097152))

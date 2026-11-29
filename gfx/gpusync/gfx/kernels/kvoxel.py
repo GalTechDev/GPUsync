@@ -1261,10 +1261,18 @@ def vox_render(
         col_r += gloss * sky_r
         col_g += gloss * sky_g
         col_b += gloss * sky_b
-        fade = gs.exp(-hit_t * vs / prm[16])
-        out_r = col_r * fade + sky_r * (1.0 - fade)
-        out_g = col_g * fade + sky_g * (1.0 - fade)
-        out_b = col_b * fade + sky_b * (1.0 - fade)
+        # Aerial perspective: the haze thins with the height (scale `prm[106]` m above the sea): far summits stand
+        # out clear above hazy valleys; what it fades to, the sky tinted by `prm[103:106]` (blue-violet distances)
+        ap_h0 = gs.max(prm[66] - prm[47], 0.0)
+        ap_h1 = gs.max((prm[66] + vdz * hit_t * vs) - prm[47], 0.0)
+        ap_e0 = gs.exp(-ap_h0 / prm[106])
+        ap_avg = ap_e0
+        if gs.abs(ap_h1 - ap_h0) > 1.0:
+            ap_avg = prm[106] * (ap_e0 - gs.exp(-ap_h1 / prm[106])) / (ap_h1 - ap_h0)
+        fade = gs.exp(-hit_t * vs * ap_avg / prm[16])
+        out_r = col_r * fade + sky_r * prm[103] * (1.0 - fade)
+        out_g = col_g * fade + sky_g * prm[104] * (1.0 - fade)
+        out_b = col_b * fade + sky_b * prm[105] * (1.0 - fade)
         if gi_on:
             ao_gi = 1.0 - 0.06 * float(occ)
             mod_r = alb_r * ao_gi * fade
@@ -1466,10 +1474,18 @@ def vox_render(
                 fcol_r = (0.004 * deep + (0.46 * deep * 0.7 - 0.004 * deep) * gs.exp(-0.42 * wd)) * (1.0 - fre) + sky_r * fre
                 fcol_g = (0.022 * deep + (0.40 * deep * 0.7 - 0.022 * deep) * gs.exp(-0.10 * wd)) * (1.0 - fre) + sky_g * fre
                 fcol_b = (0.030 * deep + (0.29 * deep * 0.7 - 0.030 * deep) * gs.exp(-0.075 * wd)) * (1.0 - fre) + sky_b * fre
-            ffade = gs.exp(-tm / prm[16])
-            out_r = fcol_r * ffade + sky_r * (1.0 - ffade)
-            out_g = fcol_g * ffade + sky_g * (1.0 - ffade)
-            out_b = fcol_b * ffade + sky_b * (1.0 - ffade)
+            # Aerial perspective: the haze thins with the height (scale `prm[106]` m above the sea): far summits stand
+            # out clear above hazy valleys; what it fades to, the sky tinted by `prm[103:106]` (blue-violet distances)
+            apf_h0 = gs.max(prm[66] - prm[47], 0.0)
+            apf_h1 = gs.max((prm[66] + vdz * tm) - prm[47], 0.0)
+            apf_e0 = gs.exp(-apf_h0 / prm[106])
+            apf_avg = apf_e0
+            if gs.abs(apf_h1 - apf_h0) > 1.0:
+                apf_avg = prm[106] * (apf_e0 - gs.exp(-apf_h1 / prm[106])) / (apf_h1 - apf_h0)
+            ffade = gs.exp(-tm * apf_avg / prm[16])
+            out_r = fcol_r * ffade + sky_r * prm[103] * (1.0 - ffade)
+            out_g = fcol_g * ffade + sky_g * prm[104] * (1.0 - ffade)
+            out_b = fcol_b * ffade + sky_b * prm[105] * (1.0 - ffade)
     # Sea of a world without a water layer (the coarse ring around the detailed world): the plane at sea level, before
     # what the ray hit, outside the footprint `prm[55:59]` (x0, y0, x1, y1 in m) that has water of its own
     sea_hit = 0
@@ -1501,10 +1517,18 @@ def vox_render(
             sea_r = (bot_r * tr_r + 0.004 * deep * (1.0 - tr_r)) * (1.0 - fre) + sky_r * fre
             sea_g = (bot_g * tr_g + 0.022 * deep * (1.0 - tr_g)) * (1.0 - fre) + sky_g * fre
             sea_b = (bot_b * tr_b + 0.030 * deep * (1.0 - tr_b)) * (1.0 - fre) + sky_b * fre
-            sfade = gs.exp(-ts / prm[16])
-            out_r = sea_r * sfade + sky_r * (1.0 - sfade)
-            out_g = sea_g * sfade + sky_g * (1.0 - sfade)
-            out_b = sea_b * sfade + sky_b * (1.0 - sfade)
+            # Aerial perspective: the haze thins with the height (scale `prm[106]` m above the sea): far summits stand
+            # out clear above hazy valleys; what it fades to, the sky tinted by `prm[103:106]` (blue-violet distances)
+            aps_h0 = gs.max(prm[66] - prm[47], 0.0)
+            aps_h1 = gs.max(prm[47] - prm[47], 0.0)
+            aps_e0 = gs.exp(-aps_h0 / prm[106])
+            aps_avg = aps_e0
+            if gs.abs(aps_h1 - aps_h0) > 1.0:
+                aps_avg = prm[106] * (aps_e0 - gs.exp(-aps_h1 / prm[106])) / (aps_h1 - aps_h0)
+            sfade = gs.exp(-ts * aps_avg / prm[16])
+            out_r = sea_r * sfade + sky_r * prm[103] * (1.0 - sfade)
+            out_g = sea_g * sfade + sky_g * prm[104] * (1.0 - sfade)
+            out_b = sea_b * sfade + sky_b * prm[105] * (1.0 - sfade)
             far_hit = 1
             far_d = ts
             hit_cell = -1
