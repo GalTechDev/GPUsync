@@ -144,6 +144,8 @@ MATERIALS += [Material("ghost", (0.40, 0.44, 0.50), emission=0.0, density=1.0, h
 MATERIALS += [
     Material("glowshroom", (0.10, 0.45, 0.40), emission=0.5, density=300.0, hardness=0.05, span=6),
     Material("crystal", (0.45, 0.30, 0.75), emission=0.4, density=2600.0, hardness=1.2, span=20, transparent=False),
+    # (animals added later: after the underground, whose numbers are fixed)
+    Material("wolf fur", (0.10, 0.095, 0.09), density=1000.0, hardness=0.3, span=10),
 ]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
 from .kernels.kvoxgen import CRYSTAL as _CRYSTAL, GLOWSHROOM as _GLOWSHROOM  # noqa: E402

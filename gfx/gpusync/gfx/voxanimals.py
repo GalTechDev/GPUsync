@@ -57,21 +57,25 @@ SPECIES = [
     Species("goat", (10, 5, 6), (5, 1), (3, 3, 3), 2, "goat coat", "goat coat", "goat coat", "goat coat", 0.8, 4.0, 8.0, (2, 5), True, "horns tail"),
     Species("camel", (16, 7, 7), (12, 2), (4, 3, 3), 7, "camel coat", "camel coat", "camel coat", "camel coat", 1.0, 3.0, 0.0, (1, 3), True, "hump tail"),
     Species("bear", (16, 9, 9), (5, 3), (5, 5, 5), 0, "bear fur", "bear fur", "bear fur", "bear fur", 0.9, 4.0, 8.0, (1, 1), False, "snout"),
+    Species("wolf", (10, 4, 5), (5, 1), (3, 3, 3), 1, "wolf fur", "pale fur", "wolf fur", "wolf fur", 1.1, 6.5, 12.0, (2, 4), False, "snout tail"),
 ]
 SPECIES_INDEX = {s.name: i for i, s in enumerate(SPECIES)}
+
+# Who hunts the player at night (`Animals.night`): damage of a bite, how far it smells the player (m)
+HUNTERS = {"wolf": (2.0, 22.0), "bear": (4.0, 14.0)}
 
 # Biomes of the world (0 plain, 1 forest, 2 dry, 3 shore, 4 mountain, 5 taiga, 6 river, 7 desert, 8 tundra): who
 # lives there, and how often
 BIOME_FAUNA = {
     0: {"sheep": 3, "cow": 3, "horse": 2, "pig": 1, "chicken": 1, "rabbit": 3, "fox": 1, "deer": 1},
-    1: {"deer": 3, "rabbit": 2, "fox": 2, "pig": 1, "bear": 1},
+    1: {"deer": 3, "rabbit": 2, "fox": 2, "pig": 1, "bear": 1, "wolf": 1},
     2: {"goat": 2, "horse": 2, "rabbit": 2, "sheep": 2, "chicken": 1},
     3: {"rabbit": 1, "chicken": 1, "sheep": 1},
-    4: {"goat": 4, "sheep": 1, "deer": 1},
-    5: {"reindeer": 3, "fox": 2, "rabbit": 1, "bear": 1},
+    4: {"goat": 4, "sheep": 1, "deer": 1, "wolf": 1},
+    5: {"reindeer": 3, "fox": 2, "rabbit": 1, "bear": 1, "wolf": 2},
     6: {"deer": 1, "cow": 1, "rabbit": 1},
     7: {"camel": 3, "goat": 1},
-    8: {"reindeer": 3, "arctic fox": 2},
+    8: {"reindeer": 3, "arctic fox": 2, "wolf": 1},
 }
 
 # What animals stand on: the solid voxels but foliage (they walk under and through it) and bark is a wall
@@ -130,7 +134,7 @@ def _models(sp: Species, rng: np.random.Generator) -> tuple:
     if "mane" in sp.extra and n:
         head[1 : n + hh, hw // 2, 0] = MI["mane"]
     if "snout" in sp.extra and hl >= 3:
-        head[n : n + max(hh // 2, 1), max(hw // 2 - 1, 0) : hw // 2 + 1, hl - 1] = MI["snout" if sp.name != "fox" else "mane"]
+        head[n : n + max(hh // 2, 1), max(hw // 2 - 1, 0) : hw // 2 + 1, hl - 1] = MI["snout" if sp.name not in ("fox", "arctic fox", "wolf") else "mane"]
     if sp.name == "chicken":
         head[n, :, hl - 1] = MI["beak"]
     if hw >= 3 and hl >= 3:
@@ -217,6 +221,8 @@ class Animals:
         self._bodies: dict = {}  # body model → its voxels
         self._spawn_clock = 0.0
         self.time_scale = 1.0  # game seconds per second (the day's pace: wool grows back in game time)
+        self.night = False  # the hunters hunt (set by the game: at night, in survival)
+        self.bites = 0.0  # damage dealt to the player since the game last took it
 
     # ── Models ──
 
@@ -427,7 +433,17 @@ class Animals:
             sp = SPECIES[a.species]
             a.timer -= dt
             dp = math.hypot(a.pos[0] - eye[0], a.pos[1] - eye[1])
-            if sp.flee > 0.0 and dp < sp.flee:
+            hunt = HUNTERS.get(sp.name)
+            if hunt is not None and self.night and dp < hunt[1] and abs(eye[2] - 1.6 - a.pos[2]) < 3.0:
+                # At night the hunters come for the player, and bite within reach (once a second)
+                a.state = "chase"
+                a.heading = math.atan2(eye[1] - a.pos[1], eye[0] - a.pos[0])
+                a.timer = 1.0
+                a.bite_wait = max(getattr(a, "bite_wait", 0.0) - dt, 0.0)
+                if dp < (sp.body[0] * 0.5 + 6.0) * w.config.voxel and a.bite_wait <= 0.0:
+                    self.bites += hunt[0]
+                    a.bite_wait = 1.0  # (real seconds)
+            elif sp.flee > 0.0 and dp < sp.flee:
                 a.state = "flee"
                 a.heading = math.atan2(a.pos[1] - eye[1], a.pos[0] - eye[0]) + float(self.rng.normal(0.0, 0.2))
                 a.timer = 1.5 if sp.flee > 5.0 else 0.8
@@ -454,7 +470,9 @@ class Animals:
         pts, steps = [], []
         for a in self.animals:
             sp = SPECIES[a.species]
-            want = {"walk": sp.walk, "flee": sp.run}.get(a.state, 0.0)
+            want = {"walk": sp.walk, "flee": sp.run, "chase": sp.run * 0.75}.get(a.state, 0.0)
+            if a.state == "chase" and math.hypot(a.pos[0] - eye[0], a.pos[1] - eye[1]) < (sp.body[0] * 0.5 + 4.0) * vs:
+                want = 0.0  # (close enough: it bites, it does not climb into the player)
             a.speed += (want - a.speed) * min(1.0, dt * (4.0 if a.state == "flee" else 2.0))
             # Turn toward the heading (a few radians a second)
             da = (a.heading - a.yaw + math.pi) % (2 * math.pi) - math.pi

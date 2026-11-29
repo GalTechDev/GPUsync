@@ -104,3 +104,19 @@ def test_milk_and_eggs():
     herd.time_scale = 100000.0  # (a step is at most 0.1 s)
     herd.update(0.2, np.array([1.0, 1.0, gz + 1.6]))
     assert herd.gather(cow)[0] == "milk"
+
+
+def test_hunters_come_and_bite_at_night_only():
+    w, gz = _world()
+    herd = Animals(w, limit=0, seed=2)
+    wolf = herd.add("wolf", 12.8, 18.0)
+    eye = np.array([12.8, 10.0, gz + 1.6])
+    for _ in range(20):
+        herd.update(0.05, eye)
+    assert wolf.pos[1] > 18.0 and herd.bites == 0.0  # by day it keeps away
+    herd.night = True
+    start = math.hypot(wolf.pos[0] - eye[0], wolf.pos[1] - eye[1])
+    for _ in range(200):
+        herd.update(0.05, eye)
+    assert math.hypot(wolf.pos[0] - eye[0], wolf.pos[1] - eye[1]) < min(start, 2.0)
+    assert 2.0 <= herd.bites <= 2.0 * 11  # a bite a second at most
