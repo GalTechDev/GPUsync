@@ -130,16 +130,24 @@ def mining_time(material: int, voxels: int, *, creative: bool = False) -> float:
 
 @dataclass
 class Vitals:
-    """Health and air of the player in survival."""
+    """Health, air and food of the player in survival. Food runs down with the time of the game (a full belly
+    lasts about a day); empty, health goes; well fed, health comes back."""
 
     health: float = 20.0
     air: float = 15.0  # seconds of breath
+    food: float = 20.0
     max_health: float = 20.0
     max_air: float = 15.0
+    max_food: float = 20.0
     regen: float = 0.25  # health per second when not hurt for a while
     calm: float = 0.0
+    hunger: float = 20.0 / 86400.0  # food spent per second of game (a day)
 
-    def update(self, dt: float, *, under_water: bool) -> None:
+    def update(self, dt: float, *, under_water: bool, game: float = 0.0) -> None:
+        """`dt` real seconds; `game`: seconds of game time that passed (the day's pace: hunger)."""
+        self.food = max(self.food - self.hunger * game, 0.0)
+        if self.food <= 0.0:
+            self.hurt(0.25 * dt)
         if under_water:
             self.air = max(self.air - dt, 0.0)
             if self.air <= 0.0:
@@ -147,7 +155,7 @@ class Vitals:
         else:
             self.air = min(self.air + 4.0 * dt, self.max_air)
         self.calm += dt
-        if self.calm > 5.0:
+        if self.calm > 5.0 and self.food > 0.3 * self.max_food:
             self.health = min(self.health + self.regen * dt, self.max_health)
 
     def land(self, speed: float) -> float:
@@ -156,6 +164,12 @@ class Vitals:
         if dmg:
             self.hurt(dmg)
         return dmg
+
+    def eat(self, amount: float) -> float:
+        """Food eaten (points; a full belly is `max_food`): what it took."""
+        took = min(amount, self.max_food - self.food)
+        self.food += took
+        return took
 
     def hurt(self, amount: float) -> None:
         self.health = max(self.health - amount, 0.0)
@@ -166,7 +180,7 @@ class Vitals:
         return self.health <= 0.0
 
     def respawn(self) -> None:
-        self.health, self.air, self.calm = self.max_health, self.max_air, 0.0
+        self.health, self.air, self.calm, self.food = self.max_health, self.max_air, 0.0, self.max_food
 
 
 WOOD = ("wood", "beech bark", "birch bark", "pine bark", "dead wood")

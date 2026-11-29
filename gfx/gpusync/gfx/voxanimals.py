@@ -197,6 +197,7 @@ class Animal:
     head_pitch: float = 0.0
     tame: bool = False  # kept (farm animals of the house): does not go away with the distance
     shorn: float = 0.0  # a sheep: seconds until its wool has grown back (0: woolly)
+    spent: float = 0.0  # a cow, a goat, a hen: seconds of game until it gives milk or an egg again
 
 
 class Animals:
@@ -290,6 +291,17 @@ class Animals:
         a.state, a.timer = "walk", 1.5
         a.heading = a.yaw + math.pi
         return 60
+
+    # What the farm animals give: (product, amount: food points), and how long until they give again (game s)
+    PRODUCE = {"cow": ("milk", 6.0, 1800.0), "goat": ("milk", 4.0, 1800.0), "chicken": ("egg", 3.0, 900.0)}
+
+    def gather(self, a: Animal) -> tuple:
+        """Milks a cow or a goat, takes a hen's egg: (product, food points), or (None, 0) if it has nothing now."""
+        p = self.PRODUCE.get(SPECIES[a.species].name)
+        if p is None or a.spent > 0.0:
+            return None, 0.0
+        a.spent = p[2]
+        return p[0], p[1]
 
     # ── The ground ──
 
@@ -406,6 +418,8 @@ class Animals:
             return
         # Their minds: what each wants to do now
         for a in self.animals:
+            if a.spent > 0.0:
+                a.spent = max(a.spent - dt * self.time_scale, 0.0)
             if a.shorn > 0.0:
                 a.shorn = max(a.shorn - dt * self.time_scale, 0.0)
                 if a.shorn == 0.0 and getattr(a, "wool", None) is not None:

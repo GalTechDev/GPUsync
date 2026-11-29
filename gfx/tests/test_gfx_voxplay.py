@@ -91,3 +91,17 @@ def test_crafting_turns_the_bag_into_building_material():
     assert inv.craft(planks, 10) == 1 and inv.count(MI["planks"]) == 14
     assert inv.craft(glass, 9) == 2 and inv.count(MI["sand"]) == 1
     assert Inventory(creative=True).craft(planks) == 0
+
+
+def test_hunger_and_eating():
+    from gpusync.gfx.voxplay import Vitals
+
+    v = Vitals()
+    v.update(1.0, under_water=False, game=43200.0)  # half a day: half the food
+    assert abs(v.food - 10.0) < 0.01 and v.health == 20.0
+    v.update(1.0, under_water=False, game=86400.0)  # starving: health goes
+    assert v.food == 0.0
+    for _ in range(8):
+        v.update(1.0, under_water=False)
+    assert v.health < 20.0
+    assert v.eat(6.0) == 6.0 and v.eat(100.0) == 14.0 and v.food == 20.0

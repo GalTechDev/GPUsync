@@ -93,3 +93,14 @@ def test_pick_and_shear_a_sheep():
     for _ in range(10):
         herd.update(0.05, np.array([12.8, 11.0, gz + 1.6]))
     assert a.shorn == 0.0 and a.models == woolly
+
+
+def test_milk_and_eggs():
+    w, gz = _world()
+    herd = Animals(w, limit=0)
+    cow, hen, fox = herd.add("cow", 10.0, 14.0), herd.add("chicken", 13.0, 14.0), herd.add("fox", 16.0, 14.0)
+    assert herd.gather(cow) == ("milk", 6.0) and herd.gather(cow) == (None, 0.0)
+    assert herd.gather(hen)[0] == "egg" and herd.gather(fox) == (None, 0.0)
+    herd.time_scale = 100000.0  # (a step is at most 0.1 s)
+    herd.update(0.2, np.array([1.0, 1.0, gz + 1.6]))
+    assert herd.gather(cow)[0] == "milk"
