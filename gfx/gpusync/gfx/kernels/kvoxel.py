@@ -258,6 +258,14 @@ def vox_render(
         out_r = (sky[0, c0, 0] * (1.0 - fc) + sky[0, c1, 0] * fc) * prm[18] + prm[19]
         out_g = (sky[0, c0, 1] * (1.0 - fc) + sky[0, c1, 1] * fc) * prm[18] + prm[20]
         out_b = (sky[0, c0, 2] * (1.0 - fc) + sky[0, c1, 2] * fc) * prm[18] + prm[21]
+        # (toward a low sun the horizon glows: the air between here and the far land holds less of that glow than the
+        # whole sky does, or the land would shine brighter than the sky over it)
+        hz_lum = 0.2126 * out_r + 0.7152 * out_g + 0.0722 * out_b
+        hz_cap = 2.5 * (0.2126 * prm[10] + 0.7152 * prm[11] + 0.0722 * prm[12]) + 1e-6
+        hz_sun = gs.min(hz_cap / gs.max(hz_lum, 1e-6), 1.0)
+        out_r = out_r * hz_sun
+        out_g = out_g * hz_sun
+        out_b = out_b * hz_sun
         sky_r = out_r
         sky_g = out_g
         sky_b = out_b
@@ -1300,16 +1308,80 @@ def vox_render(
             col_r += glow * prm[33] * palette[hit_m, 0] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
             col_g += glow * prm[33] * palette[hit_m, 1] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
             col_b += glow * prm[33] * palette[hit_m, 2] / gs.max(gs.max(palette[hit_m, 0], palette[hit_m, 1]), palette[hit_m, 2]) * jitter
+        # A wet surface mirrors a little of the sky
+        mir_r = sky_r
+        mir_g = sky_g
+        mir_b = sky_b
         if hit_m == 78:
-            # The surface of a lake in a coarse world: the sky mirrored, more at grazing angles
+            # The surface of a lake in a coarse world: the sky and the mountains mirrored, more at grazing angles
             gloss = (0.03 + 0.97 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)) * 0.9
             col_r = col_r * (1.0 - gloss)
             col_g = col_g * (1.0 - gloss)
             col_b = col_b * (1.0 - gloss)
-        # A wet surface mirrors a little of the sky
-        col_r += gloss * sky_r
-        col_g += gloss * sky_g
-        col_b += gloss * sky_b
+            # The mountains mirrored: the ray reflected off the still water marched over the relief's maps (coarse, then vast);
+            # what it meets shaded simply (snow, rock, meadow by the altitude), hazed over its way; else the sky
+            lrf_r = sky_r
+            lrf_g = sky_g
+            lrf_b = sky_b
+            if prm[46] > 0.0 and vdz < 0.0:
+                lrf_t = 4.0
+                for lrf_k in range(56):
+                    lrf_x = (prm[64] + vdx * hit_t * vs) + vdx * lrf_t
+                    lrf_y = (prm[65] + vdy * hit_t * vs) + vdy * lrf_t
+                    lrf_z = (prm[66] + vdz * hit_t * vs) - vdz * lrf_t
+                    if lrf_z > prm[88] or lrf_t > 40000.0:
+                        break
+                    lrf_x0 = prm[44]
+                    lrf_y0 = prm[45]
+                    lrf_c = prm[46]
+                    lrf_off = int(prm[92])
+                    lrf_n = prm[94]
+                    lrf_u = (lrf_x - lrf_x0) / lrf_c - 0.5
+                    lrf_v = (lrf_y - lrf_y0) / lrf_c - 0.5
+                    if lrf_u < 0.0 or lrf_v < 0.0 or lrf_u >= lrf_n - 1.0 or lrf_v >= lrf_n - 1.0:
+                        lrf_x0 = prm[107]
+                        lrf_y0 = prm[108]
+                        lrf_c = prm[109]
+                        lrf_off = int(prm[110])
+                        lrf_n = prm[111]
+                        lrf_u = (lrf_x - lrf_x0) / lrf_c - 0.5
+                        lrf_v = (lrf_y - lrf_y0) / lrf_c - 0.5
+                        if lrf_c <= 0.0 or lrf_u < 0.0 or lrf_v < 0.0 or lrf_u >= lrf_n - 1.0 or lrf_v >= lrf_n - 1.0:
+                            break
+                    lrf_iu = int(lrf_u)
+                    lrf_iv = int(lrf_v)
+                    lrf_fu = lrf_u - float(lrf_iu)
+                    lrf_fv = lrf_v - float(lrf_iv)
+                    lrf_row = lrf_iv + lrf_off
+                    lrf_h = (far[lrf_row, lrf_iu, 0] * (1.0 - lrf_fu) + far[lrf_row, lrf_iu + 1, 0] * lrf_fu) * (1.0 - lrf_fv) + (far[lrf_row + 1, lrf_iu, 0] * (1.0 - lrf_fu) + far[lrf_row + 1, lrf_iu + 1, 0] * lrf_fu) * lrf_fv + prm[87]
+                    if lrf_z < lrf_h and lrf_h > prm[47]:
+                        lrf_sl = (far[lrf_row, lrf_iu + 1, 0] - far[lrf_row, lrf_iu, 0]) / lrf_c
+                        lrf_sk = (far[lrf_row + 1, lrf_iu, 0] - far[lrf_row, lrf_iu, 0]) / lrf_c
+                        lrf_nz = 1.0 / gs.sqrt(lrf_sl * lrf_sl + lrf_sk * lrf_sk + 1.0)
+                        lrf_ar = 0.30
+                        lrf_ag = 0.29
+                        lrf_ab = 0.27
+                        if lrf_h > prm[80] and lrf_nz > 0.5:
+                            lrf_ar = 0.8
+                            lrf_ag = 0.83
+                            lrf_ab = 0.88
+                        elif lrf_nz > 0.6:
+                            lrf_ar = 0.08
+                            lrf_ag = 0.14
+                            lrf_ab = 0.05
+                        lrf_sun = gs.max(-lrf_sl * lrf_nz * prm[4] - lrf_sk * lrf_nz * prm[5] + lrf_nz * prm[6], 0.0) / 3.14159265
+                        lrf_fd = gs.exp(-lrf_t / prm[16])
+                        lrf_r = lrf_ar * (prm[7] * lrf_sun + prm[10]) * lrf_fd + sky_r * prm[103] * (1.0 - lrf_fd)
+                        lrf_g = lrf_ag * (prm[8] * lrf_sun + prm[11]) * lrf_fd + sky_g * prm[104] * (1.0 - lrf_fd)
+                        lrf_b = lrf_ab * (prm[9] * lrf_sun + prm[12]) * lrf_fd + sky_b * prm[105] * (1.0 - lrf_fd)
+                        break
+                    lrf_t += gs.max((lrf_z - lrf_h) * 0.5, 0.02 * lrf_t + lrf_c * 0.5)
+            mir_r = lrf_r
+            mir_g = lrf_g
+            mir_b = lrf_b
+        col_r += gloss * mir_r
+        col_g += gloss * mir_g
+        col_b += gloss * mir_b
         # Aerial perspective: the haze thins with the height (scale `prm[106]` m above the sea): far summits stand
         # out clear above hazy valleys; what it fades to, the sky tinted by `prm[103:106]` (blue-violet distances)
         ap_h0 = gs.max(prm[66] - prm[47], 0.0)
@@ -1407,13 +1479,23 @@ def vox_render(
             # of the cubes (all in the land: they stay put)
             fcc = fcs
             for fcl in range(6):
-                if fcc * 2.0 <= tm * prm[113] * (0.7 + 0.6 * dith):
+                # (between two sizes, each bigger cube of the land draws its own threshold: a mosaic that stays put)
+                fcl_h = gs.u32(int(gs.floor((fqx + flx_off) / (fcc * 2.0)))) * gs.u32(73856093) ^ gs.u32(int(gs.floor((fqy + fly_off) / (fcc * 2.0)))) * gs.u32(19349663)
+                fcl_h = (fcl_h ^ (fcl_h >> gs.u32(13))) * gs.u32(1274126177)
+                if fcc * 2.0 <= tm * prm[113] * (0.7 + 0.6 * float((fcl_h >> gs.u32(8)) & gs.u32(255)) / 255.0):
                     fcc = fcc * 2.0
             fcx = (gs.floor((fqx + flx_off) / fcc) + 0.5) * fcc - flx_off
             fcy = (gs.floor((fqy + fly_off) / fcc) + 0.5) * fcc - fly_off
             fiu = int(gs.min(gs.max(gs.floor((fcx - lv_x0) / fcs), 0.0), lv_n - 1.0))
             fiv = int(gs.min(gs.max(gs.floor((fcy - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
             hf = gs.floor((far[fiv, fiu, 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
+            # (trees: where the map has a canopy, a crown of one or two cubes on some columns, while the cubes are small)
+            if fcc <= 8.0 and far[fiv, fiu, 1] >= 16.0:
+                ftm_h = gs.u32(int(gs.floor((fqx + flx_off) / fcc))) * gs.u32(2654435761) ^ gs.u32(int(gs.floor((fqy + fly_off) / fcc))) * gs.u32(2246822519)
+                ftm_h = (ftm_h ^ (ftm_h >> gs.u32(15))) * gs.u32(2246822519)
+                ftm_r = float((ftm_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                if ftm_r < 0.75:
+                    hf += gs.max(gs.floor((7.0 + 12.0 * ftm_r) / fcc + 0.5), 1.0) * fcc
             # (the sea left to the water layer when it draws it: `prm[82]`, the bottom is met)
             ground = hf if prm[82] > 0.5 else gs.max(hf, prm[47])
             if fqz <= ground:
@@ -1437,6 +1519,13 @@ def vox_render(
                     if fd_mu < 0.0 or fd_mv < 0.0 or fd_mu > lv_n - 1.0 or fd_mv > lv_n - 1.0 or fd_t > tm + fcc:
                         break
                     fd_col = gs.floor((far[int(fd_mv) + lv_off, int(fd_mu), 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
+                    # (trees: where the map has a canopy, a crown of one or two cubes on some columns, while the cubes are small)
+                    if fcc <= 8.0 and far[int(fd_mv) + lv_off, int(fd_mu), 1] >= 16.0:
+                        ftd_h = gs.u32(fd_i) * gs.u32(2654435761) ^ gs.u32(fd_j) * gs.u32(2246822519)
+                        ftd_h = (ftd_h ^ (ftd_h >> gs.u32(15))) * gs.u32(2246822519)
+                        ftd_r = float((ftd_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                        if ftd_r < 0.75:
+                            fd_col += gs.max(gs.floor((7.0 + 12.0 * ftd_r) / fcc + 0.5), 1.0) * fcc
                     if prm[82] < 0.5:
                         fd_col = gs.max(fd_col, prm[47])
                     fd_te = gs.min(fd_tx, fd_ty)
@@ -1502,6 +1591,9 @@ def vox_render(
             if bio >= 16:
                 canopy = 1
                 bio = bio - 16
+            if fcc <= 8.0:
+                # (the trees are cubes: a crown where the hit stands above the ground, the floor of the wood between)
+                canopy = 1 if prm[66] + vdz * tm - hf > 1.5 else 0
             # Smooth noise in the land (not the frame: it stays put as the worlds move), in 3D (steep faces are not
             # smeared): `fn3_v[0]` patches of some 25 m (albedo, ragged edges), `fn3_v[1]` streaks drawn out down the
             # slopes (gullies, 30 m across, 140 m long)
@@ -1701,11 +1793,69 @@ def vox_render(
             fcol_b = fb * (prm[9] * fcos / 3.14159265 + (prm[12] * fup + prm[15] * (1.0 - fup)) * fao)
             if bio == 10:
                 # A mountain lake: deep green-blue water, the sky mirrored more at grazing angles
+                # The mountains mirrored: the ray reflected off the still water marched over the relief's maps (coarse, then vast);
+                # what it meets shaded simply (snow, rock, meadow by the altitude), hazed over its way; else the sky
+                frf_r = sky_r
+                frf_g = sky_g
+                frf_b = sky_b
+                if prm[46] > 0.0 and vdz < 0.0:
+                    frf_t = 4.0
+                    for frf_k in range(56):
+                        frf_x = (prm[64] + vdx * tm) + vdx * frf_t
+                        frf_y = (prm[65] + vdy * tm) + vdy * frf_t
+                        frf_z = (prm[66] + vdz * tm) - vdz * frf_t
+                        if frf_z > prm[88] or frf_t > 40000.0:
+                            break
+                        frf_x0 = prm[44]
+                        frf_y0 = prm[45]
+                        frf_c = prm[46]
+                        frf_off = int(prm[92])
+                        frf_n = prm[94]
+                        frf_u = (frf_x - frf_x0) / frf_c - 0.5
+                        frf_v = (frf_y - frf_y0) / frf_c - 0.5
+                        if frf_u < 0.0 or frf_v < 0.0 or frf_u >= frf_n - 1.0 or frf_v >= frf_n - 1.0:
+                            frf_x0 = prm[107]
+                            frf_y0 = prm[108]
+                            frf_c = prm[109]
+                            frf_off = int(prm[110])
+                            frf_n = prm[111]
+                            frf_u = (frf_x - frf_x0) / frf_c - 0.5
+                            frf_v = (frf_y - frf_y0) / frf_c - 0.5
+                            if frf_c <= 0.0 or frf_u < 0.0 or frf_v < 0.0 or frf_u >= frf_n - 1.0 or frf_v >= frf_n - 1.0:
+                                break
+                        frf_iu = int(frf_u)
+                        frf_iv = int(frf_v)
+                        frf_fu = frf_u - float(frf_iu)
+                        frf_fv = frf_v - float(frf_iv)
+                        frf_row = frf_iv + frf_off
+                        frf_h = (far[frf_row, frf_iu, 0] * (1.0 - frf_fu) + far[frf_row, frf_iu + 1, 0] * frf_fu) * (1.0 - frf_fv) + (far[frf_row + 1, frf_iu, 0] * (1.0 - frf_fu) + far[frf_row + 1, frf_iu + 1, 0] * frf_fu) * frf_fv + prm[87]
+                        if frf_z < frf_h and frf_h > prm[47]:
+                            frf_sl = (far[frf_row, frf_iu + 1, 0] - far[frf_row, frf_iu, 0]) / frf_c
+                            frf_sk = (far[frf_row + 1, frf_iu, 0] - far[frf_row, frf_iu, 0]) / frf_c
+                            frf_nz = 1.0 / gs.sqrt(frf_sl * frf_sl + frf_sk * frf_sk + 1.0)
+                            frf_ar = 0.30
+                            frf_ag = 0.29
+                            frf_ab = 0.27
+                            if frf_h > prm[80] and frf_nz > 0.5:
+                                frf_ar = 0.8
+                                frf_ag = 0.83
+                                frf_ab = 0.88
+                            elif frf_nz > 0.6:
+                                frf_ar = 0.08
+                                frf_ag = 0.14
+                                frf_ab = 0.05
+                            frf_sun = gs.max(-frf_sl * frf_nz * prm[4] - frf_sk * frf_nz * prm[5] + frf_nz * prm[6], 0.0) / 3.14159265
+                            frf_fd = gs.exp(-frf_t / prm[16])
+                            frf_r = frf_ar * (prm[7] * frf_sun + prm[10]) * frf_fd + sky_r * prm[103] * (1.0 - frf_fd)
+                            frf_g = frf_ag * (prm[8] * frf_sun + prm[11]) * frf_fd + sky_g * prm[104] * (1.0 - frf_fd)
+                            frf_b = frf_ab * (prm[9] * frf_sun + prm[12]) * frf_fd + sky_b * prm[105] * (1.0 - frf_fd)
+                            break
+                        frf_t += gs.max((frf_z - frf_h) * 0.5, 0.02 * frf_t + frf_c * 0.5)
                 lfre = 0.03 + 0.97 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
                 ldeep = (prm[7] * gs.max(prm[6], 0.0) + 3.14159265 * prm[11]) / 3.14159265
-                fcol_r = 0.012 * ldeep * (1.0 - lfre) + sky_r * lfre
-                fcol_g = 0.055 * ldeep * (1.0 - lfre) + sky_g * lfre
-                fcol_b = 0.065 * ldeep * (1.0 - lfre) + sky_b * lfre
+                fcol_r = 0.012 * ldeep * (1.0 - lfre) + frf_r * lfre
+                fcol_g = 0.055 * ldeep * (1.0 - lfre) + frf_g * lfre
+                fcol_b = 0.065 * ldeep * (1.0 - lfre) + frf_b * lfre
             elif hf < prm[47] and prm[82] < 0.5:
                 # The sea: deep water, the sky mirrored more at grazing angles
                 fre = 0.02 + 0.98 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
