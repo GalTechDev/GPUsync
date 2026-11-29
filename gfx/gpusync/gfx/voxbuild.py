@@ -204,11 +204,19 @@ def _grade(world, rect, level: float, *, band: float = 4.0) -> None:
     out = blk.copy()
     out[fill] = MI["dirt"]
     out[cut] = 0
-    # Grass on the new top of the eased ground
-    top = np.clip(((target - z0 * vs) / vs).astype(int) - 1, 0, z1 - z0 - 1)
+    # Grass on the new top of the eased ground (its highest earth), some clover and blades over it
     changed = (fill | cut).any(axis=0) & ~inside
-    jj, ii = np.nonzero(changed)
-    out[top[jj, ii], jj, ii] = MI["grass"]
+    earth = np.isin(out, [MI["dirt"], MI["grass"]])
+    nzb = out.shape[0]
+    top = nzb - 1 - np.argmax(earth[::-1], axis=0)
+    jj, ii = np.nonzero(changed & earth.any(axis=0))
+    tk = top[jj, ii]
+    out[tk, jj, ii] = MI["grass"]
+    rng = np.random.default_rng(int(x0 * 7 + y0))
+    r = rng.random(len(jj))
+    up = tk + 1 < nzb
+    sel = up & (r < 0.45) & (out[np.minimum(tk + 1, nzb - 1), jj, ii] == 0)
+    out[tk[sel] + 1, jj[sel], ii[sel]] = np.where(r[sel] < 0.3, MI["clover"], MI["tall grass"])
     world.paste(out, np.array([bx0, by0, z0]) * vs, air=True)
 
 
