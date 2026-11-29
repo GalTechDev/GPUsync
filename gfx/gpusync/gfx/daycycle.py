@@ -56,7 +56,9 @@ class DayCycle:
 
     def advance(self, dt: float) -> None:
         """`dt` real seconds."""
-        self.hour = (self.hour + dt * self.speed / 3600.0) % 24.0
+        h = self.hour + dt * self.speed / 3600.0
+        self.day = getattr(self, "day", 1) + int(h // 24.0)  # a new day at midnight
+        self.hour = h % 24.0
         self.refresh()
 
     def refresh(self, wait: bool = False) -> None:
@@ -120,6 +122,11 @@ class DayCycle:
             self.light()
             seen = self._seen
         return max(1.0, (1.5 / max(seen, 1e-4)) ** 0.6)
+
+    @property
+    def days(self) -> int:
+        """The day of the game (1 the first day; one more at each midnight passed by `advance`)."""
+        return getattr(self, "day", 1)
 
     def clock(self) -> str:
         h = int(self.hour)
