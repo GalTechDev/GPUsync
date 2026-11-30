@@ -22,6 +22,7 @@
 <a href="installation.html"><span class="icon">download</span>Installation</a>
 <a href="kernels.html"><span class="icon">code</span>Writing a kernel</a>
 <a href="results.html"><span class="icon">database</span>Results and data</a>
+<a href="tensors.html"><span class="icon">view_in_ar</span>Tensors on the GPU</a>
 <a href="devices.html" aria-current="page"><span class="icon">developer_board</span>Devices</a>
 <a href="atomics.html"><span class="icon">scatter_plot</span>Atomics</a>
 <a href="groups.html"><span class="icon">hub</span>Thread groups</a>
@@ -95,7 +96,7 @@ print(r.device, [str(w.message) <span class="tk-kw">for</span> w <span class="tk
 <span class="tk-gs">gs.set_memory_budget</span>(<span class="tk-kw">None</span>)              <span class="tk-com"># back to the default</span></code></pre></div>
 <p>Lowering it leaves room for other programs (or for rendering); raising it avoids splitting computations that fit. It does not limit data size: beyond it, the computation is merely split.</p>
 <h2 id="when-a-gpu-drops-out"><a class="anchor" href="#when-a-gpu-drops-out" aria-hidden="true">#</a>When a GPU drops out</h2>
-<p>If the driver loses the device (on Windows, a computation longer than about 2 s is interrupted by the system), the call raises <code>gs.DeviceError</code> with an explanation, and the device is reopened on the next call. Split the work into shorter calls.</p><nav class="pager"><a href="results.html"><span class="dir">← Previous</span><span class="name">Results and data</span></a><a class="next" href="atomics.html"><span class="dir">Next →</span><span class="name">Atomics</span></a></nav></article>
+<p>If the driver loses the device (on Windows, a computation longer than about 2 s is interrupted by the system), the call raises <code>gs.DeviceError</code> with an explanation, and the device is reopened on the next call. Split the work into shorter calls.</p><nav class="pager"><a href="tensors.html"><span class="dir">← Previous</span><span class="name">Tensors on the GPU</span></a><a class="next" href="atomics.html"><span class="dir">Next →</span><span class="name">Atomics</span></a></nav></article>
 <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#listing">Listing</a><a href="#automatic-choice">Automatic choice</a><a href="#choosing-yourself">Choosing yourself</a><a href="#when-an-operation-is-missing-compat">When an operation is missing: <code>compat</code></a><a href="#memory">Memory</a><a href="#when-a-gpu-drops-out">When a GPU drops out</a></aside>
 </main>
 <footer class="footer"><span>GPUsync · GPU kernels in Python · CUDA, Metal, Vulkan, DX12, OpenCL</span><span>Generated from docs/markdown by tools/build_pages.py</span></footer>

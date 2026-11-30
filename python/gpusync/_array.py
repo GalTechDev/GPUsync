@@ -20,7 +20,7 @@ import numpy as np
 
 
 class Array(np.lib.mixins.NDArrayOperatorsMixin):
-    __slots__ = ("_handle", "_host", "_shape", "_dtype", "_size", "_ready", "_lock", "_check", "device")
+    __slots__ = ("_handle", "_host", "_shape", "_dtype", "_size", "_ready", "_lock", "_check", "_view", "device")
     __array_priority__ = 1000
 
     def __init__(self, handle, host: np.ndarray | None, device: str, *, shape=None, dtype=None) -> None:
@@ -37,6 +37,7 @@ class Array(np.lib.mixins.NDArrayOperatorsMixin):
         self._ready = handle is None
         self._lock = threading.Lock()  # read possible from a thread (await) and from the main thread
         self._check = None  # explicit mode: checks that no write was rejected
+        self._view = None  # view of another array on the device: (base, offset, strides in elements)
         self.device = device
 
     # ── shape and type: known without waiting for the computation ──
@@ -64,6 +65,8 @@ class Array(np.lib.mixins.NDArrayOperatorsMixin):
     def mode(self) -> str:
         """Execution mode (§9.1): "direct" (zero-copy), "resident" (kept on the GPU), "flux" (chunk by chunk,
         already in its destination) or "cpu"."""
+        if self._view is not None:
+            return "view"
         return self._handle.mode if self._handle is not None else "host"
 
     @property
@@ -74,6 +77,8 @@ class Array(np.lib.mixins.NDArrayOperatorsMixin):
     # ── reading ──
     def numpy(self) -> np.ndarray:
         """Waits for the computation and returns the result as a NumPy array."""
+        if self._view is not None:
+            return self.contiguous().numpy()  # a copy: the view keeps following its base
         if not self._ready:
             with self._lock:
                 if not self._ready:
@@ -103,14 +108,77 @@ class Array(np.lib.mixins.NDArrayOperatorsMixin):
     __hash__ = object.__hash__  # `==` compares values, but a gs.Array stays usable as a key (identity)
 
     def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
-        """`y + 1`, `y == 2`, `np.maximum(y, 0)`…: waits for the computation, reads the result and lets NumPy do it."""
+        """`y + 1`, `np.exp(y)`, `np.maximum(y, 0)`…: arithmetic and math functions run on the array's device
+        (with broadcasting) and return a gs.Array; the others (`y == 2`, `np.isnan(y)`…) read the result and let
+        NumPy compute them on the host."""
+        from . import _tensor
+
+        if method == "__call__" and not kwargs:
+            r = _tensor.ufunc_on_gpu(ufunc, inputs)
+            if r is not None:
+                return r
+
         def host(v):
             return v.numpy() if isinstance(v, Array) else v
 
         inputs = tuple(host(v) for v in inputs)
         if "out" in kwargs:
             kwargs["out"] = tuple(host(v) for v in kwargs["out"])
-        return getattr(ufunc, method)(*inputs, **kwargs)
+        r = getattr(ufunc, method)(*inputs, **kwargs)
+        if method == "__call__" and not kwargs and ufunc.__name__ in _tensor.GPU_UFUNCS and isinstance(r, np.ndarray):
+            # Computed on the host (cpu:0): same result type as on a GPU (f32 rather than float64).
+            want = _tensor._numpy_result_type(ufunc, inputs)
+            if want is not None and r.dtype != want.np:
+                r = r.astype(want.np)
+            return Array(None, r, self.device)
+        return r
+
+    # ── tensor operations (views, conversions) ──
+    def reshape(self, *shape) -> "Array":
+        """Same data, another shape (a view when possible)."""
+        from . import _tensor
+
+        return _tensor.reshape(self, shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape)
+
+    def transpose(self, *axes) -> "Array":
+        """Axes permuted (reversed by default): a view, no copy."""
+        from . import _tensor
+
+        return _tensor.transpose(self, axes[0] if len(axes) == 1 and isinstance(axes[0], (tuple, list)) else (axes or None))
+
+    permute = transpose
+
+    @property
+    def T(self) -> "Array":
+        return self.transpose()
+
+    def broadcast_to(self, shape) -> "Array":
+        from . import _tensor
+
+        return _tensor.broadcast_to(self, shape)
+
+    def astype(self, dtype) -> "Array":
+        """Conversion on the device (`y.astype(gs.bf16)`, `y.astype(np.int32)`…)."""
+        from . import _tensor
+
+        return _tensor.astype(self, dtype)
+
+    def contiguous(self) -> "Array":
+        """A gs.Array with its own contiguous memory (copies a view on the device)."""
+        from . import _tensor
+
+        return _tensor.contiguous(self)
+
+    def copy(self) -> "Array":
+        from . import _tensor
+
+        return _tensor.elementwise("a0", [self], _tensor.operand(self).dtype)
+
+    def __float__(self) -> float:
+        return float(self.numpy())
+
+    def __int__(self) -> int:
+        return int(self.numpy())
 
     # ── interoperability ──
     def __dlpack__(self, *, stream=None, max_version=None, dl_device=None, copy=None):
@@ -154,26 +222,64 @@ class Array(np.lib.mixins.NDArrayOperatorsMixin):
         return self._shape[0]
 
     def __getitem__(self, key):
-        return self.numpy()[key]
+        """`y[2:5]`, `y[:, 0]`, `y[..., None]`: a view on the device (no copy); `y[3, 1]`: the value (read).
+        Indexing with arrays (advanced indexing): NumPy, after reading."""
+        from . import _tensor
+
+        r = _tensor.getitem(self, key)
+        return self.numpy()[key] if r is None else r
+
+    def __setitem__(self, key, value) -> None:
+        """`y[1:, 0] = v`: in place, on the device (basic indexing; `v` broadcast to the region)."""
+        from . import _tensor
+
+        _tensor.setitem(self, key, value)
 
     def __iter__(self):
         return iter(self.numpy())
 
-    # ── reductions: computed on the host by NumPy, after reading (§4.6) ──
-    def sum(self, axis=None, **kw):
-        return self.numpy().sum(axis=axis, **kw)
+    # ── reductions along axes: on the device ──
+    def sum(self, axis=None, keepdims=False):
+        from . import _tensor
 
-    def mean(self, axis=None, **kw):
-        return self.numpy().mean(axis=axis, **kw)
+        return _tensor.reduce(self, "sum", axis, keepdims)
 
-    def min(self, axis=None, **kw):
-        return self.numpy().min(axis=axis, **kw)
+    def mean(self, axis=None, keepdims=False):
+        from . import _tensor
 
-    def max(self, axis=None, **kw):
-        return self.numpy().max(axis=axis, **kw)
+        return _tensor.reduce(self, "mean", axis, keepdims)
 
-    def std(self, axis=None, **kw):
-        return self.numpy().std(axis=axis, **kw)
+    def min(self, axis=None, keepdims=False):
+        from . import _tensor
+
+        return _tensor.reduce(self, "min", axis, keepdims)
+
+    def max(self, axis=None, keepdims=False):
+        from . import _tensor
+
+        return _tensor.reduce(self, "max", axis, keepdims)
+
+    def argmax(self, axis=None, keepdims=False):
+        """Index of the maximum (int32; flattened index with axis=None), first one on ties."""
+        from . import _tensor
+
+        return _tensor.reduce(self, "argmax", axis, keepdims)
+
+    def argmin(self, axis=None, keepdims=False):
+        from . import _tensor
+
+        return _tensor.reduce(self, "argmin", axis, keepdims)
+
+    def norm(self, axis=None, keepdims=False):
+        """Euclidean norm (L2)."""
+        from . import _tensor
+
+        return _tensor.reduce(self, "norm", axis, keepdims)
+
+    def std(self, axis=None, keepdims=False, ddof=0):
+        from . import _tensor
+
+        return _tensor.std(self, axis, keepdims, ddof)
 
     def __repr__(self) -> str:
         body = np.array2string(self.numpy(), separator=", ", prefix="gs.Array(")

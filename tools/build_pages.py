@@ -26,6 +26,7 @@ PAGES = [
     ("installation", "download", "Installation"),
     ("kernels", "code", "Writing a kernel"),
     ("results", "database", "Results and data"),
+    ("tensors", "view_in_ar", "Tensors on the GPU"),
     ("devices", "developer_board", "Devices"),
     ("atomics", "scatter_plot", "Atomics"),
     ("groups", "hub", "Thread groups"),

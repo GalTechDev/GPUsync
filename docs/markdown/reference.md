@@ -77,14 +77,19 @@ Result of a kernel. See [Results and large data](results.md).
 | `mode` | `"direct"`, `"resident"`, `"flux"` or `"cpu"` (`"host"` for an empty result) |
 | `zero_copy` | `True` in `direct` mode |
 | `ready` | the result has already been read |
-| `numpy()`, `np.asarray(y)`, `y[...]`, `len(y)`, `iter(y)`, `print(y)` | wait and copy back |
-| `sum`, `mean`, `min`, `max`, `std` (`axis=`, NumPy options) | reductions by NumPy after reading |
+| `numpy()`, `np.asarray(y)`, `y[3, 1]`, `len(y)`, `iter(y)`, `print(y)`, `float(y)` | wait and copy back |
+| `y[1:, ::2]`, `y[..., None]`, `y.T`, `transpose`, `reshape`, `broadcast_to` | views on the device, no copy |
+| `y[key] = v` | write on the device (basic indexing; advanced indexing: on the host) |
+| `sum`, `mean`, `min`, `max`, `argmax`, `argmin`, `norm`, `std` (`axis=`, `keepdims=`) | reductions on the device |
+| `astype(t)`, `contiguous()`, `copy()` | conversion, own memory, copy — on the device |
 | `save(path)` | `.npy` file, written chunk by chunk |
 | `await y` | waits without blocking the asyncio loop; returns `y` |
 | `__dlpack__`, `__dlpack_device__` | DLPack export (host memory) |
 
-Operators (`+`, `*`, `==`, `<`, `-y`…) and NumPy ufuncs: computed on the host after reading, they return a NumPy
-array. A `gs.Array` stays hashable (by identity).
+Arithmetic operators (`+ - * / // % **`, `-y`, `abs`) and math ufuncs (`np.exp`, `np.sqrt`, `np.maximum`…): on the
+device, with broadcasting, they return a `gs.Array`. Comparisons (`==`, `<`…) and other ufuncs: computed by NumPy
+on the host after reading (NumPy booleans). A `gs.Array` stays hashable (by identity). See
+[Tensors on the GPU](tensors.md).
 
 A kernel with several outputs returns a tuple of `gs.Array` that can be awaited at once: `a, b = await k(x)`.
 

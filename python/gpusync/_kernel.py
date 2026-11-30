@@ -202,6 +202,8 @@ class Kernel:
                     raise _core.TypeMismatch(f"parameter '{name}': scalar expected (gs.{dtype.name}), got an array")
                 scalars.append(value.item() if isinstance(value, np.generic) else value)
                 continue
+            if isinstance(value, Array) and value._view is not None:
+                value = value.contiguous()  # a view (slice, transposition…): its own memory first
             if isinstance(value, Array):
                 if value.dtype != dtype.np:
                     raise _core.TypeMismatch(
@@ -209,7 +211,7 @@ class Kernel:
                     )
                 arr_shape = value.shape
                 if value._ready:
-                    host = value._host
+                    host = np.ascontiguousarray(value._host)  # a host view (slice of a read result)
                     arrays.append((host.ctypes.data, host.nbytes))
                     keepalive.append(host)
                 else:

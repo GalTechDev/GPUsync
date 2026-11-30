@@ -28,23 +28,23 @@ print(z[:3])                   # reading: waits for the end and copies back
 |---|---|
 | passing it to another kernel | no wait, no copy if it is the same device |
 | `y.shape`, `y.dtype`, `y.ndim`, `y.size`, `y.nbytes`, `y.device` | immediate |
-| `np.asarray(y)`, `y.numpy()`, `y[...]`, `len(y)`, `print(y)`, iteration | waits for the computation, then copies back (once) |
-| `y.sum()`, `y.mean()`, `y.min()`, `y.max()`, `y.std()` (with `axis=`) | reductions computed by NumPy after reading |
-| `y + 1`, `y == 2`, `np.sqrt(y)`… | NumPy operators and functions, on the host after reading: they return a NumPy array |
+| `np.asarray(y)`, `y.numpy()`, `y[3]`, `len(y)`, `print(y)`, iteration | waits for the computation, then copies back (once) |
+| `y + 1`, `np.sqrt(y)`, `y[1:, ::2]`, `y.T`, `y.sum(axis=0)`… | computed on the device: a new `gs.Array` (see [Tensors on the GPU](tensors.md)) |
+| `y == 2`, `y < 0` | comparisons: on the host after reading (NumPy booleans) |
 | `await y` | waits without blocking the asyncio loop |
 | `y.save("r.npy")` | writes a `.npy` file, chunk by chunk from the GPU |
 | `np.from_dlpack(y)`, `torch.from_dlpack(y)` | DLPack export of the host memory, without copy |
 | `y.ready` | `True` if the result has already been read |
 | `y.mode` | how the call was executed (see below) |
 
-**Operators read the result.** `z + 1`, `z * z`, `z == 2`, `-z`, `np.maximum(z, 0)` wait for the computation,
-copy back, and return a **NumPy array** computed on the host. It is handy to check or post-process; to keep the
-computation on the GPU, write a kernel.
+**Operators stay on the device.** `z + 1`, `z * z`, `-z`, `np.maximum(z, 0)`, slices and reductions are computed
+on the GPU and return a `gs.Array`, without reading the result. Comparisons (`z == 2`) read it and give NumPy
+booleans.
 
 ```python
-r = z + 1                      # np.ndarray
-assert isinstance(r, np.ndarray) and r[0] == 2.0
-assert (z == 1.0).sum() == 1   # value-by-value comparison
+r = z + 1                      # gs.Array, still on the device
+assert isinstance(r, gs.Array) and r[0] == 2.0
+assert (z == 1.0).sum() == 1   # value-by-value comparison, on the host
 ```
 
 **Do not modify an input array before reading the result.** On a unified-memory GPU (Mac, integrated GPUs), the

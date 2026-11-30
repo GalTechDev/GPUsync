@@ -138,6 +138,8 @@ def _dtype_of(x):
 def _operand(x, name):
     """(flat operand, shape, strides in elements): a flat view of the memory read, without a copy when
     possible (NumPy views with non-negative strides, gs.Array results)."""
+    if isinstance(x, Array) and x._view is not None:
+        x = x.contiguous()
     if isinstance(x, Array):
         if x._ready:
             return _operand(x._host, name)

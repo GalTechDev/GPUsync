@@ -68,6 +68,9 @@ from ._kernel import Kernel, OutOfBounds, OutOfMemory, kernel
 from ._random import Generator
 from ._linalg import conv2d, matmul
 from . import autograd  # noqa: E402
+from ._tensor import (  # noqa: E402
+    broadcast_to, cat, gather, norm, one_hot, pad, scatter, scatter_add, stack, take, topk, where,
+)
 from ._math import *  # noqa: F403  (sqrt, exp, … usable in kernels)
 from ._math import __all__ as _math_all
 from ._types import Out, bf16, f16, f32, f64, i32, i64, u32, u64
@@ -75,6 +78,8 @@ from ._window import Window
 
 __all__ = [
     "kernel", "Kernel", "Array", "Window", "batch", "sync", "Generator", "matmul", "conv2d",
+    "cat", "stack", "pad", "gather", "take", "scatter", "scatter_add", "one_hot", "topk", "where", "norm",
+    "broadcast_to",
     "devices", "backends", "Device", "BackendStatus",
     "device", "default_device", "set_default_device", "set_memory_budget",
     "f32", "f64", "i32", "u32", "i64", "u64", "f16", "bf16", "Out",

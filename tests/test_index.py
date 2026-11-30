@@ -225,13 +225,15 @@ def test_out_tuple(dev):
     check(outs[2], x.argmax(1).astype(np.int32))
 
 
-def test_reductions_on_host():
+def test_reductions_on_device():
     x = RNG.random((30, 3), dtype=np.float32)
     d = pairwise(x)
     ref = np.asarray(d)
-    assert d.sum() == ref.sum() and d.max() == ref.max() and d.min() == 0.0
-    np.testing.assert_allclose(d.mean(axis=0), ref.mean(axis=0))
-    np.testing.assert_allclose(d.std(), ref.std())
+    # On the device: another summation order than NumPy's (f32 rounding), exact extremes.
+    assert d.max() == ref.max() and d.min() == 0.0
+    np.testing.assert_allclose(d.sum(), ref.sum(), rtol=1e-6)
+    np.testing.assert_allclose(d.mean(axis=0), ref.mean(axis=0), rtol=1e-6)
+    np.testing.assert_allclose(d.std(), ref.std(), rtol=1e-5)
 
 
 def test_operators_compare_values_like_numpy():
