@@ -178,3 +178,35 @@ def test_state_dict_and_files(dev, tmp_path):
         np.testing.assert_array_equal(back["weight"].view(np.uint16), np.asarray(half.weight.data).view(np.uint16))
         with pytest.raises(KeyError):
             other.load_state_dict({"layers.0.weight": back["weight"]})
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_accuracy_and_evaluate(dev):
+    logits = np.array([[0.1, 0.9, 0.0], [0.8, 0.1, 0.3], [0.2, 0.3, 0.5]], np.float32)
+    assert nn.accuracy(logits, [1, 2, 0], topk=(1, 2)) == pytest.approx((1 / 3, 2 / 3))
+
+    class Probe(nn.Module):
+        """Logits = mean of the left half and of the right half of each image: a mirror swaps them."""
+
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            assert not self.training
+            x = A.Tensor(x) if not isinstance(x, A.Tensor) else x
+            w = x.shape[-1]
+            return A.cat([A.mean(x[..., : w // 2], axis=(1, 2, 3), keepdims=False).reshape(-1, 1),
+                          A.mean(x[..., w // 2:], axis=(1, 2, 3), keepdims=False).reshape(-1, 1)], axis=1)
+
+    x = np.zeros((5, 1, 2, 4), np.float32)
+    x[:3, ..., :2] = 1.0  # left brighter: class 0
+    x[3:, ..., 2:] = 1.0  # right brighter: class 1
+    y = np.array([0, 0, 0, 1, 1])
+    m = Probe()
+    with gs.device(dev):
+        assert nn.evaluate(m, x, y, batch_size=2, topk=(1,)) == (1.0,)
+        assert m.training and m.calls == 3
+        # Mirror TTA: both halves averaged, a tie → the first class wins for every image.
+        assert nn.evaluate(m, x, y, batch_size=5, topk=(1,), flip_tta=True) == pytest.approx((0.6,))

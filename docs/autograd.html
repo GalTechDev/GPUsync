@@ -27,6 +27,7 @@
 <a href="atomics.html"><span class="icon">scatter_plot</span>Atomics</a>
 <a href="groups.html"><span class="icon">hub</span>Thread groups</a>
 <a href="autograd.html" aria-current="page"><span class="icon">functions</span>Automatic differentiation</a>
+<a href="training.html"><span class="icon">model_training</span>Training a network</a>
 <a href="window.html"><span class="icon">desktop_windows</span>Window</a>
 <a href="errors.html"><span class="icon">bug_report</span>Errors and performance</a>
 <div class="nav-group">API</div>
@@ -98,7 +99,7 @@ A.sum(SwishBeta.apply(h, <span class="tk-num">1.5</span>)).backward()
     <span class="tk-kw">with</span> A.no_grad():
         <span class="tk-kw">for</span> p <span class="tk-kw">in</span> (w, b):
             p.data = sgd(p.data, p.grad, <span class="tk-num">0.1</span>)</code></pre></div>
-<p>Not available yet: fused optimizers (AdamW, with parameter groups), gradient clipping by the global norm, EMA of the weights.</p><nav class="pager"><a href="groups.html"><span class="dir">← Previous</span><span class="name">Thread groups</span></a><a class="next" href="window.html"><span class="dir">Next →</span><span class="name">Window</span></a></nav></article>
+<p>Not available yet: fused optimizers (AdamW, with parameter groups), gradient clipping by the global norm, EMA of the weights.</p><nav class="pager"><a href="groups.html"><span class="dir">← Previous</span><span class="name">Thread groups</span></a><a class="next" href="training.html"><span class="dir">Next →</span><span class="name">Training a network</span></a></nav></article>
 <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#operations">Operations</a><a href="#your-own-kernels-a-function">Your own kernels: <code>A.Function</code></a><a href="#a-training-step">A training step</a></aside>
 </main>
 <footer class="footer"><span>GPUsync · GPU kernels in Python · CUDA, Metal, Vulkan, DX12, OpenCL</span><span>Generated from docs/markdown by tools/build_pages.py</span></footer>

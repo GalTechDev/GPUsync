@@ -31,6 +31,7 @@ PAGES = [
     ("atomics", "scatter_plot", "Atomics"),
     ("groups", "hub", "Thread groups"),
     ("autograd", "functions", "Automatic differentiation"),
+    ("training", "model_training", "Training a network"),
     ("window", "desktop_windows", "Window"),
     ("errors", "bug_report", "Errors and performance"),
     ("reference", "menu_book", "Reference"),

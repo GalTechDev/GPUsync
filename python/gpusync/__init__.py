@@ -70,6 +70,7 @@ from ._linalg import conv2d, matmul
 from . import autograd  # noqa: E402
 from . import nn  # noqa: E402
 from . import optim  # noqa: E402
+from . import augment  # noqa: E402
 from ._tensor import (  # noqa: E402
     broadcast_to, cat, gather, norm, one_hot, pad, scatter, scatter_add, stack, take, topk, where,
 )

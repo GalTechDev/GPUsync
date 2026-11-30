@@ -20,7 +20,7 @@ __all__ = [
     "Parameter", "Module", "Sequential", "ModuleList", "to_device",
     "Linear", "Conv2d", "GroupNorm", "LayerNorm", "RMSNorm", "GELU", "SiLU", "ReLU", "SwiGLU", "DropPath",
     "MultiHeadAttention", "rope_2d", "newton_schulz",
-    "trunc_normal", "kaiming_normal", "kaiming_uniform", "orthogonal", "save", "load",
+    "trunc_normal", "kaiming_normal", "kaiming_uniform", "orthogonal", "save", "load", "accuracy", "evaluate",
 ]
 
 
@@ -442,6 +442,41 @@ class MultiHeadAttention(Module):
         att = A.softmax(A.matmul(q, k, transpose_b=True) * (1.0 / math.sqrt(dh)), axis=-1)
         y = A.reshape(A.transpose(A.matmul(att, v), (0, 2, 1, 3)), (b, t, d))
         return self.proj(y)
+
+
+# ───────────────────────────── evaluation ─────────────────────────────
+
+
+def accuracy(logits, labels, topk=(1,)) -> tuple:
+    """Fraction of rows whose label is among the k best logits, for each k of `topk` (top-1, top-5…)."""
+    from . import _tensor
+
+    data = logits.data if isinstance(logits, A.Tensor) else logits
+    kmax = max(topk)
+    _, idx = _tensor.topk(data, kmax)
+    hit = np.asarray(idx) == np.asarray(labels).reshape(-1, 1)
+    return tuple(float(hit[:, :k].any(axis=1).mean()) for k in topk)
+
+
+def evaluate(model: Module, images, labels, *, batch_size: int = 256, topk=(1, 5), flip_tta: bool = False) -> tuple:
+    """Accuracies of `model` (eval mode, no gradient) on (images, labels) by batches; with `flip_tta`, the
+    logits are averaged with those of the horizontally mirrored images. Restores the previous mode."""
+    was = model.training
+    model.eval()
+    labels = np.asarray(labels)
+    hits = np.zeros(len(topk))
+    try:
+        with A.no_grad():
+            for s in range(0, len(labels), batch_size):
+                xb = images[s:s + batch_size]
+                z = model(xb).data
+                if flip_tta:
+                    z = (z + model(xb[..., ::-1]).data) * 0.5
+                acc = accuracy(z, labels[s:s + batch_size], topk)
+                hits += np.array(acc) * len(labels[s:s + batch_size])
+    finally:
+        model.train(was)
+    return tuple(float(h / len(labels)) for h in hits)
 
 
 # ───────────────────────────── saving ─────────────────────────────

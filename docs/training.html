@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Training a network — GPUsync</title>
+<meta name="description" content="gs.nn (layers), gs.optim (AdamW, clipping, EMA, schedules, checkpoints) and gs.augment (augmentation on the GPU) are built on gs.autograd and the tensor layer: a whole training loop runs on the GPU, t">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0..1,0&display=block">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="assets/site.js"></script>
+</head>
+<body>
+<aside class="side" aria-label="Navigation">
+<a class="brand" href="index.html">GPUsync <small>v0.1.0</small></a>
+<nav class="nav">
+<a href="index.html"><span class="icon">home</span>Home</a>
+<div class="nav-group">Guide</div>
+<a href="installation.html"><span class="icon">download</span>Installation</a>
+<a href="kernels.html"><span class="icon">code</span>Writing a kernel</a>
+<a href="results.html"><span class="icon">database</span>Results and data</a>
+<a href="tensors.html"><span class="icon">view_in_ar</span>Tensors on the GPU</a>
+<a href="devices.html"><span class="icon">developer_board</span>Devices</a>
+<a href="atomics.html"><span class="icon">scatter_plot</span>Atomics</a>
+<a href="groups.html"><span class="icon">hub</span>Thread groups</a>
+<a href="autograd.html"><span class="icon">functions</span>Automatic differentiation</a>
+<a href="training.html" aria-current="page"><span class="icon">model_training</span>Training a network</a>
+<a href="window.html"><span class="icon">desktop_windows</span>Window</a>
+<a href="errors.html"><span class="icon">bug_report</span>Errors and performance</a>
+<div class="nav-group">API</div>
+<a href="reference.html"><span class="icon">menu_book</span>Reference</a>
+</nav>
+<div class="side-foot">MIT licence · <a href="https://github.com/GalTechDev/GPUsync/tree/new-rust">Source code</a></div>
+</aside>
+<div class="scrim"></div>
+<div class="page">
+<header class="top">
+<button class="menu-toggle" type="button" aria-label="Menu" aria-expanded="false"><span class="icon">menu</span></button>
+<h1 class="top-title">Training a network</h1>
+<button class="btn btn-plain theme-toggle" type="button" aria-label="Theme"><span class="icon">dark_mode</span></button>
+<a class="btn" href="https://github.com/GalTechDev/GPUsync/tree/new-rust"><span class="label">GitHub</span><span class="icon">terminal</span></a>
+</header>
+<main class="content">
+<article class="doc"><h2 class="lead-title">Training a network</h2><p class="lead"><code>gs.nn</code> (layers), <code>gs.optim</code> (AdamW, clipping, EMA, schedules, checkpoints) and <code>gs.augment</code> (augmentation on the GPU) are built on <a href="autograd.html"><code>gs.autograd</code></a> and <a href="tensors.html">the tensor layer</a>: a whole training loop runs on the GPU, the data being sent once.</p><hr class="rule"><div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-kw">import</span> numpy <span class="tk-kw">as</span> np
+<span class="tk-kw">import</span> gpusync <span class="tk-kw">as</span> gs
+
+nn, A, O, aug = <span class="tk-gs">gs.nn</span>, <span class="tk-gs">gs.autograd</span>, <span class="tk-gs">gs.optim</span>, <span class="tk-gs">gs.augment</span>
+gen = <span class="tk-gs">gs.Generator</span>(seed=<span class="tk-num">0</span>)          <span class="tk-com"># initialization, DropPath</span>
+data_gen = <span class="tk-gs">gs.Generator</span>(seed=<span class="tk-num">1</span>)     <span class="tk-com"># augmentation</span>
+
+<span class="tk-kw">class</span> Net(nn.Module):
+    <span class="tk-kw">def</span> __init__(self):
+        super().__init__()
+        self.stem = nn.Conv2d(<span class="tk-num">3</span>, <span class="tk-num">32</span>, <span class="tk-num">3</span>, stride=<span class="tk-num">2</span>, padding=<span class="tk-num">1</span>, generator=gen)   <span class="tk-com"># 32×32 → 16×16</span>
+        self.norm = nn.GroupNorm(<span class="tk-num">8</span>, <span class="tk-num">32</span>)
+        self.drop = nn.DropPath(<span class="tk-num">0.1</span>, gen)
+        self.mix = nn.Conv2d(<span class="tk-num">32</span>, <span class="tk-num">32</span>, <span class="tk-num">3</span>, padding=<span class="tk-num">1</span>, generator=gen)
+        self.head = nn.Linear(<span class="tk-num">32</span>, <span class="tk-num">10</span>, generator=gen)
+
+    <span class="tk-kw">def</span> forward(self, x):
+        h = A.gelu(self.norm(self.stem(x)))
+        h = h + self.drop(A.gelu(self.mix(h)))
+        <span class="tk-kw">return</span> self.head(A.mean(h, axis=(<span class="tk-num">2</span>, <span class="tk-num">3</span>)))
+
+model = Net()
+opt = O.AdamW(O.param_groups(model, weight_decay=<span class="tk-num">0.05</span>), lr=<span class="tk-num">2e-3</span>)    <span class="tk-com"># no decay for biases and norms</span>
+ema = O.EMA(model, decay=<span class="tk-num">0.99</span>)
+
+images = np.random.default_rng(<span class="tk-num">0</span>).random((<span class="tk-num">64</span>, <span class="tk-num">3</span>, <span class="tk-num">32</span>, <span class="tk-num">32</span>), dtype=np.float32)
+labels = np.arange(<span class="tk-num">64</span>) % <span class="tk-num">10</span>
+steps = <span class="tk-num">4</span>
+<span class="tk-kw">for</span> step <span class="tk-kw">in</span> range(steps):
+    opt.lr = O.cosine(step, steps, <span class="tk-num">2e-3</span>, warmup=<span class="tk-num">1</span>)                     <span class="tk-com"># schedule computed on the host</span>
+    x = aug.random_crop_flip(images, data_gen, padding=<span class="tk-num">4</span>)              <span class="tk-com"># reflect pad, crop, mirror</span>
+    x = aug.autoaugment(x, data_gen)                                   <span class="tk-com"># CIFAR-10 policy</span>
+    x, target = aug.mixup_cutmix(x, labels, <span class="tk-num">10</span>, data_gen)              <span class="tk-com"># soft targets</span>
+    loss = A.cross_entropy(model(x), target)
+    opt.zero_grad()
+    loss.backward()
+    opt.step(max_grad_norm=<span class="tk-num">1.0</span>)                                        <span class="tk-com"># clipping fused into the update</span>
+    ema.update()
+
+O.save_checkpoint(<span class="tk-str">"ckpt.npz"</span>, step=steps, model=model, ema=ema, optimizer=opt,
+                  generators={<span class="tk-str">"model"</span>: gen, <span class="tk-str">"data"</span>: data_gen})
+<span class="tk-kw">with</span> ema.applied():
+    top1, top5 = nn.evaluate(model, images, labels, batch_size=<span class="tk-num">32</span>, flip_tta=<span class="tk-kw">True</span>)
+<span class="tk-kw">assert</span> <span class="tk-num">0.0</span> &lt;= top1 &lt;= top5 &lt;= <span class="tk-num">1.0</span></code></pre></div>
+<h2 id="layers-and-blocks-gs-nn"><a class="anchor" href="#layers-and-blocks-gs-nn" aria-hidden="true">#</a>Layers and blocks (<code>gs.nn</code>)</h2>
+<div class="table-wrap"><table><tbody><tr><td><code>Module</code>, <code>Parameter</code>, <code>Sequential</code>, <code>ModuleList</code></td><td><code>named_parameters()</code>, <code>train()</code> / <code>eval()</code>, <code>to(device, dtype)</code>, <code>state_dict()</code> / <code>load_state_dict()</code></td></tr><tr><td><code>Linear</code>, <code>Conv2d</code></td><td>PyTorch layouts and default initializations</td></tr><tr><td><code>GroupNorm</code>, <code>LayerNorm</code>, <code>RMSNorm</code></td><td></td></tr><tr><td><code>GELU</code>, <code>SiLU</code>, <code>ReLU</code>, <code>SwiGLU</code></td><td><code>SwiGLU</code>: (SiLU(x W₁ᵀ) ⊙ x W₂ᵀ) W₃ᵀ</td></tr><tr><td><code>DropPath(p, generator)</code></td><td>stochastic depth, one Philox draw per sample and step</td></tr><tr><td><code>MultiHeadAttention(dim, heads)</code>, <code>rope_2d(x, coords)</code></td><td>self-attention, 2-D rotary positions (rows on half of the features, columns on the other)</td></tr><tr><td><code>newton_schulz(g, steps=5)</code></td><td>orthogonalization of each matrix (Muon's quintic iteration), differentiable</td></tr><tr><td><code>trunc_normal</code>, <code>kaiming_normal</code>, <code>kaiming_uniform</code>, <code>orthogonal</code></td><td>initializations on the host, reproducible with a <code>gs.Generator</code> (orthogonal: QR by NumPy, once)</td></tr><tr><td><code>save(module, path)</code>, <code>load(path, module)</code></td><td>weights in a <code>.npz</code> file (16-bit weights kept as such)</td></tr><tr><td><code>accuracy(logits, labels, topk)</code>, <code>evaluate(model, x, y, flip_tta=)</code></td><td>top-1 / top-5, mirror test-time augmentation</td></tr></tbody></table></div>
+<h2 id="optimization-gs-optim"><a class="anchor" href="#optimization-gs-optim" aria-hidden="true">#</a>Optimization (<code>gs.optim</code>)</h2>
+<ul><li><code>AdamW(params_or_groups, lr, betas, eps, weight_decay)</code>: one fused kernel per parameter (weights, m, v; moments in f32). <code>param_groups(model, wd)</code> puts biases and normalization weights (fewer than 2 dimensions) without decay. <code>opt.lr = …</code> for a schedule; <code>step(max_grad_norm=…)</code> clips by the global norm inside the update.</li><li><code>clip_grad_norm(params, max)</code>, <code>global_norm(arrays)</code>: the norm is reduced on the GPU, never read back unless asked.</li><li><code>EMA(model, decay)</code>: <code>update()</code> after each step, <code>with ema.applied():</code> to evaluate with the averages.</li><li><code>cosine(step, total, base, warmup, min_lr)</code>.</li><li><code>save_checkpoint(path, step=, model=, ema=, optimizer=, generators=, extra=)</code> / <code>load_checkpoint(...)</code>: everything to resume a training — resuming gives bit-for-bit the same weights as an uninterrupted run.</li></ul>
+<h2 id="augmentation-gs-augment"><a class="anchor" href="#augmentation-gs-augment" aria-hidden="true">#</a>Augmentation (<code>gs.augment</code>)</h2>
+<p>On batches (N, C, H, W) in [0, 1], every draw from a <code>gs.Generator</code>:</p>
+<ul><li><code>random_crop_flip(x, gen, padding=4, mode="reflect")</code>: crop after padding, horizontal mirror, one kernel;</li><li><code>autoaugment(x, gen)</code>: the AutoAugment CIFAR-10 policy (25 sub-policies; rotate, shear, translate with nearest interpolation; posterize, solarize, equalize, auto-contrast, brightness, contrast, sharpness, color, invert) — the same distribution as torchvision, not bit for bit;</li><li><code>mixup_cutmix(x, labels, classes, gen, mixup_alpha=0.8, cutmix_alpha=1.0, switch_prob=0.5, label_smoothing=0)</code>: timm's batch mode, soft targets for <code>cross_entropy</code>.</li></ul><nav class="pager"><a href="autograd.html"><span class="dir">← Previous</span><span class="name">Automatic differentiation</span></a><a class="next" href="window.html"><span class="dir">Next →</span><span class="name">Window</span></a></nav></article>
+<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#layers-and-blocks-gs-nn">Layers and blocks (<code>gs.nn</code>)</a><a href="#optimization-gs-optim">Optimization (<code>gs.optim</code>)</a><a href="#augmentation-gs-augment">Augmentation (<code>gs.augment</code>)</a></aside>
+</main>
+<footer class="footer"><span>GPUsync · GPU kernels in Python · CUDA, Metal, Vulkan, DX12, OpenCL</span><span>Generated from docs/markdown by tools/build_pages.py</span></footer>
+</div>
+</body>
+</html>
