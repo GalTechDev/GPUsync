@@ -1044,6 +1044,7 @@ mod tests {
             grid: Grid::Elementwise,
             group: None,
             cells: 1,
+            native_wgsl: None,
             locals: vec![],
             body: vec![Stmt::Return(vec![read(0), read(1)])],
         }

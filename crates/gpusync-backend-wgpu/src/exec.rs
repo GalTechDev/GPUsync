@@ -22,6 +22,11 @@ pub struct WgDevice {
     pool: Arc<BufPool>,
     /// Grouping of several dispatches into a single CommandEncoder (`gs.batch()`).
     batch: Mutex<BatchState>,
+    /// Automatic batching: launches and copies are recorded into the batch encoder even outside
+    /// `gs.batch()`, and submitted every `MAX_PASSES` passes or before anything that waits for them (read,
+    /// upload, sync, present). Off by default (`GPUSYNC_AUTOBATCH=1`): measured slower on Apple M5 Pro, since
+    /// buffers freed inside a batch wait for its submission before the pool reuses them.
+    auto_batch: bool,
     /// Key in `OPEN` (e.g. `vulkan:1`).
     key: String,
     /// Why the driver lost the device (Windows TDR, crash…), if lost.
@@ -43,7 +48,13 @@ struct BatchState {
     id: u64,
     encoder: Option<wgpu::CommandEncoder>,
     keep: Vec<WgBuffer>,
+    /// Passes recorded in the current encoder: submitted every `MAX_PASSES` (Metal loses the device beyond
+    /// 2,048 compute passes in one command buffer).
+    passes: usize,
 }
+
+/// Passes per submitted command buffer (explicit `gs.batch()` and automatic batching alike).
+const MAX_PASSES: usize = 256;
 
 impl BatchState {
     fn open(&mut self, device: &wgpu::Device) -> &mut wgpu::CommandEncoder {
@@ -307,8 +318,31 @@ impl WgDevice {
             }
         }
         b.keep.clear();
+        b.passes = 0;
         self.pool.drain_deferred(keep_deferring);
         r
+    }
+
+    /// Opens the encoder that records a pass: the explicit batch, or the automatic one (then buffers given
+    /// back to the pool wait for the submission, as in a batch). Returns false if neither applies.
+    fn recording(&self, b: &mut BatchState) -> bool {
+        if b.depth == 0 && !self.auto_batch {
+            return false;
+        }
+        if b.depth == 0 && b.encoder.is_none() {
+            self.pool.drain_deferred(true);
+        }
+        true
+    }
+
+    /// After a recorded pass: submits the encoder every `MAX_PASSES` passes (staying in the batch).
+    fn count_pass(&self, b: &mut BatchState) -> Result<(), BackendError> {
+        b.passes += 1;
+        if b.passes >= MAX_PASSES {
+            let deferring = b.depth > 0;
+            self.submit_lot(b, deferring)?;
+        }
+        Ok(())
     }
 
     /// Opens a command batch: the following `launch` and `copy` share a single `CommandEncoder`.
@@ -372,7 +406,16 @@ impl WgDevice {
                 if info.f16 {
                     f |= wgpu::Features::SHADER_F16;
                 }
+                if info.matrix_units {
+                    f |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+                }
                 f
+            },
+            // Only the built-in kernels with cooperative matrices use the experimental feature.
+            experimental_features: if info.matrix_units {
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
             },
             required_limits: limits.clone(),
             ..Default::default()
@@ -402,6 +445,7 @@ impl WgDevice {
             staging_pool: Mutex::new(HashMap::new()),
             pool: Arc::default(),
             batch: Mutex::default(),
+            auto_batch: std::env::var("GPUSYNC_AUTOBATCH").is_ok_and(|v| v == "1"),
             key: key.clone(),
             lost,
             uncaptured,
@@ -560,10 +604,10 @@ impl WgDevice {
         for b in inputs.iter().chain(outs) {
             self.check_buf(b)?;
         }
-        // `gs.batch()` open: encode into it (under its lock).
+        // `gs.batch()` open, or automatic batching: encode into the batch (under its lock).
         {
             let mut b = self.lock_batch();
-            if b.depth > 0 {
+            if self.recording(&mut b) {
                 let call = self.prepare(k, inputs, outs, params, fparams, n)?;
                 call.record(b.open(&self.device), k);
                 let id = b.id;
@@ -578,7 +622,7 @@ impl WgDevice {
                     buf.written_lot.store(id, Ordering::Release);
                 }
                 b.keep.extend(call.keep);
-                return Ok(());
+                return self.count_pass(&mut b);
             }
         }
         // Any validation or memory error becomes a Python error (never a silently wrong
@@ -680,13 +724,13 @@ impl WgDevice {
         };
         {
             let mut b = self.lock_batch();
-            if b.depth > 0 {
+            if self.recording(&mut b) {
                 record(b.open(&self.device));
                 let id = b.id;
                 src.used_lot.store(id, Ordering::Release);
                 dst.used_lot.store(id, Ordering::Release);
                 dst.written_lot.store(id, Ordering::Release);
-                return Ok(());
+                return self.count_pass(&mut b);
             }
         }
         self.guarded("copy rejected", || {

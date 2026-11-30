@@ -192,6 +192,14 @@ pub fn lower(spec: &J) -> R<Kernel> {
             hidden: false,
         });
     }
+    // `@gs.kernel(dims=("n", ...))`: named dimensions without an array, sized by the caller.
+    for d in spec["dims"].as_array().cloned().unwrap_or_default() {
+        if let Some(n) = d.as_str() {
+            if !dim_names.iter().any(|x| x == n) {
+                dim_names.push(n.to_string());
+            }
+        }
+    }
     if !params.iter().any(|p| p.kind == ParamKind::Array) {
         return Err(err(
             ErrorKind::Type,
@@ -489,6 +497,7 @@ pub fn lower(spec: &J) -> R<Kernel> {
             grid,
             group,
             cells,
+            native_wgsl: spec["native_wgsl"].as_str().map(str::to_string),
         };
         if group.is_some() {
             check_barriers(&k, &barrier_lines)?;

@@ -1180,6 +1180,7 @@ mod tests {
             grid: Grid::Elementwise,
             group: None,
             cells: 1,
+            native_wgsl: None,
             locals: vec![
                 Local {
                     name: "acc".into(),
@@ -1279,6 +1280,7 @@ mod tests {
                 grid: Grid::Elementwise,
                 group: None,
                 cells: 1,
+                native_wgsl: None,
                 locals: vec![
                     Local {
                         name: "n".into(),

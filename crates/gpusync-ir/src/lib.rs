@@ -218,6 +218,10 @@ pub struct Kernel {
     /// a tile of g·c consecutive cells; the thread of rank r of the group writes cells
     /// `start + r + k·g` (k < c) with `gs.store(k, value)`. A single output.
     pub cells: u32,
+    /// Hand-written WGSL replacing the generated code on devices with matrix units (built-in kernels such as
+    /// `gs.matmul`): same bindings and parameters as the generated module; the body above stays the
+    /// definition (interpreter, OpenCL, CUDA, other wgpu devices).
+    pub native_wgsl: Option<String>,
 }
 
 impl Kernel {

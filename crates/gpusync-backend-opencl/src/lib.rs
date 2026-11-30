@@ -63,6 +63,7 @@ pub(crate) fn enumerate() -> Result<Vec<(cl_device_id, DeviceInfo)>, BackendErro
                 int64: !d.profile().unwrap_or_default().contains("EMBEDDED"),
                 // f16 / bf16 arrays: `ushort` words converted in software (no `cl_khr_fp16` needed).
                 f16: false,
+                matrix_units: false,
                 unified_memory: unified,
                 memory_bytes: d.global_mem_size().ok(),
                 max_buffer_bytes: d.max_mem_alloc_size().ok(),

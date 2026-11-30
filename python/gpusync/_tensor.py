@@ -118,10 +118,13 @@ def _device(ops, device=None):
     return resolve(device)
 
 
-def _carriers(shape):
-    from ._linalg import _shape_carrier
+def _dims(shape, prefix="n"):
+    """Sizes of the dimensions declared without an array (`@gs.kernel(dims=…)`): {"n0": …, "n1": …}."""
+    return {f"{prefix}{d}": int(n) for d, n in enumerate(shape)}
 
-    return [_shape_carrier(n) for n in shape]
+
+def _dim_names(rank, prefix="n"):
+    return tuple(f"{prefix}{d}" for d in range(rank))
 
 
 def _index_line(rank):
@@ -142,7 +145,6 @@ def _ew_kernel(expr: str, in_types: tuple, scalar_types: tuple, out: DType, rank
     params, body = [], [_index_line(rank)]
     for k, t in enumerate(in_types):
         params.append(f"x{k}: {_t(t)}[\"s{k}\"]")
-    params += [f"d{d}: gs.i32[\"n{d}\"]" for d in range(rank)]
     for k in range(len(in_types)):
         params.append(f"o{k}: gs.i32")
         params += [f"t{k}_{d}: gs.i32" for d in range(rank)]
@@ -152,7 +154,7 @@ def _ew_kernel(expr: str, in_types: tuple, scalar_types: tuple, out: DType, rank
     dims = ", ".join(f'"n{d}"' for d in range(rank))
     name = "tensor_ew"
     src = f"def {name}({', '.join(params)}) -> {_t(out)}[{dims}]:\n" + "".join(body) + f"    return {expr}\n"
-    return _jit(src, name)
+    return _jit(src, name, dims=_dim_names(rank))
 
 
 def elementwise(expr: str, args, out_dtype: DType, *, device=None, float_inputs=False) -> Array:
@@ -177,12 +179,12 @@ def elementwise(expr: str, args, out_dtype: DType, *, device=None, float_inputs=
     scalar_types = tuple(_scalar_type(o.scalar, out_dtype) for o in ops if o.scalar is not None)
     casts = tuple(float_inputs and o.dtype.name not in _FLOAT_RESULT for o in arrays)
     k = _ew_kernel(expr, tuple(o.dtype for o in arrays), scalar_types, out_dtype, len(rank_shape), casts)
-    call = [o.flat for o in arrays] + _carriers(rank_shape)
+    call = [o.flat for o in arrays]
     for o in arrays:
         call.append(o.offset)
         call += list(_aligned(o, rank_shape) if shape else (0,))
     call += [o.scalar for o in ops if o.scalar is not None]
-    r = k(*call, device=dev)
+    r = k(*call, device=dev, dims=_dims(rank_shape))
     return reshape(r, shape) if shape != rank_shape else r
 
 
@@ -212,7 +214,19 @@ _FLOAT_FUNCS = {"exp", "exp2", "log", "log2", "log1p", "expm1", "sqrt", "sin", "
 
 
 def _numpy_result_type(ufunc, args):
-    """Type NumPy would give, mapped to GPUsync's (float64 only if an operand is float64)."""
+    """Type NumPy would give, mapped to GPUsync's (float64 only if an operand is float64); cached by the
+    operands' types (Python numbers: by their kind)."""
+    key = (ufunc, tuple(np.dtype(a.dtype) if isinstance(a, (Array, np.ndarray)) else type(a) for a in args))
+    hit = _RESULT_TYPES.get(key)
+    if hit is None:
+        hit = _RESULT_TYPES[key] = _numpy_result_type_uncached(ufunc, args)
+    return hit
+
+
+_RESULT_TYPES: dict = {}
+
+
+def _numpy_result_type_uncached(ufunc, args):
     samples = [np.ones(1, a.dtype) if isinstance(a, (Array, np.ndarray)) else a for a in args]
     with np.errstate(all="ignore"):
         dt = np.dtype(ufunc(*samples).dtype)
@@ -432,10 +446,10 @@ def _red_kernel(op: str, tin: DType, tacc: DType, tout: DType, rout: int, nred: 
     """Partial reductions: out[p, i…] = reduce over the reduced coordinates k ≡ p (mod P) (flattened, last
     axis fastest). `scale`: × a factor at the end (mean); `root`: square root at the end (norm)."""
     idx = ", ".join(["p"] + [f"i{d}" for d in range(rout)])
-    params = [f"x: {_t(tin)}[\"s\"]", "pc: gs.i32[\"np\"]"] + [f"d{d}: gs.i32[\"n{d}\"]" for d in range(rout)]
+    params = [f"x: {_t(tin)}[\"s\"]"]
     params += ["o: gs.i32"] + [f"t{d}: gs.i32" for d in range(rout)]
     params += [f"r{j}: gs.i32" for j in range(nred)] + [f"u{j}: gs.i32" for j in range(nred)]
-    params += ["kk: gs.i32", f"f: {_t(f64 if tacc == f64 else f32)}"]
+    params += ["kk: gs.i32", "parts: gs.i32", f"f: {_t(f64 if tacc == f64 else f32)}"]
     is_int = tacc.name not in _FLOAT_RESULT
     arg = op in ("argmax", "argmin")
     if arg:
@@ -448,7 +462,7 @@ def _red_kernel(op: str, tin: DType, tacc: DType, tout: DType, rout: int, nred: 
     lines = [f"    {idx} = gs.index()\n" if rout else "    p = gs.index()\n",
              "    off0 = " + " + ".join(["o"] + [f"i{d} * t{d}" for d in range(rout)]) + "\n",
              f"    acc = {acc_cast}\n", "    best = -1\n" if arg else "",
-             "    for k in range(p, kk, pc.shape[0]):\n", "        q = k\n", "        off = off0\n"]
+             "    for k in range(p, kk, parts):\n", "        q = k\n", "        off = off0\n"]
     for j in range(nred - 1, 0, -1):
         lines += [f"        off += (q % r{j}) * u{j}\n", f"        q = q // r{j}\n"]
     lines.append("        off += q * u0\n")
@@ -473,7 +487,7 @@ def _red_kernel(op: str, tin: DType, tacc: DType, tout: DType, rout: int, nred: 
         ret = f"-> {_t(tout)}[{dims}]:\n"
         lines.append(f"    return {res}\n")
     src = f"def tensor_reduce({', '.join(params)}) " + ret + "".join(lines)
-    return _jit(src, "tensor_reduce")
+    return _jit(src, "tensor_reduce", dims=("np",) + _dim_names(rout))
 
 
 @functools.cache
@@ -495,6 +509,74 @@ def _argred2_kernel(tv: DType, op: str, rout: int):
             f"            best = j\n            bv = w\n"
             f"    return best\n")
     return _jit(src, "tensor_argreduce")
+
+
+GROUP = 256
+
+
+@functools.cache
+def _red_group_kernel(op: str, tin: DType, tacc: DType, tout: DType, rout: int, nred: int, scale: bool, root: bool):
+    """Reduction by groups of 256 threads: output (i…, p, lane); the group (i…, p) reduces the coordinates
+    k = p·256 + lane + m·(P·256) (coalesced), then combines its 256 partials in shared memory (tree). Every
+    lane returns the group's result; lane 0 is the one used."""
+    arg = op in ("argmax", "argmin")
+    ta = tacc.name
+    idx = ", ".join([f"i{d}" for d in range(rout)] + ["p", "l"])
+    params = [f"x: {_t(tin)}[\"s\"]", "o: gs.i32"] + [f"t{d}: gs.i32" for d in range(rout)]
+    params += [f"r{j}: gs.i32" for j in range(nred)] + [f"u{j}: gs.i32" for j in range(nred)]
+    params += ["kk: gs.i32", "parts: gs.i32", f"f: {_t(f64 if tacc == f64 else f32)}"]
+    if arg:
+        init = "-gs.inf" if op == "argmax" else "gs.inf"
+    elif ta not in _FLOAT_RESULT:
+        init = {"sum": "0", "sumsq": "0", "max": "-2147483647 - 1", "min": "2147483647"}[op]
+    else:
+        init = "0.0" if op in ("sum", "sumsq") else _RED_INIT[op]
+    L = [f"    {idx} = gs.index()\n", "    lane = gs.lane()\n", f"    sv = gs.shared(gs.{ta}, {GROUP})\n"]
+    if arg:
+        L.append(f"    si = gs.shared(gs.i32, {GROUP})\n")
+    L += ["    off0 = " + " + ".join(["o"] + [f"i{d} * t{d}" for d in range(rout)]) + "\n",
+          f"    acc = gs.{ta}({init})\n", "    best = -1\n" if arg else "",
+          f"    for k in range(p * {GROUP} + lane, kk, parts * {GROUP}):\n", "        q = k\n", "        off = off0\n"]
+    for j in range(nred - 1, 0, -1):
+        L += [f"        off += (q % r{j}) * u{j}\n", f"        q = q // r{j}\n"]
+    L += ["        off += q * u0\n", f"        v = gs.{ta}(x[off])\n"]
+    better = ">" if op == "argmax" else "<"
+    L.append({
+        "sum": "        acc += v\n", "sumsq": "        acc += v * v\n",
+        "max": "        acc = gs.max(acc, v)\n", "min": "        acc = gs.min(acc, v)\n",
+    }.get(op, f"        if best < 0 or v {better} acc:\n            acc = v\n            best = k\n"))
+    L.append("    sv[lane] = acc\n")
+    if arg:
+        L.append("    si[lane] = best\n")
+    L.append("    gs.barrier()\n")
+    s_ = GROUP // 2
+    while s_ >= 1:
+        L.append(f"    if lane < {s_}:\n")
+        if op in ("sum", "sumsq"):
+            L.append(f"        sv[lane] = sv[lane] + sv[lane + {s_}]\n")
+        elif op in ("max", "min"):
+            L.append(f"        sv[lane] = gs.{op}(sv[lane], sv[lane + {s_}])\n")
+        else:
+            L += [f"        ib = si[lane + {s_}]\n", f"        vb = sv[lane + {s_}]\n", "        ia = si[lane]\n",
+                  "        va = sv[lane]\n", "        if ib >= 0:\n",
+                  f"            if ia < 0 or vb {better} va or (vb == va and ib < ia):\n",
+                  "                sv[lane] = vb\n                si[lane] = ib\n"]
+        L.append("    gs.barrier()\n")
+        s_ //= 2
+    res = "sv[0]"
+    if root:
+        res = f"gs.sqrt({res})"
+    if scale:
+        res = f"{res} * f"
+    dims = ", ".join([f'"n{d}"' for d in range(rout)] + ['"np"', '"lanes"'])
+    if arg:
+        ret = f"-> ({_t(tacc)}[{dims}], gs.i32[{dims}]):\n"
+        L.append(f"    return {res}, si[0]\n")
+    else:
+        ret = f"-> {_t(tout)}[{dims}]:\n"
+        L.append(f"    return {res}\n")
+    src = f"def tensor_reduce_group({', '.join(params)}) " + ret + "".join(L)
+    return _jit(src, "tensor_reduce_group", group=GROUP, dims=_dim_names(rout) + ("np", "lanes"))
 
 
 def _axes(axis, ndim):
@@ -543,16 +625,21 @@ def reduce(x, op: str, axis=None, keepdims: bool = False):
         final = tin
     base_op = {"mean": "sum", "norm": "sumsq"}.get(op, op)
     outs = math.prod(out_shape)
+    arg = op in ("argmax", "argmin")
+    if kk > 128:
+        res = _reduce_groups(x, src, op, base_op, keep, out_shape, red, red_st, kk, outs, tin, tacc, final, arg)
+        if keepdims:
+            res = reshape(res, tuple(1 if d in axes else x.shape[d] for d in range(x.ndim)))
+        return res
     parts = 1 if outs >= 4096 or kk <= 2048 else max(1, min(65536 // max(outs, 1), kk // 64, 4096))
     rout = len(out_shape)
-    carriers = _carriers((parts,) + out_shape)
-    call = [src.flat] + carriers + [src.offset] + [src.strides[d] for d in keep] + red + red_st + [kk]
-    arg = op in ("argmax", "argmin")
+    call = [src.flat] + [src.offset] + [src.strides[d] for d in keep] + red + red_st + [kk, parts]
+    rdims = {"np": parts, **_dims(out_shape)}
     single = parts == 1
     scale = (op == "mean") and single
     root = (op == "norm") and single
     k1 = _red_kernel(base_op, tin, tacc, final if single and not arg else tacc, rout, len(red), scale, root)
-    r = k1(*call, 1.0 / kk if op == "mean" else 1.0, device=x.device)
+    r = k1(*call, 1.0 / kk if op == "mean" else 1.0, device=x.device, dims=rdims)
     if arg:
         vals, idx = r
         res = _argred2_kernel(tacc, op, max(rout, 1))(*(
@@ -564,11 +651,44 @@ def reduce(x, op: str, axis=None, keepdims: bool = False):
         # Second pass over the P partials (axis 0, contiguous).
         k2 = _red_kernel({"sumsq": "sum"}.get(base_op, base_op), tacc, tacc, final, rout, 1, op == "mean",
                          op == "norm")
-        call2 = [reshape(r, (-1,))] + _carriers((1,) + out_shape) + [0] + list(_c_strides(out_shape)) + [parts, outs, parts]
-        res = reshape(k2(*call2, 1.0 / kk if op == "mean" else 1.0), out_shape)
+        call2 = [reshape(r, (-1,))] + [0] + list(_c_strides(out_shape)) + [parts, outs, parts, 1]
+        res = reshape(k2(*call2, 1.0 / kk if op == "mean" else 1.0, dims={"np": 1, **_dims(out_shape)}), out_shape)
     if keepdims:
         res = reshape(res, tuple(1 if d in axes else x.shape[d] for d in range(x.ndim)))
     return res
+
+
+def _reduce_groups(x, src, op, base_op, keep, out_shape, red, red_st, kk, outs, tin, tacc, final, arg):
+    """Long reductions (more than 128 values per output): groups of 256 threads, shared memory; with few
+    outputs, P groups per output (≈ 64K threads in all), then a second pass over the P partials."""
+    rout = len(out_shape)
+    parts = 1 if outs >= GROUP else max(1, min(GROUP // outs, kk // (16 * GROUP)))
+    single = parts == 1
+    k = _red_group_kernel(base_op, tin, tacc, final if single and not arg else tacc, rout, len(red),
+                          single and op == "mean", single and op == "norm")
+    call = [src.flat, src.offset] + [src.strides[d] for d in keep] + red + red_st + [kk, parts]
+    r = k(*call, 1.0 / kk, device=x.device, dims={**_dims(out_shape), "np": parts, "lanes": GROUP})
+    if arg:
+        vals, idx = (getitem(a, (..., 0)) for a in r)  # (outputs…, P)
+        if single:
+            return reshape(contiguous(idx), out_shape)
+        perm = (rout,) + tuple(range(rout))
+        v2, i2 = transpose(vals, perm), transpose(idx, perm)  # (P, outputs…)
+        if not rout:
+            v2, i2 = reshape(v2, (parts, 1)), reshape(i2, (parts, 1))
+        return reshape(_argred2_kernel(tacc, op, max(rout, 1))(v2, i2), out_shape)
+    part = getitem(r, (..., 0))  # (outputs…, P): a view
+    if single:
+        return reshape(contiguous(part), out_shape)
+    second = {"sum": "sum", "sumsq": "sum", "max": "max", "min": "min"}[base_op]
+    res = reduce(part, second, axis=-1)
+    if op == "mean":
+        res = elementwise("a0 * a1", [res, 1.0 / kk], final)
+    elif op == "norm":
+        res = elementwise("gs.sqrt(a0)", [res], final)
+    elif operand(res).dtype != final:
+        res = astype(res, final)
+    return reshape(res, out_shape)
 
 
 def norm(x, axis=None, keepdims: bool = False):
@@ -602,7 +722,6 @@ def _result_type(arrays):
 def _cat_kernel(types: tuple, out: DType, rank: int, axis: int):
     n = len(types)
     params = [f"x{k}: {_t(t)}[\"s{k}\"]" for k, t in enumerate(types)]
-    params += [f"d{d}: gs.i32[\"n{d}\"]" for d in range(rank)]
     for k in range(n):
         params += [f"o{k}: gs.i32"] + [f"t{k}_{d}: gs.i32" for d in range(rank)]
     params += [f"e{k}: gs.i32" for k in range(1, n)]
@@ -616,7 +735,7 @@ def _cat_kernel(types: tuple, out: DType, rank: int, axis: int):
             lines.append(f"    return x{k}[{addr}]\n")
     dims = ", ".join(f'"n{d}"' for d in range(rank))
     src = f"def tensor_cat({', '.join(params)}) -> {_t(out)}[{dims}]:\n" + "".join(lines)
-    return _jit(src, "tensor_cat")
+    return _jit(src, "tensor_cat", dims=_dim_names(rank))
 
 
 def cat(arrays, axis: int = 0) -> Array:
@@ -636,11 +755,11 @@ def cat(arrays, axis: int = 0) -> Array:
     shape[axis] = sum(o.shape[axis] for o in ops)
     out = _result_type(arrays)
     ends = list(itertools.accumulate(o.shape[axis] for o in ops))[:-1]
-    call = [o.flat for o in ops] + _carriers(shape)
+    call = [o.flat for o in ops]
     for o in ops:
         call += [o.offset] + list(o.strides)
     k = _cat_kernel(tuple(o.dtype for o in ops), out, rank, axis)
-    return k(*call, *ends, device=_device(ops))
+    return k(*call, *ends, device=_device(ops), dims=_dims(shape))
 
 
 def stack(arrays, axis: int = 0) -> Array:
@@ -653,7 +772,7 @@ def stack(arrays, axis: int = 0) -> Array:
 
 @functools.cache
 def _pad_kernel(t: DType, rank: int, mode: str):
-    params = [f"x: {_t(t)}[\"s\"]"] + [f"d{d}: gs.i32[\"n{d}\"]" for d in range(rank)]
+    params = [f"x: {_t(t)}[\"s\"]"]
     params += ["o: gs.i32"] + [f"t{d}: gs.i32" for d in range(rank)]
     params += [f"lo{d}: gs.i32" for d in range(rank)] + [f"m{d}: gs.i32" for d in range(rank)]
     params += ["value: gs.f32"]
@@ -670,7 +789,7 @@ def _pad_kernel(t: DType, rank: int, mode: str):
     lines.append(f"    return x[{addr}]\n")
     dims = ", ".join(f'"n{d}"' for d in range(rank))
     src = f"def tensor_pad({', '.join(params)}) -> {_t(t)}[{dims}]:\n" + "".join(lines)
-    return _jit(src, "tensor_pad")
+    return _jit(src, "tensor_pad", dims=_dim_names(rank))
 
 
 def pad(x, pad_width, mode: str = "constant", value: float = 0.0) -> Array:
@@ -689,9 +808,9 @@ def pad(x, pad_width, mode: str = "constant", value: float = 0.0) -> Array:
     if mode == "reflect" and any(pw[d].max() >= o.shape[d] for d in range(rank) if pw[d].max() > 0):
         raise ValueError("pad: reflect needs widths smaller than the size of each axis")
     shape = [o.shape[d] + int(pw[d, 0] + pw[d, 1]) for d in range(rank)]
-    call = [o.flat] + _carriers(shape) + [o.offset] + list(o.strides)
+    call = [o.flat] + [o.offset] + list(o.strides)
     call += [int(pw[d, 0]) for d in range(rank)] + list(o.shape) + [float(value)]
-    return _pad_kernel(o.dtype, rank, mode)(*call, device=_device([o]))
+    return _pad_kernel(o.dtype, rank, mode)(*call, device=_device([o]), dims=_dims(shape))
 
 
 # ───────────────────────────── indexing ─────────────────────────────
@@ -699,7 +818,7 @@ def pad(x, pad_width, mode: str = "constant", value: float = 0.0) -> Array:
 
 @functools.cache
 def _gather_kernel(t: DType, ti: DType, rank: int, axis: int):
-    params = [f"x: {_t(t)}[\"s\"]", f"ix: {_t(ti)}[\"si\"]"] + [f"d{d}: gs.i32[\"n{d}\"]" for d in range(rank)]
+    params = [f"x: {_t(t)}[\"s\"]", f"ix: {_t(ti)}[\"si\"]"]
     params += ["o: gs.i32"] + [f"t{d}: gs.i32" for d in range(rank)]
     params += ["oi: gs.i32"] + [f"u{d}: gs.i32" for d in range(rank)] + ["m: gs.i32"]
     lines = [_index_line(rank)]
@@ -710,7 +829,7 @@ def _gather_kernel(t: DType, ti: DType, rank: int, axis: int):
     lines.append(f"    return x[{addr}]\n")
     dims = ", ".join(f'"n{d}"' for d in range(rank))
     src = f"def tensor_gather({', '.join(params)}) -> {_t(t)}[{dims}]:\n" + "".join(lines)
-    return _jit(src, "tensor_gather")
+    return _jit(src, "tensor_gather", dims=_dim_names(rank))
 
 
 def gather(x, axis: int, index) -> Array:
@@ -731,8 +850,9 @@ def gather(x, axis: int, index) -> Array:
     for d in range(rank):
         if d != axis and o.shape[d] == 1 and shape[d] != 1:
             xs[d] = 0
-    call = [o.flat, ix.flat] + _carriers(shape) + [o.offset] + xs + [ix.offset] + list(_aligned(ix, shape))
-    return _gather_kernel(o.dtype, ix.dtype, rank, axis)(*call, o.shape[axis], device=_device([o, ix]))
+    call = [o.flat, ix.flat] + [o.offset] + xs + [ix.offset] + list(_aligned(ix, shape))
+    return _gather_kernel(o.dtype, ix.dtype, rank, axis)(*call, o.shape[axis], device=_device([o, ix]),
+                                                          dims=_dims(shape))
 
 
 def take(x, indices, axis: int = 0) -> Array:
@@ -751,10 +871,10 @@ def take(x, indices, axis: int = 0) -> Array:
 
 @functools.cache
 def _one_hot_kernel(ti: DType, out: DType):
-    src = (f"def tensor_one_hot(ix: {_t(ti)}[\"n\"], cls: gs.i32[\"c\"]) -> {_t(out)}[\"n\", \"c\"]:\n"
+    src = (f"def tensor_one_hot(ix: {_t(ti)}[\"n\"]) -> {_t(out)}[\"n\", \"c\"]:\n"
            "    i, c = gs.index()\n"
            "    return 1.0 if gs.i32(ix[i]) == c else 0.0\n")
-    return _jit(src, "tensor_one_hot")
+    return _jit(src, "tensor_one_hot", dims=("c",))
 
 
 def one_hot(labels, num_classes: int, dtype=f32) -> Array:
@@ -765,7 +885,7 @@ def one_hot(labels, num_classes: int, dtype=f32) -> Array:
     if ti.name in _FLOAT_RESULT:
         raise TypeError("one_hot: integer labels expected")
     to = dtype if isinstance(dtype, DType) else _dtype(dtype)
-    r = _one_hot_kernel(ti, to)(flat, _carriers((num_classes,))[0], device=_device([operand(flat)]))
+    r = _one_hot_kernel(ti, to)(flat, device=_device([operand(flat)]), dims={"c": int(num_classes)})
     return reshape(r, shape + (num_classes,))
 
 
@@ -773,7 +893,7 @@ def one_hot(labels, num_classes: int, dtype=f32) -> Array:
 def _topk_kernel(t: DType, rank: int, k: int, largest: bool):
     """One thread per output cell (row…, j): the k best of its row by insertion, then the j-th."""
     idx = ", ".join([f"i{d}" for d in range(rank - 1)] + ["jj"])
-    params = [f"x: {_t(t)}[\"s\"]"] + [f"d{d}: gs.i32[\"n{d}\"]" for d in range(rank - 1)] + ["kc: gs.i32[\"k\"]"]
+    params = [f"x: {_t(t)}[\"s\"]"]
     params += ["o: gs.i32"] + [f"t{d}: gs.i32" for d in range(rank - 1)] + ["ln: gs.i32", "sl: gs.i32"]
     worse = "-gs.inf" if largest else "gs.inf"
     better = ">" if largest else "<"
@@ -792,7 +912,7 @@ def _topk_kernel(t: DType, rank: int, k: int, largest: bool):
              "    return vals[jj], ids[jj]\n"]
     dims = ", ".join([f'"n{d}"' for d in range(rank - 1)] + ['"k"'])
     src = f"def tensor_topk({', '.join(params)}) -> ({_t(t)}[{dims}], gs.i32[{dims}]):\n" + "".join(lines)
-    return _jit(src, "tensor_topk")
+    return _jit(src, "tensor_topk", dims=_dim_names(rank - 1) + ("k",))
 
 
 def topk(x, k: int, axis: int = -1, largest: bool = True):
@@ -807,9 +927,10 @@ def topk(x, k: int, axis: int = -1, largest: bool = True):
     if k > 64:
         raise ValueError("topk: k ≤ 64 (insertion in a local array)")
     keep = [d for d in range(rank) if d != axis]
-    call = [o.flat] + _carriers([o.shape[d] for d in keep] + [k]) + [o.offset] + [o.strides[d] for d in keep]
+    call = [o.flat] + [o.offset] + [o.strides[d] for d in keep]
     call += [n, o.strides[axis]]
-    vals, ids = _topk_kernel(o.dtype, rank, k, largest)(*call, device=_device([o]))
+    vals, ids = _topk_kernel(o.dtype, rank, k, largest)(*call, device=_device([o]),
+                                                        dims={**_dims([o.shape[d] for d in keep]), "k": k})
     if axis != rank - 1:
         perm = list(range(rank - 1))
         perm.insert(axis, rank - 1)
@@ -820,8 +941,7 @@ def topk(x, k: int, axis: int = -1, largest: bool = True):
 @functools.cache
 def _scatter_kernel(ts: DType, ti: DType, tacc: DType, rank: int, axis: int, op: str):
     grid = tuple(f"n{d}" for d in range(rank))
-    params = [f"src: {_t(ts)}[\"ss\"]", f"ix: {_t(ti)}[\"si\"]"] + [f"d{d}: gs.i32[\"n{d}\"]" for d in range(rank)]
-    params += [f"e{d}: gs.i32[\"m{d}\"]" for d in range(rank)]
+    params = [f"src: {_t(ts)}[\"ss\"]", f"ix: {_t(ti)}[\"si\"]"]
     params += ["os: gs.i32"] + [f"t{d}: gs.i32" for d in range(rank)]
     params += ["oi: gs.i32"] + [f"u{d}: gs.i32" for d in range(rank)]
     params += [f"acc: gs.Out[{_t(tacc)}[{', '.join(repr(f'm{d}') for d in range(rank))}]]"]
@@ -832,7 +952,7 @@ def _scatter_kernel(ts: DType, ti: DType, tacc: DType, rank: int, axis: int, op:
     fn = {"add": "gs.atomic_add", "write": "gs.write"}[op]
     lines.append(f"    {fn}(acc, ({target},), v)\n" if rank == 1 else f"    {fn}(acc, ({target}), v)\n")
     src = f"def tensor_scatter({', '.join(params)}):\n" + "".join(lines)
-    return _jit(src, "tensor_scatter", grid=grid)
+    return _jit(src, "tensor_scatter", grid=grid, dims=_dim_names(rank) + _dim_names(rank, "m"))
 
 
 def _scatter(x, axis, index, src, op):
@@ -847,9 +967,10 @@ def _scatter(x, axis, index, src, op):
     if op == "add" and tacc.name not in ("f32", "i32", "u32"):
         tacc = f32
     start = astype(x, tacc) if xo.dtype != tacc else copy_array(x)
-    call = [so.flat, io.flat] + _carriers(shape) + _carriers(xo.shape) + [so.offset] + list(_aligned(so, shape))
+    call = [so.flat, io.flat] + [so.offset] + list(_aligned(so, shape))
     call += [io.offset] + list(io.strides)
-    r = _scatter_kernel(so.dtype, io.dtype, tacc, rank, axis, op)(*call, out=start, device=start.device)
+    r = _scatter_kernel(so.dtype, io.dtype, tacc, rank, axis, op)(*call, out=start, device=start.device,
+                                                                   dims={**_dims(shape), **_dims(xo.shape, "m")})
     return r
 
 
@@ -877,11 +998,11 @@ def _setitem_kernel(t: DType, tv: DType, kinds: tuple):
     """New content of an array: the value inside the region selected by basic indexing, the old content
     elsewhere. `kinds[d]`: "i" (integer index) or "s" (slice) for each axis of the array."""
     rank = len(kinds)
-    params = [f"x: {_t(t)}[\"s\"]", f"val: {_t(tv)}[\"sv\"]"] + [f"d{d}: gs.i32[\"n{d}\"]" for d in range(rank)]
+    params = [f"x: {_t(t)}[\"s\"]", f"val: {_t(tv)}[\"sv\"]"] + [f"sz{d}: gs.i32" for d in range(rank)]
     params += [f"a{d}: gs.i32" for d in range(rank)] + [f"b{d}: gs.i32" for d in range(rank)]
     params += [f"m{d}: gs.i32" for d in range(rank)] + ["ov: gs.i32"] + [f"w{d}: gs.i32" for d in range(rank)]
     lines = [_index_line(rank)]
-    flat = " + ".join(f"i{d} * {'*'.join([f'd{e}.shape[0]' for e in range(d + 1, rank)]) or '1'}" for d in range(rank))
+    flat = " + ".join(f"i{d} * {'*'.join([f'sz{e}' for e in range(d + 1, rank)]) or '1'}" for d in range(rank))
     lines.append(f"    old = x[{flat}]\n")
     for d in range(rank):
         if kinds[d] == "i":
@@ -893,7 +1014,7 @@ def _setitem_kernel(t: DType, tv: DType, kinds: tuple):
     lines.append(f"    return val[{addr}]\n")
     dims = ", ".join(f'"n{d}"' for d in range(rank))
     src = f"def tensor_setitem({', '.join(params)}) -> {_t(t)}[{dims}]:\n" + "".join(lines)
-    return _jit(src, "tensor_setitem")
+    return _jit(src, "tensor_setitem", dims=_dim_names(rank))
 
 
 def setitem(x: Array, key, value) -> None:
@@ -948,6 +1069,116 @@ def setitem(x: Array, key, value) -> None:
         else:
             w.append(0)
     xo = operand(x)
-    call = [xo.flat, v.flat] + _carriers(x.shape) + starts + steps + lens + [v.offset] + w
-    new = _setitem_kernel(xo.dtype, v.dtype, tuple(kinds))(*call, device=x.device)
+    call = [xo.flat, v.flat] + list(x.shape) + starts + steps + lens + [v.offset] + w
+    new = _setitem_kernel(xo.dtype, v.dtype, tuple(kinds))(*call, device=x.device, dims=_dims(x.shape))
     x._handle, x._host, x._ready = new._handle, None, False
+
+
+# ───────────────────────────── fused softmax ─────────────────────────────
+
+
+def _tree(op, var="sh"):
+    """Combination of the 256 values of `sh` in shared memory (tree, barriers in uniform control flow)."""
+    out, s_ = [], GROUP // 2
+    while s_ >= 1:
+        rhs = f"gs.max({var}[lane], {var}[lane + {s_}])" if op == "max" else f"{var}[lane] + {var}[lane + {s_}]"
+        out += [f"    if lane < {s_}:\n", f"        {var}[lane] = {rhs}\n", "    gs.barrier()\n"]
+        s_ //= 2
+    return out
+
+
+@functools.cache
+def _softmax_kernel(t: DType, out: DType, cells: int, log: bool):
+    """One group of 256 threads per row: max and sum of exponentials reduced in shared memory, then each
+    thread writes its `cells` values (row padded to 256 · cells)."""
+    L = ["    r, j0 = gs.index()\n", "    lane = gs.lane()\n", f"    sh = gs.shared(gs.f32, {GROUP})\n",
+         "    base = o + r * sr\n", "    m = -gs.inf\n",
+         f"    for c in range(lane, n, {GROUP}):\n", "        m = gs.max(m, gs.f32(x[base + c * sc]))\n",
+         "    sh[lane] = m\n", "    gs.barrier()\n"]
+    L += _tree("max")
+    L += ["    mx = sh[0]\n", "    gs.barrier()\n", "    s = 0.0\n",
+          f"    for c in range(lane, n, {GROUP}):\n", "        s += gs.exp(gs.f32(x[base + c * sc]) - mx)\n",
+          "    sh[lane] = s\n", "    gs.barrier()\n"]
+    L += _tree("sum")
+    L += ["    tot = sh[0]\n", "    lt = gs.log(tot)\n"]
+    L += _write_cells(cells, "gs.f32(x[base + c * sc]) - mx - lt" if log else "gs.exp(gs.f32(x[base + c * sc]) - mx) / tot")
+    src = (f"def tensor_softmax(x: {_t(t)}[\"s\"], n: gs.i32, o: gs.i32, sr: gs.i32, sc: gs.i32) "
+           f"-> {_t(out)}[\"rows\", \"cp\"]:\n" + "".join(L))
+    return _jit(src, "tensor_softmax", group=GROUP, cells=cells if cells > 1 else None, dims=("rows", "cp"))
+
+
+@functools.cache
+def _softmax_grad_kernel(cells: int, log: bool):
+    """Backward of the fused softmax, per row: softmax: y·(g − Σ g·y); log-softmax: g − exp(y)·Σ g."""
+    L = ["    r, j0 = gs.index()\n", "    lane = gs.lane()\n", f"    sh = gs.shared(gs.f32, {GROUP})\n",
+         "    s = 0.0\n", f"    for c in range(lane, n, {GROUP}):\n",
+         ("        s += g[r * n + c]\n" if log else "        s += g[r * n + c] * y[r * n + c]\n"),
+         "    sh[lane] = s\n", "    gs.barrier()\n"]
+    L += _tree("sum")
+    L += ["    tot = sh[0]\n"]
+    L += _write_cells(cells, "g[r * n + c] - gs.exp(y[r * n + c]) * tot" if log else "y[r * n + c] * (g[r * n + c] - tot)")
+    src = ("def tensor_softmax_grad(y: gs.f32[\"s\"], g: gs.f32[\"s\"], n: gs.i32) -> gs.f32[\"rows\", \"cp\"]:\n"
+           + "".join(L))
+    return _jit(src, "tensor_softmax_grad", group=GROUP, cells=cells if cells > 1 else None, dims=("rows", "cp"))
+
+
+
+def _write_cells(cells, value):
+    """Final section: each thread writes the cells lane + k·256 (k < cells), 0 beyond the row's end."""
+    if cells == 1:
+        return ["    c = lane\n", "    v = 0.0\n", "    if c < n:\n", f"        v = {value}\n", "    return v\n"]
+    return [f"    for k in range({cells}):\n", f"        c = lane + k * {GROUP}\n", "        v = 0.0\n",
+            "        if c < n:\n", f"            v = {value}\n", "        gs.store(k, v)\n"]
+
+
+def _rows_view(x):
+    """(operand, rows, n, row stride, element stride) of `x` seen as rows over its last axis, or None if its
+    leading axes do not merge into one stride."""
+    o = operand(x)
+    if not o.shape:
+        return None
+    n, rows = o.shape[-1], math.prod(o.shape[:-1])
+    lead_shape, lead_st = o.shape[:-1], o.strides[:-1]
+    sr = lead_st[-1] if lead_shape else 0
+    for k in range(len(lead_shape) - 1):
+        if lead_shape[k] > 1 and lead_st[k] != lead_st[k + 1] * lead_shape[k + 1]:
+            return None
+    return o, rows, n, sr, o.strides[-1]
+
+
+def softmax(x, axis: int = -1, log: bool = False) -> Array:
+    """softmax (or log-softmax) along `axis`, stable (max subtracted): one fused kernel per call along the last
+    axis (a view of another axis is moved there first)."""
+    x = x if isinstance(x, Array) else _as_array(x)
+    nd = x.ndim
+    axis %= nd
+    if axis != nd - 1:
+        perm = [d for d in range(nd) if d != axis] + [axis]
+        inv = list(np.argsort(perm))
+        return transpose(softmax(transpose(x, perm), -1, log), inv)
+    rv = _rows_view(x)
+    if rv is None:
+        return softmax(contiguous(x), -1, log)
+    o, rows, n, sr, sc = rv
+    cells = max(1, -(-n // GROUP))
+    if cells > 64:
+        raise ValueError("softmax: rows of at most 16,384 values")
+    out = o.dtype if o.dtype.name in _FLOAT_RESULT else f32
+    r = _softmax_kernel(o.dtype, out, cells, log)(o.flat, n, o.offset, sr, sc, device=_device([o]),
+                                                   dims={"rows": rows, "cp": cells * GROUP})
+    if cells * GROUP != n:
+        r = contiguous(getitem(r, (slice(None), slice(0, n))))
+    return reshape(r, x.shape)
+
+
+def softmax_grad(y, g, log: bool = False) -> Array:
+    """Gradient of `softmax` along the last axis from its output `y` (f32) and the gradient `g` (f32)."""
+    y, g = contiguous(y), contiguous(g)
+    n = y.shape[-1]
+    rows = y.size // n
+    cells = max(1, -(-n // GROUP))
+    r = _softmax_grad_kernel(cells, log)(reshape(y, (-1,)), reshape(g, (-1,)), n,
+                                         dims={"rows": rows, "cp": cells * GROUP})
+    if cells * GROUP != n:
+        r = contiguous(getitem(r, (slice(None), slice(0, n))))
+    return reshape(r, y.shape)

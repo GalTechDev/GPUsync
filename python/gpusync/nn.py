@@ -363,12 +363,11 @@ class DropPath(Module):
     def forward(self, x):
         if not self.training or self.p == 0.0:
             return x
-        from ._linalg import _shape_carrier
-
         n = x.shape[0]
         keep = 1.0 - self.p
-        mask = _drop_mask()(_shape_carrier(n), self.generator.seed & 0xFFFFFFFF, self.generator.next(), keep,
-                            device=x.data.device if isinstance(getattr(x, "data", None), Array) else None)
+        mask = _drop_mask()(np.zeros(1, np.int32), self.generator.seed & 0xFFFFFFFF, self.generator.next(), keep,
+                            device=x.data.device if isinstance(getattr(x, "data", None), Array) else None,
+                            dims={"n": n})
         return x * A.reshape(A.Tensor(mask), (n,) + (1,) * (len(x.shape) - 1))
 
 
@@ -380,9 +379,9 @@ def _drop_mask():
         from . import _tensor
 
         _DROP.append(_tensor._jit(
-            "def drop_mask(like: gs.i32[\"n\"], seed: gs.u32, j: gs.i32, keep: gs.f32) -> gs.f32[\"n\"]:\n"
+            "def drop_mask(unused: gs.i32[\"one\"], seed: gs.u32, j: gs.i32, keep: gs.f32) -> gs.f32[\"n\"]:\n"
             "    i = gs.index()\n"
-            "    return 1.0 / keep if gs.random(seed, i, j) < keep else 0.0\n", "drop_mask"))
+            "    return 1.0 / keep if gs.random(seed, i, j) < keep else 0.0\n", "drop_mask", dims=("n",)))
     return _DROP[0]
 
 

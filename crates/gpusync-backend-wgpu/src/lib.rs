@@ -80,6 +80,7 @@ struct Candidate {
     f64: bool,
     int64: bool,
     f16: bool,
+    matrix_units: bool,
     max_buffer_bytes: u64,
     max_group: u32,
     shared_bytes: u64,
@@ -121,6 +122,12 @@ fn candidate(i: usize, a: &wgpu::Adapter) -> Option<Candidate> {
         // (`GPUSYNC_SHADER_F16=0` forces the emulation, for tests).
         f16: a.features().contains(wgpu::Features::SHADER_F16)
             && std::env::var("GPUSYNC_SHADER_F16").map_or(true, |v| v != "0"),
+        // Matrix units (simdgroup matrices on Metal), experimental in wgpu: `GPUSYNC_MATRIX_UNITS=0` turns
+        // them off.
+        // Metal only: the built-in kernels assume 32-thread simdgroups.
+        matrix_units: info.backend == wgpu::Backend::Metal
+            && a.features().contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+            && std::env::var("GPUSYNC_MATRIX_UNITS").map_or(true, |v| v != "0"),
         max_buffer_bytes: a
             .limits()
             .max_buffer_size
@@ -185,6 +192,7 @@ fn select(mut candidates: Vec<Candidate>) -> Vec<(usize, DeviceInfo)> {
                 f64_math: false,
                 int64: c.int64,
                 f16: c.f16,
+                matrix_units: c.matrix_units,
                 unified_memory: c.kind == DeviceKind::IntegratedGpu,
                 memory_bytes: None,
                 max_buffer_bytes: Some(c.max_buffer_bytes),
@@ -230,6 +238,7 @@ mod tests {
             f64: api == "vulkan",
             int64: true,
             f16: true,
+            matrix_units: false,
             max_buffer_bytes: 1 << 30,
             max_group: 256,
             shared_bytes: 16 << 10,

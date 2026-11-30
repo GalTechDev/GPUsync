@@ -72,7 +72,7 @@ class Kernel:
     """Kernel compiled on demand for each device."""
 
     def __init__(self, func, *, cast: str | None = None, compat: str = "auto", grid=None, group=None,
-                 cells=None) -> None:
+                 cells=None, dims=None, native_wgsl=None) -> None:
         if cast not in (None, "auto"):
             raise ValueError("cast: None or 'auto'")
         if compat not in ("auto", "strict"):
@@ -88,7 +88,11 @@ class Kernel:
         self._grid = grid
         self._group = group
         try:
-            spec, self._params, self._outs, self._tuple, self._fills = kernel_json(func, grid, group, cells)
+            if dims is not None and not all(isinstance(d, str) and d.isidentifier() for d in dims):
+                raise KernelDeclarationError("dims: names of dimensions, e.g. dims=(\"n\", \"m\")")
+            self._free_dims = tuple(dims or ())
+            spec, self._params, self._outs, self._tuple, self._fills = kernel_json(func, grid, group, cells, dims,
+                                                                                   native_wgsl)
         except KernelDeclarationError as e:
             raise _core.KernelSyntaxError(f"kernel '{func.__name__}': {e}") from None
         try:
@@ -174,7 +178,7 @@ class Kernel:
         if pending is not None:
             yield read(pending)
 
-    def __call__(self, *args, device=None, out=None):
+    def __call__(self, *args, device=None, out=None, dims=None):
         """Runs the kernel; returns a gs.Array, or a tuple of gs.Array if there are several outputs.
 
         With grid=: the arguments are the inputs (not the gs.Out), and the results are the gs.Out,
@@ -237,9 +241,9 @@ class Kernel:
             shapes.append((name, tuple(arr_shape)))
 
         if self._grid is not None:
-            return self._call_explicit(dev_id, arrays, keepalive, shapes, scalars, out)
+            return self._call_explicit(dev_id, arrays, keepalive, shapes, scalars, out, dims)
         if self._indexed:
-            size = self._bind_dims(shapes)
+            size = self._bind_dims(shapes, dims)
             shape = tuple(size(d) for d in self._outs[0].dims)
             scalars.extend(size(d) for d in self._dims)
         else:
@@ -267,9 +271,9 @@ class Kernel:
             results = Results(Array(h, o, dev_id) for h, o in zip(handles, outs))
         return results if self._tuple else results[0]
 
-    def _call_explicit(self, dev_id, arrays, keepalive, shapes, scalars, out):
+    def _call_explicit(self, dev_id, arrays, keepalive, shapes, scalars, out, dims=None):
         """Explicit mode: grid given by grid=, whole gs.Out outputs written by atomics."""
-        size = self._bind_dims(shapes)
+        size = self._bind_dims(shapes, dims)
         if isinstance(self._grid, str):
             dims = next(d for n, k, _, d in self._params if n == self._grid)
             grid = tuple(size(d if d is not None else f"{self._grid}.{a}") for a, d in enumerate(dims))
@@ -375,12 +379,19 @@ class Kernel:
         arrs = Results(arrs)
         return arrs if self._tuple else arrs[0]
 
-    def _bind_dims(self, shapes):
-        """Indexed kernel: size of each named dimension, from the shapes of the inputs.
+    def _bind_dims(self, shapes, dims=None):
+        """Indexed kernel: size of each named dimension, from the shapes of the inputs (and `dims=` for the
+        dimensions declared without an array).
 
         Returns `size(name)`: the size of a dimension (a name, or an integer size written in digits).
         """
-        key_shapes = tuple(shapes)
+        free = getattr(self, "_free_dims", ())
+        given = dict(dims or {})
+        if set(given) != set(free):
+            missing, extra = sorted(set(free) - set(given)), sorted(set(given) - set(free))
+            raise TypeError(f"{self.__name__}(): dims= must size {list(free)}"
+                            + (f" (missing {missing})" if missing else "") + (f" (unknown {extra})" if extra else ""))
+        key_shapes = tuple(shapes) + tuple(sorted(given.items()))
         bound = self._bound.get(key_shapes)
         if bound is not None:
             return bound
@@ -404,6 +415,11 @@ class Kernel:
                         f"{self.__name__}(): inconsistent dimension '{key}': '{who}' → {prev}, '{name}' → {size}"
                     )
                 sizes.setdefault(key, (size, name))
+        for key, v in given.items():
+            v = int(v)
+            if v < 0 or (key in sizes and sizes[key][0] != v):
+                raise _core.ShapeMismatch(f"{self.__name__}(): dims['{key}'] = {v} inconsistent")
+            sizes.setdefault(key, (v, "dims="))
         for key, (size, who) in sizes.items():
             if size >= 2**31:
                 raise _core.ShapeMismatch(f"{self.__name__}(): dimension '{key}' ({size}) beyond 2³¹ − 1")
@@ -445,12 +461,17 @@ def _check_group(group):
         raise ValueError("group: number of threads per group, integer between 1 and 1024 (e.g. group=256)")
 
 
-def kernel(func=None, *, cast: str | None = None, compat: str = "auto", grid=None, group=None, cells=None):
+def kernel(func=None, *, cast: str | None = None, compat: str = "auto", grid=None, group=None, cells=None,
+           dims=None, native_wgsl=None):
     """Decorator: `@gs.kernel`, `@gs.kernel(cast="auto")`, `@gs.kernel(compat="strict")`,
     `@gs.kernel(grid="data")` (explicit mode: gs.Out outputs written by gs.atomic_*),
     `@gs.kernel(group=256)` (thread groups: gs.shared, gs.lane, gs.barrier),
-    `@gs.kernel(group=1024, cells=8)` (8 output cells per thread, written by gs.store)."""
+    `@gs.kernel(group=1024, cells=8)` (8 output cells per thread, written by gs.store),
+    `@gs.kernel(dims=("n", "m"))` (named dimensions without an input array, given at the call:
+    `k(x, dims={"n": 10, "m": 4})`)."""
     _check_group(group)
+    # native_wgsl (internal): hand-written WGSL for devices with matrix units (built-in kernels).
+    kw = dict(cast=cast, compat=compat, grid=grid, group=group, cells=cells, dims=dims, native_wgsl=native_wgsl)
     if func is None:
-        return lambda f: Kernel(f, cast=cast, compat=compat, grid=grid, group=group, cells=cells)
-    return Kernel(func, cast=cast, compat=compat, grid=grid, group=group, cells=cells)
+        return lambda f: Kernel(f, **kw)
+    return Kernel(func, **kw)

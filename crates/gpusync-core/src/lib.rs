@@ -98,6 +98,7 @@ pub fn cpu_info() -> DeviceInfo {
         f64_math: true,
         int64: true,
         f16: false,
+        matrix_units: false,
         unified_memory: true,
         memory_bytes: None,
         max_buffer_bytes: None,
@@ -357,7 +358,14 @@ fn build(dev: &Device, k: &Kernel, wide: bool, spec: &[(usize, i64)]) -> R<Imp> 
                 metal: d.info.backend == "metal",
                 native_f16: d.info.f16,
             };
-            let src = gpusync_codegen::emit_wgsl_variant(k, spec, target).map_err(gen_err)?;
+            let src = match &k.native_wgsl {
+                // Built-in kernel with a hand-written version for matrix units.
+                Some(code) if d.info.matrix_units => gpusync_codegen::KernelSource {
+                    code: code.clone(),
+                    entry: "main".into(),
+                },
+                _ => gpusync_codegen::emit_wgsl_variant(k, spec, target).map_err(gen_err)?,
+            };
             dump(k, wide, spec, "wgsl", &src.code);
             Imp::Wg(
                 d.compile(

@@ -69,6 +69,9 @@ pub struct DeviceInfo {
     /// f16 arrays stored as the shader's native half type (wgpu with `shader-f16`). Otherwise they
     /// are 16-bit words converted in software: same results, never a reason to refuse a kernel.
     pub f16: bool,
+    /// Matrix units available to the built-in kernels (`gs.matmul`): 8×8 f32 cooperative matrices, i.e.
+    /// Metal's simdgroup matrices (wgpu's experimental `EXPERIMENTAL_COOPERATIVE_MATRIX`).
+    pub matrix_units: bool,
     /// Memory shared with the host (zero-copy possible, §8.4 of the architecture).
     pub unified_memory: bool,
     /// Global memory in bytes, if the backend exposes it (wgpu does not).
@@ -193,6 +196,7 @@ mod tests {
                         f64_math: true,
                         int64: true,
                         f16: false,
+                        matrix_units: false,
                         unified_memory: false,
                         memory_bytes: None,
                         max_buffer_bytes: None,

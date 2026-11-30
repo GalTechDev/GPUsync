@@ -15,7 +15,7 @@ import functools
 import numpy as np
 
 from ._array import Array
-from ._device import resolve
+from ._device import _by_id, resolve
 from ._types import BY_NUMPY, bf16, f16, f32
 
 TILE = 64
@@ -28,9 +28,8 @@ def _tiled(ta, tb):
     from ._kernel import kernel
     import gpusync as gs
 
-    @kernel(group=256, cells=16)
-    def matmul_tiles(a: ta["la"], b: tb["lb"], tiles: gs.i32["nb", "tm", "tn"], cells: gs.i32["t"], M: gs.i32,
-                     N: gs.i32, K: gs.i32, sab: gs.i32, sam: gs.i32, sak: gs.i32, sbb: gs.i32, sbk: gs.i32,
+    @kernel(group=256, cells=16, dims=("nb", "tm", "tn", "t"))
+    def matmul_tiles(a: ta["la"], b: tb["lb"], M: gs.i32, N: gs.i32, K: gs.i32, sab: gs.i32, sam: gs.i32, sak: gs.i32, sbb: gs.i32, sbk: gs.i32,
                      sbn: gs.i32) -> gs.f32["nb", "tm", "tn", "t"]:
         bt, ti, tj, t0 = gs.index()
         r = gs.lane()
@@ -96,8 +95,8 @@ def _untile(to):
     from ._kernel import kernel
     import gpusync as gs
 
-    @kernel
-    def matmul_untile(t: gs.f32["nb", "tm", "tn", "t"], rows: gs.i32["m"], cols: gs.i32["n"]) -> to["nb", "m", "n"]:
+    @kernel(dims=("m", "n"))
+    def matmul_untile(t: gs.f32["nb", "tm", "tn", "t"]) -> to["nb", "m", "n"]:
         bt, i, j = gs.index()
         ii = i % 64
         jj = j % 64
@@ -114,8 +113,8 @@ def _naive(ta, tb, to):
     from ._kernel import kernel
     import gpusync as gs
 
-    @kernel
-    def matmul_cells(a: ta["la"], b: tb["lb"], shape: gs.i32["nb", "m", "n"], K: gs.i32, sab: gs.i32,
+    @kernel(dims=("nb", "m", "n"))
+    def matmul_cells(a: ta["la"], b: tb["lb"], K: gs.i32, sab: gs.i32,
                      sam: gs.i32, sak: gs.i32, sbb: gs.i32, sbk: gs.i32, sbn: gs.i32) -> to["nb", "m", "n"]:
         bt, i, j = gs.index()
         s = 0.0
@@ -217,24 +216,16 @@ def matmul(a, b, *, transpose_a: bool = False, transpose_b: bool = False, out_dt
     if m == 0 or n == 0 or nb == 0:
         return Array(None, np.zeros(out_shape, to.np), dev)
     strides = (sab, sam, sak, sbb, sbk, sbn)
+    if k > 0 and dev != "cpu:0" and _by_id(dev).matrix_units:
+        return _matmul_units(fa, fb, ta, tb, to, nb, m, n, k, strides, dev, out_shape)
     if dev == "cpu:0" or k == 0:
-        r = _naive(ta, tb, to)(fa, fb, _shape_carrier(nb, m, n), k, *strides, device=dev)
+        r = _naive(ta, tb, to)(fa, fb, k, *strides, device=dev, dims={"nb": nb, "m": m, "n": n})
     else:
         tm, tn = -(-m // TILE), -(-n // TILE)
-        t = _tiled(ta, tb)(fa, fb, _shape_carrier(nb, tm, tn), _shape_carrier(TILE * TILE), m, n, k, *strides,
-                           device=dev)
-        r = _untile(to)(t, _shape_carrier(m), _shape_carrier(n), device=dev)
+        t = _tiled(ta, tb)(fa, fb, m, n, k, *strides, device=dev,
+                           dims={"nb": nb, "tm": tm, "tn": tn, "t": TILE * TILE})
+        r = _untile(to)(t, device=dev, dims={"m": m, "n": n})
     return _reshaped(r, out_shape)
-
-
-@functools.cache
-def _carrier(shape):
-    return np.zeros(shape, np.int32)
-
-
-def _shape_carrier(*shape):
-    """Small i32 array whose only role is to give its dimensions to an indexed kernel."""
-    return _carrier(tuple(int(s) for s in shape))
 
 
 def _reshaped(r: Array, shape) -> Array:
@@ -258,8 +249,8 @@ def _im2col(t):
     from ._kernel import kernel
     import gpusync as gs
 
-    @kernel
-    def conv_im2col(x: t["n", "c", "h", "w"], ck: gs.i32["r"], pos: gs.i32["p"], kh: gs.i32, kw: gs.i32,
+    @kernel(dims=("r", "p"))
+    def conv_im2col(x: t["n", "c", "h", "w"], kh: gs.i32, kw: gs.i32,
                     stride: gs.i32, pad: gs.i32, wo: gs.i32) -> t["n", "r", "p"]:
         b, r, p = gs.index()
         c = r // (kh * kw)
@@ -322,11 +313,145 @@ def conv2d(x, w, bias=None, *, stride: int = 1, padding: int = 0, out_dtype=None
     if device is None:
         device = next((v.device for v in (x, w, bias) if isinstance(v, Array)), None)
     dev = resolve(device)
-    cols = _im2col(tx)(x, _shape_carrier(c * kh * kw), _shape_carrier(ho * wo), kh, kw, stride, padding, wo,
-                       device=dev)
+    cols = _im2col(tx)(x, kh, kw, stride, padding, wo, device=dev, dims={"r": c * kh * kw, "p": ho * wo})
     y = matmul(_as_shape(w, (o, c * kh * kw)), cols, out_dtype=out_dtype, device=dev)  # (N, O, Ho·Wo)
     if bias is not None:
         if tuple(np.shape(bias)) != (o,):
             raise ValueError(f"gs.conv2d: bias of shape ({o},) expected, got {tuple(np.shape(bias))}")
         y = _add_bias(BY_NUMPY[np.dtype(y.dtype)], _dtype_of(bias))(y, bias, device=dev)
     return _reshaped(y, (n, o, ho, wo))
+
+
+# ───────────────────────────── matrix units (Metal simdgroup matrices) ─────────────────────────────
+
+
+def _native_matmul_wgsl(bk: int = 32) -> str:
+    """Native WGSL of `_mu_kernel` (same bindings and parameters as the generated module): a 64 × 64 output
+    tile per group of 128 threads (4 simdgroups of 32, a 32 × 32 quadrant each: 4 × 4 cooperative 8 × 8
+    f32 accumulators), k by steps of 32 staged in shared memory; padded output (nb, mp, np)."""
+    acc = [f"c{i}{j}" for i in range(4) for j in range(4)]
+    lines = [
+        "enable wgpu_cooperative_matrix;",
+        "// GPUsync — gs.matmul on matrix units (native WGSL, simdgroup matrices)",
+        "@group(0) @binding(0) var<storage, read> p0_a: array<f32>;",
+        "@group(0) @binding(1) var<storage, read> p1_b: array<f32>;",
+        "@group(0) @binding(2) var<storage, read_write> gs_out0: array<f32>;",
+        "@group(0) @binding(3) var<storage, read> gs_params: array<u32>;",
+        f"var<workgroup> tile_a: array<f32, {64 * bk}>;  // 64 rows × {bk} values of k",
+        f"var<workgroup> tile_b: array<f32, {64 * bk}>;  // {bk} values of k × 64 columns",
+        "@compute @workgroup_size(128)",
+        "fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32, "
+        "@builtin(num_workgroups) nwg: vec3<u32>) {",
+        "    let wg = wid.x + wid.y * nwg.x;",
+        "    if (wg * 128u >= gs_params[17]) { return; }",
+        "    let M = bitcast<i32>(gs_params[0]);",
+        "    let N = bitcast<i32>(gs_params[1]);",
+        "    let K = bitcast<i32>(gs_params[2]);",
+        "    let sab = bitcast<i32>(gs_params[3]);",
+        "    let sam = bitcast<i32>(gs_params[4]);",
+        "    let sak = bitcast<i32>(gs_params[5]);",
+        "    let sbb = bitcast<i32>(gs_params[6]);",
+        "    let sbk = bitcast<i32>(gs_params[7]);",
+        "    let sbn = bitcast<i32>(gs_params[8]);",
+        "    let mp = gs_params[12];",
+        "    let np = gs_params[13];",
+        "    let row0 = gs_params[14];",
+        "    let obase = gs_params[16];",
+        "    let tiles_j = np / 64u;",
+        "    let per_batch = (mp / 64u) * tiles_j;",
+        "    let bl = wg / per_batch;  // batch, relative to this launch",
+        "    let bt = i32(bl + row0);",
+        "    let rem = wg % per_batch;",
+        "    let ti = rem / tiles_j;",
+        "    let tj = rem % tiles_j;",
+        "    let sg = lid / 32u;",
+        "    let qr = (sg / 2u) * 32u;",
+        "    let qc = (sg % 2u) * 32u;",
+    ]
+    lines += [f"    var {c}: coop_mat8x8<f32, C>;" for c in acc]
+    lines += [
+        "    let inside = i32(ti * 64u + 64u) <= M && i32(tj * 64u + 64u) <= N;",
+        "    let abase = bt * sab + i32(ti * 64u) * sam;",
+        "    let bbase = bt * sbb + i32(tj * 64u) * sbn;",
+        f"    for (var k0 = 0i; k0 < K; k0 = k0 + {bk}i) {{",
+        f"        if (inside && k0 + {bk}i <= K) {{",
+        "            // interior tile: no bounds checks",
+        f"            for (var e = lid; e < {64 * bk}u; e = e + 128u) {{",
+        f"                tile_a[e] = p0_a[abase + i32(e / {bk}u) * sam + (k0 + i32(e % {bk}u)) * sak];",
+        "                tile_b[e] = p1_b[bbase + (k0 + i32(e / 64u)) * sbk + i32(e % 64u) * sbn];",
+        "            }",
+        "        } else {",
+        f"            for (var e = lid; e < {64 * bk}u; e = e + 128u) {{",
+        f"                let gi = i32(ti * 64u + e / {bk}u);",
+        f"                let gk = k0 + i32(e % {bk}u);",
+        "                var va = 0.0f;",
+        "                if (gi < M && gk < K) { va = p0_a[bt * sab + gi * sam + gk * sak]; }",
+        "                tile_a[e] = va;",
+        "                let hk = k0 + i32(e / 64u);",
+        "                let gj = i32(tj * 64u + e % 64u);",
+        "                var vb = 0.0f;",
+        "                if (hk < K && gj < N) { vb = p1_b[bt * sbb + hk * sbk + gj * sbn]; }",
+        "                tile_b[e] = vb;",
+        "            }",
+        "        }",
+        "        workgroupBarrier();",
+        f"        for (var kk = 0u; kk < {bk}u; kk = kk + 8u) {{",
+    ]
+    for i in range(4):
+        lines.append(f"            let a{i} = coopLoadT<coop_mat8x8<f32, A>>(&tile_a[(qr + {8 * i}u) * {bk}u + kk], {bk}u);")
+    for j in range(4):
+        lines.append(f"            let b{j} = coopLoadT<coop_mat8x8<f32, B>>(&tile_b[kk * 64u + qc + {8 * j}u], 64u);")
+    for i in range(4):
+        for j in range(4):
+            lines.append(f"            c{i}{j} = coopMultiplyAdd(a{i}, b{j}, c{i}{j});")
+    lines += [
+        "        }",
+        "        workgroupBarrier();",
+        "    }",
+        "    let base = obase + bl * mp * np + (ti * 64u + qr) * np + tj * 64u + qc;",
+    ]
+    for i in range(4):
+        for j in range(4):
+            lines.append(f"    coopStoreT(c{i}{j}, &gs_out0[base + {8 * i}u * np + {8 * j}u], np);")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def _matmul_units(fa, fb, ta, tb, to, nb, m, n, k, strides, dev, out_shape):
+    """gs.matmul on matrix units: f32 operands (16-bit ones converted on the device first), 64 × 64 tiles,
+    the padding cropped (a copy only when M or N is not a multiple of 64)."""
+    from . import _tensor
+
+    fa = fa if ta == f32 else _tensor.astype(fa, f32)
+    fb = fb if tb == f32 else _tensor.astype(fb, f32)
+    mp, np_ = -(-m // TILE) * TILE, -(-n // TILE) * TILE
+    r = _mu_kernel()(fa, fb, m, n, k, *strides, device=dev, dims={"nb": nb, "mp": mp, "np": np_})
+    if (mp, np_) != (m, n):
+        r = _tensor.contiguous(_tensor.getitem(r, (slice(None), slice(0, m), slice(0, n))))
+    if to != f32:
+        r = _tensor.astype(r, to)
+    return _reshaped(r, out_shape)
+
+
+@functools.cache
+def _mu_kernel():
+    """f32 matrix product on matrix units: the DSL body is the definition (and the fallback), the native
+    WGSL above replaces it on devices with `matrix_units`. Output padded to multiples of 64."""
+    from ._kernel import kernel
+    import gpusync as gs
+
+    @kernel(group=128, cells=32, dims=("nb", "mp", "np"), native_wgsl=_native_matmul_wgsl())
+    def matmul_mu(a: gs.f32["la"], b: gs.f32["lb"], M: gs.i32, N: gs.i32, K: gs.i32, sab: gs.i32, sam: gs.i32,
+                  sak: gs.i32, sbb: gs.i32, sbk: gs.i32, sbn: gs.i32) -> gs.f32["nb", "mp", "np"]:
+        bt, i0, j0 = gs.index()
+        npad = (N + 63) // 64 * 64
+        for c in range(32):
+            i = i0 + (j0 + c * 128) // npad
+            j = (j0 + c * 128) % npad
+            s = 0.0
+            if i < M and j < N:
+                for k in range(K):
+                    s += a[bt * sab + i * sam + k * sak] * b[bt * sbb + k * sbk + j * sbn]
+            gs.store(c, s)
+
+    return matmul_mu

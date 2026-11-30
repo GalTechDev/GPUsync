@@ -386,11 +386,11 @@ def _k_colsum(t):
     """Partial column sums: out[p, c] = Σ x[r, c] over r ≡ p (mod P), coalesced reads."""
     kernel, gs = _kernel()
 
-    @kernel
-    def ad_colsum(x: t["r", "c"], parts: gs.i32["p"]) -> gs.f32["p", "c"]:
+    @kernel(dims=("p",))
+    def ad_colsum(x: t["r", "c"], parts: gs.i32) -> gs.f32["p", "c"]:
         p, c = gs.index()
         s = 0.0
-        for r in range(p, x.shape[0], parts.shape[0]):
+        for r in range(p, x.shape[0], parts):
             s += x[r, c]
         return s
     return ad_colsum
@@ -481,10 +481,6 @@ def _k_col2im(tx):
 # ───────────────────────────── helpers ─────────────────────────────
 
 
-def _carrier(*shape):
-    return _linalg._shape_carrier(*shape)
-
-
 def _as_f32(g):
     if isinstance(g, Tensor):
         g = g.data
@@ -508,9 +504,9 @@ def _colsum(x2d):
     r, c = x2d.shape
     t = _gs_type(x2d)
     parts = builtins.max(1, builtins.min(r, 65536 // builtins.max(c, 1)))
-    p = _k_colsum(t)(x2d, _carrier(parts), device=_device_of(x2d))
+    p = _k_colsum(t)(x2d, parts, device=_device_of(x2d), dims={"p": parts})
     if parts > 1:
-        p = _k_colsum(f32)(p, _carrier(1))
+        p = _k_colsum(f32)(p, 1, dims={"p": 1})
     return _flat(p, (c,))
 
 
@@ -739,8 +735,8 @@ class _Conv2d(Function):
     def forward(ctx, x, w, bias=None, stride=1, padding=0):
         n, c, h, wd, o, kh, kw, ho, wo = _linalg._conv_geometry(x.shape, w.shape, stride, padding)
         dev = _device_of(x, w, bias)
-        cols = _linalg._im2col(_gs_type(x))(x, _carrier(c * kh * kw), _carrier(ho * wo), kh, kw, stride, padding,
-                                            wo, device=dev)
+        cols = _linalg._im2col(_gs_type(x))(x, kh, kw, stride, padding, wo, device=dev,
+                                            dims={"r": c * kh * kw, "p": ho * wo})
         w2 = _flat(w, (o, c * kh * kw))
         ctx.save_for_backward(cols, w2, x)
         ctx.geo = (n, c, h, wd, o, kh, kw, ho, wo, stride, padding, tuple(w.shape))
@@ -870,31 +866,30 @@ def var(x, axis=None, keepdims: bool = False) -> Tensor:
 
 
 class _Softmax(Function):
+    """Fused kernels (one group of threads per row) for the forward and backward passes."""
+
     @staticmethod
     def forward(ctx, x, axis, log):
         T = _tensor_ops()
-        m = T.reduce(x, "max", axis, keepdims=True)
-        z = T.elementwise("a0 - a1", [x, m], f32)
-        e = T.elementwise("gs.exp(a0)", [z], f32)
-        s = T.reduce(e, "sum", axis, keepdims=True)
-        ctx.axis, ctx.log = axis, log
-        if log:
-            y = T.elementwise("a0 - gs.log(a1)", [z, s], f32)
-        else:
-            y = T.elementwise("a0 / a1", [e, s], f32)
+        x = x if isinstance(x, Array) else Array(None, np.asarray(x), "cpu:0")
+        nd = len(x.shape)
+        ctx.axis, ctx.log = axis % nd, log
+        y = T.softmax(x, ctx.axis, log)
         ctx.save_for_backward(y)
-        out = _gs_type(x)
-        return y if out == f32 or out.name not in ("f16", "bf16", "f64") else T.astype(y, out)
+        return y
 
     @staticmethod
     def backward(ctx, g):
         T = _tensor_ops()
         (y,) = ctx.saved
-        if ctx.log:
-            s = T.reduce(g, "sum", ctx.axis, keepdims=True)
-            return T.elementwise("a0 - gs.exp(a1) * a2", [g, y, s], f32), None, None
-        s = T.reduce(T.elementwise("a0 * a1", [g, y], f32), "sum", ctx.axis, keepdims=True)
-        return T.elementwise("a1 * (a0 - a2)", [g, y, s], f32), None, None
+        y = _as_f32(y)
+        nd = len(y.shape)
+        if ctx.axis != nd - 1:
+            perm = [d for d in range(nd) if d != ctx.axis] + [ctx.axis]
+            inv = list(np.argsort(perm))
+            r = T.softmax_grad(T.transpose(y, perm), T.transpose(_as_f32(g), perm), ctx.log)
+            return T.transpose(r, inv), None, None
+        return T.softmax_grad(y, _as_f32(g), ctx.log), None, None
 
 
 def softmax(x, axis: int = -1) -> Tensor:
