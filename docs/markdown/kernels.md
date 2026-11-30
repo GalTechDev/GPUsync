@@ -324,6 +324,16 @@ ref = gs.bf16.decode(x) @ gs.bf16.decode(w).T
 assert np.allclose(gs.bf16.decode(y), ref, rtol=2**-7, atol=1e-3)
 ```
 
+`gs.conv2d(x, w, bias=None, stride=1, padding=0)` is a 2-D convolution (NCHW, as `torch.nn.functional.conv2d`),
+built the same way: a kernel lays out the image patches (im2col), then `gs.matmul` multiplies them by the weights.
+
+```python
+x = gs.bf16.encode(np.random.rand(4, 3, 32, 32))        # CIFAR images
+w = gs.bf16.encode(np.random.randn(32, 3, 3, 3) * 0.2)
+y = gs.conv2d(x, w, stride=2, padding=1)                 # the stem: (4, 32, 16, 16)
+assert y.shape == (4, 32, 16, 16)
+```
+
 ## The Python function stays usable
 
 Outside a kernel, `gs.sqrt`, `gs.exp`… are the matching NumPy functions, and `kernel.py_func` is the original

@@ -66,14 +66,14 @@ from ._device import (
 )
 from ._kernel import Kernel, OutOfBounds, OutOfMemory, kernel
 from ._random import Generator
-from ._linalg import matmul
+from ._linalg import conv2d, matmul
 from ._math import *  # noqa: F403  (sqrt, exp, … usable in kernels)
 from ._math import __all__ as _math_all
 from ._types import Out, bf16, f16, f32, f64, i32, i64, u32, u64
 from ._window import Window
 
 __all__ = [
-    "kernel", "Kernel", "Array", "Window", "batch", "sync", "Generator", "matmul",
+    "kernel", "Kernel", "Array", "Window", "batch", "sync", "Generator", "matmul", "conv2d",
     "devices", "backends", "Device", "BackendStatus",
     "device", "default_device", "set_default_device", "set_memory_budget",
     "f32", "f64", "i32", "u32", "i64", "u64", "f16", "bf16", "Out",

@@ -241,3 +241,84 @@ def _reshaped(r: Array, shape) -> Array:
     if r._ready:
         return Array(None, r._host.reshape(shape), r.device)
     return Array(r._handle, None, r.device, shape=tuple(shape), dtype=r.dtype)
+
+
+# ───────────────────────────── convolution ─────────────────────────────
+
+
+@functools.cache
+def _im2col(t):
+    """(N, C, H, W) → columns (N, C·kh·kw, Ho·Wo) of the convolution, zero outside the image (padding)."""
+    from ._kernel import kernel
+    import gpusync as gs
+
+    @kernel
+    def conv_im2col(x: t["n", "c", "h", "w"], ck: gs.i32["r"], pos: gs.i32["p"], kh: gs.i32, kw: gs.i32,
+                    stride: gs.i32, pad: gs.i32, wo: gs.i32) -> t["n", "r", "p"]:
+        b, r, p = gs.index()
+        c = r // (kh * kw)
+        q = r % (kh * kw)
+        ii = (p // wo) * stride - pad + q // kw
+        jj = (p % wo) * stride - pad + q % kw
+        v = 0.0
+        if ii >= 0 and ii < x.shape[2] and jj >= 0 and jj < x.shape[3]:
+            v = x[b, c, ii, jj]
+        return v
+
+    return conv_im2col
+
+
+@functools.cache
+def _add_bias(t, tb):
+    from ._kernel import kernel
+    import gpusync as gs
+
+    @kernel
+    def conv_bias(y: t["n", "o", "p"], bias: tb["o"]) -> t["n", "o", "p"]:
+        b, o, p = gs.index()
+        return y[b, o, p] + bias[o]
+
+    return conv_bias
+
+
+def _as_shape(x, shape):
+    """Same data, another shape (NumPy reshape, or a gs.Array sharing its buffer)."""
+    if isinstance(x, Array):
+        return _reshaped(x, shape)
+    return np.ascontiguousarray(x).reshape(shape)
+
+
+def _conv_geometry(x_shape, w_shape, stride, padding):
+    if len(x_shape) != 4 or len(w_shape) != 4:
+        raise ValueError(f"gs.conv2d: x (N, C, H, W) and w (O, C, kh, kw) expected, got {tuple(x_shape)} and {tuple(w_shape)}")
+    n, c, h, wd = x_shape
+    o, cw, kh, kw = w_shape
+    if c != cw:
+        raise ValueError(f"gs.conv2d: x has {c} channels, w expects {cw}")
+    ho = (h + 2 * padding - kh) // stride + 1
+    wo = (wd + 2 * padding - kw) // stride + 1
+    if ho <= 0 or wo <= 0 or stride < 1 or padding < 0:
+        raise ValueError(f"gs.conv2d: empty output (image {h}×{wd}, kernel {kh}×{kw}, stride {stride}, padding {padding})")
+    return n, c, h, wd, o, kh, kw, ho, wo
+
+
+def conv2d(x, w, bias=None, *, stride: int = 1, padding: int = 0, out_dtype=None, device=None) -> Array:
+    """2-D convolution (cross-correlation, as `torch.nn.functional.conv2d`), NCHW layout.
+
+    `x` (N, C, H, W), `w` (O, C, kh, kw), `bias` (O,) or None; f32, f16 or bf16 (accumulated in f32).
+    Computed as im2col (a kernel builds the (N, C·kh·kw, Ho·Wo) columns) followed by `gs.matmul`.
+    Returns a `gs.Array` (N, O, Ho, Wo), Ho = (H + 2·padding − kh) // stride + 1 (same for Wo).
+    """
+    tx, tw = _dtype_of(x), _dtype_of(w)
+    n, c, h, wd, o, kh, kw, ho, wo = _conv_geometry(x.shape, w.shape, stride, padding)
+    if device is None:
+        device = next((v.device for v in (x, w, bias) if isinstance(v, Array)), None)
+    dev = resolve(device)
+    cols = _im2col(tx)(x, _shape_carrier(c * kh * kw), _shape_carrier(ho * wo), kh, kw, stride, padding, wo,
+                       device=dev)
+    y = matmul(_as_shape(w, (o, c * kh * kw)), cols, out_dtype=out_dtype, device=dev)  # (N, O, Ho·Wo)
+    if bias is not None:
+        if tuple(np.shape(bias)) != (o,):
+            raise ValueError(f"gs.conv2d: bias of shape ({o},) expected, got {tuple(np.shape(bias))}")
+        y = _add_bias(BY_NUMPY[np.dtype(y.dtype)], _dtype_of(bias))(y, bias, device=dev)
+    return _reshaped(y, (n, o, ho, wo))
