@@ -678,6 +678,11 @@ const HELPERS: &[(Helper, &str)] = &[
         Helper::ErfF32,
         "fn gs_erf_f32(x: f32) -> f32 {\n    let a = abs(x);\n    if (a < 0.75f) {\n        let z = x * x;\n        return 1.1283792f * x * (1.0f + z * (-0.33333334f + z * (0.1f + z * (-0.023809524f + z * (0.0046296297f + z * (-0.00075757576f + z * (0.00010683761f + z * (-1.3227513e-5f + z * 1.4589169e-6f))))))));\n    }\n    let t = 1.0f / (1.0f + 0.5f * a);\n    let erfc = t * exp(-a * a - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));\n    return sign(x) * (1.0f - erfc);\n}",
     ),
+    // Philox4x32-10 (same algorithm as `gpusync_ir::philox4x32`); WGSL has no mul_hi: 16-bit halves.
+    (
+        Helper::Philox,
+        "fn gs_mulhi32(a: u32, b: u32) -> u32 {\n    let al = a & 0xffffu; let ah = a >> 16u; let bl = b & 0xffffu; let bh = b >> 16u;\n    let lh = al * bh; let hl = ah * bl;\n    let mid = ((al * bl) >> 16u) + (lh & 0xffffu) + (hl & 0xffffu);\n    return ah * bh + (lh >> 16u) + (hl >> 16u) + (mid >> 16u);\n}\nfn gs_philox(k0: u32, k1: u32, c0: u32, c1: u32, c2: u32, c3: u32) -> vec4<u32> {\n    var c = vec4<u32>(c0, c1, c2, c3);\n    var k = vec2<u32>(k0, k1);\n    for (var r = 0; r < 10; r = r + 1) {\n        let h0 = gs_mulhi32(0xD2511F53u, c.x); let l0 = 0xD2511F53u * c.x;\n        let h1 = gs_mulhi32(0xCD9E8D57u, c.z); let l1 = 0xCD9E8D57u * c.z;\n        c = vec4<u32>(h1 ^ c.y ^ k.x, l1, h0 ^ c.w ^ k.y, l0);\n        k = k + vec2<u32>(0x9E3779B9u, 0xBB67AE85u);\n    }\n    return c;\n}\nfn gs_random_u32(k0: u32, k1: u32, c0: u32, c1: u32, c2: u32, c3: u32) -> u32 {\n    return gs_philox(k0, k1, c0, c1, c2, c3).x;\n}\nfn gs_random(k0: u32, k1: u32, c0: u32, c1: u32, c2: u32, c3: u32) -> f32 {\n    return f32(gs_philox(k0, k1, c0, c1, c2, c3).x >> 8u) * 5.9604645e-8f;\n}\nfn gs_randn(k0: u32, k1: u32, c0: u32, c1: u32, c2: u32, c3: u32) -> f32 {\n    let o = gs_philox(k0, k1, c0, c1, c2, c3);\n    let u1 = (f32(o.x >> 8u) + 1.0f) * 5.9604645e-8f;\n    let u2 = f32(o.y >> 8u) * 5.9604645e-8f;\n    return sqrt(-2.0f * log(u1)) * cos(6.2831855f * u2);\n}",
+    ),
     // WGSL pow is only defined for x ≥ 0: restore the C / Python semantics.
     (
         Helper::PowF32,

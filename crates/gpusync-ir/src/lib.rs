@@ -458,6 +458,12 @@ pub enum Intrinsic {
     Expm1,
     /// `1 / sqrt(x)` (`gs.rsqrt`), with the GPU's fast instruction.
     Rsqrt,
+    /// Counter-based random numbers (Philox4x32-10, [`philox4x32`]). Arguments, all u32:
+    /// key (k0, k1), counter (c0, c1, c2, c3). `RandU32`: first output word; `Rand`: uniform f32
+    /// in [0, 1) from its top 24 bits; `RandN`: standard normal f32 (Box-Muller on the first two words).
+    RandU32,
+    Rand,
+    RandN,
 }
 
 impl Intrinsic {
@@ -469,6 +475,7 @@ impl Intrinsic {
             | Intrinsic::Min
             | Intrinsic::Max
             | Intrinsic::MulHi => 2,
+            Intrinsic::RandU32 | Intrinsic::Rand | Intrinsic::RandN => 6,
             _ => 1,
         }
     }
@@ -561,6 +568,9 @@ impl Intrinsic {
             Intrinsic::Log1p => "gs.log1p",
             Intrinsic::Expm1 => "gs.expm1",
             Intrinsic::Rsqrt => "gs.rsqrt",
+            Intrinsic::RandU32 => "gs.random_u32",
+            Intrinsic::Rand => "gs.random",
+            Intrinsic::RandN => "gs.randn",
         }
     }
 }
@@ -691,6 +701,36 @@ pub fn visit_exprs(block: &Block, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
+/// Philox4x32-10 (Salmon et al., "Parallel random numbers: as easy as 1, 2, 3", SC 2011): 4 random
+/// words for counter `c` and key `k`. Same function in every emitter and in the Python host code.
+pub fn philox4x32(k: [u32; 2], c: [u32; 4]) -> [u32; 4] {
+    let (mut k, mut c) = (k, c);
+    for _ in 0..10 {
+        let p0 = 0xD251_1F53u64 * c[0] as u64;
+        let p1 = 0xCD9E_8D57u64 * c[2] as u64;
+        c = [
+            (p1 >> 32) as u32 ^ c[1] ^ k[0],
+            p1 as u32,
+            (p0 >> 32) as u32 ^ c[3] ^ k[1],
+            p0 as u32,
+        ];
+        k = [k[0].wrapping_add(0x9E37_79B9), k[1].wrapping_add(0xBB67_AE85)];
+    }
+    c
+}
+
+/// Uniform f32 in [0, 1) from a random word (its top 24 bits: every value is exact).
+pub fn uniform_f32(w: u32) -> f32 {
+    (w >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+/// Standard normal f32 from two random words (Box-Muller; the first one gives a uniform in (0, 1]).
+pub fn normal_f32(w0: u32, w1: u32) -> f32 {
+    let u1 = ((w0 >> 8) as f32 + 1.0) * (1.0 / 16_777_216.0);
+    let u2 = uniform_f32(w1);
+    (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+}
+
 /// f16 bits → f32 (exact).
 pub fn f16_to_f32(bits: u16) -> f32 {
     half::f16::from_bits(bits).to_f32()
@@ -807,6 +847,28 @@ mod tests {
         assert_eq!(mod_f64(-7.5, 2.0), 0.5);
         assert_eq!(mod_f64(7.5, -2.0), -0.5);
         assert_eq!(mod_f32(-1.0, 3.0), 2.0);
+    }
+
+    #[test]
+    fn philox_known_answers() {
+        // Random123 known-answer tests (kat_vectors, philox4x32_10).
+        assert_eq!(
+            philox4x32([0, 0], [0, 0, 0, 0]),
+            [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8]
+        );
+        assert_eq!(
+            philox4x32([u32::MAX; 2], [u32::MAX; 4]),
+            [0x408f276d, 0x41c83b0e, 0xa20bc7c6, 0x6d5451fd]
+        );
+        assert_eq!(
+            philox4x32(
+                [0xa4093822, 0x299f31d0],
+                [0x243f6a88, 0x85a308d3, 0x13198a2e, 0x03707344]
+            ),
+            [0xd16cfe09, 0x94fdcceb, 0x5001e420, 0x24126ea1]
+        );
+        assert_eq!(uniform_f32(u32::MAX), 1.0 - 2f32.powi(-24));
+        assert_eq!(uniform_f32(0), 0.0);
     }
 
     #[test]

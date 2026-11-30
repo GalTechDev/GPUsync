@@ -2263,6 +2263,10 @@ impl Lowerer<'_> {
             }));
         }
 
+        if let (Some("gpusync"), "random" | "randn" | "random_u32") = (module, fname) {
+            return self.random(fname, vals);
+        }
+
         let f = match (module, fname) {
             (None, "abs") | (Some("gpusync"), "abs") => Intrinsic::Abs,
             (None, "min") | (Some("gpusync"), "min") => Intrinsic::Min,
@@ -2328,6 +2332,59 @@ impl Lowerer<'_> {
             return Ok(Val::E(cast(e, Scalar::I32)));
         }
         Ok(v)
+    }
+
+    /// `gs.random(seed, i, j=0)`, `gs.randn(...)`, `gs.random_u32(...)`: Philox4x32-10 with key = seed
+    /// (64 bits: low, high) and counter = (i low, j low, i high, j high). Integers of any width; a
+    /// 32-bit value has a high word of 0 (a negative i32 counts as its bits, as in `gs.u32(i)`).
+    fn random(&mut self, fname: &str, vals: Vec<Val>) -> R<Val> {
+        if !(2..=3).contains(&vals.len()) {
+            return Err(self.e(
+                ErrorKind::Syntax,
+                format!("gs.{fname}(seed, i, j=0): e.g. gs.{fname}(seed, i, step)"),
+            ));
+        }
+        let mut words = Vec::new(); // (low, high) of seed, i, j
+        for (k, v) in vals.into_iter().enumerate() {
+            let what = ["seed", "i", "j"][k];
+            let u32c = |x: i64| ex(Scalar::U32, ExprKind::Const(Const::U32(x as u32)));
+            let pair = match v {
+                Val::Lit(Lit::Int(x)) => (u32c(x), u32c(x >> 32)),
+                Val::Lit(Lit::Bool(b)) => (u32c(b as i64), u32c(0)),
+                v if v.ty().is_int() => {
+                    let e = self.materialize(v)?;
+                    if e.ty.is_int64() {
+                        let n32 = ex(e.ty, ExprKind::Const(if e.ty == Scalar::I64 {
+                            Const::I64(32)
+                        } else {
+                            Const::U64(32)
+                        }));
+                        let hi = ex(e.ty, ExprKind::Binary(BinOp::Shr, Box::new(e.clone()), Box::new(n32)));
+                        (cast(e, Scalar::U32), cast(hi, Scalar::U32))
+                    } else {
+                        (cast(e, Scalar::U32), u32c(0))
+                    }
+                }
+                v => {
+                    return Err(self.e(
+                        ErrorKind::Type,
+                        format!("gs.{fname}: '{what}' must be an integer ({} received)", v.ty()),
+                    ));
+                }
+            };
+            words.push(pair);
+        }
+        if words.len() == 2 {
+            let z = || ex(Scalar::U32, ExprKind::Const(Const::U32(0)));
+            words.push((z(), z()));
+        }
+        let [(s0, s1), (i0, i1), (j0, j1)]: [(Expr, Expr); 3] = words.try_into().unwrap();
+        let (f, ty) = match fname {
+            "random" => (Intrinsic::Rand, Scalar::F32),
+            "randn" => (Intrinsic::RandN, Scalar::F32),
+            _ => (Intrinsic::RandU32, Scalar::U32),
+        };
+        Ok(Val::E(ex(ty, ExprKind::Call(f, vec![s0, s1, i0, j0, i1, j1]))))
     }
 
     fn intrinsic(&mut self, f: Intrinsic, vals: Vec<Val>, fname: &str) -> R<Val> {

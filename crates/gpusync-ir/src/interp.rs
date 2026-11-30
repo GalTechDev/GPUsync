@@ -1018,6 +1018,21 @@ fn mulhi(a: Const, b: Const) -> Const {
 
 fn intrinsic(f: Intrinsic, v: &[Const]) -> Const {
     use Intrinsic::*;
+    if matches!(f, RandU32 | Rand | RandN) {
+        let w: Vec<u32> = v
+            .iter()
+            .map(|c| match convert(*c, Scalar::U32) {
+                Const::U32(x) => x,
+                _ => 0,
+            })
+            .collect();
+        let r = crate::philox4x32([w[0], w[1]], [w[2], w[3], w[4], w[5]]);
+        return match f {
+            RandU32 => Const::U32(r[0]),
+            Rand => Const::F32(crate::uniform_f32(r[0])),
+            _ => Const::F32(crate::normal_f32(r[0], r[1])),
+        };
+    }
     match (f, v) {
         (MulHi, [a, b]) => mulhi(*a, *b),
         (PopCount, [Const::I32(x)]) => Const::I32(x.count_ones() as i32),

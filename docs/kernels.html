@@ -189,6 +189,20 @@ GAIN = <span class="tk-num">3.0</span>                                  <span cl
 
 <span class="tk-kw">assert</span> np.allclose(gained(np.array([<span class="tk-num">4.0</span>], np.float32)), <span class="tk-num">10.0</span>)</code></pre></div>
 <p>A global constant is frozen when the kernel is decorated: changing it afterwards does not change the kernel.</p>
+<h2 id="random-numbers"><a class="anchor" href="#random-numbers" aria-hidden="true">#</a>Random numbers</h2>
+<p><code>gs.random(seed, i, j)</code> (uniform f32 in [0, 1)), <code>gs.randn(seed, i, j)</code> (standard normal f32) and <code>gs.random_u32(seed, i, j)</code> are counter-based (Philox4x32-10): pure functions of their integer arguments, without state, the same value on every device for the same <code>(seed, i, j)</code> (<code>j</code> may be left out: 0). The usual pattern: <code>i</code> the element, <code>j</code> the step or the draw. Seed and counters may be 64-bit (<code>gs.u64</code>).</p>
+<p>On the host, <code>gs.Generator(seed)</code> keeps the stream's state, two integers easy to checkpoint: <code>gen.next()</code> reserves a new <code>j</code>, <code>gen.state</code> / <code>gen.state = saved</code> save and restore it, and <code>gen.random(shape)</code> / <code>gen.randn(shape)</code> draw on the host with the same stream (element <code>i</code> of the flattened array is <code>gs.random(seed, i, j)</code>).</p>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>
+<span class="tk-kw">def</span> noisy(x: <span class="tk-gs">gs.f32</span>[<span class="tk-str">"n"</span>], seed: <span class="tk-gs">gs.u32</span>, j: <span class="tk-gs">gs.i32</span>) -&gt; <span class="tk-gs">gs.f32</span>[<span class="tk-str">"n"</span>]:
+    i = <span class="tk-gs">gs.index</span>()
+    <span class="tk-kw">return</span> x[i] + <span class="tk-num">0.1</span> * <span class="tk-gs">gs.randn</span>(seed, i, j)
+
+gen = <span class="tk-gs">gs.Generator</span>(seed=<span class="tk-num">7</span>)
+x = np.zeros(<span class="tk-num">100_000</span>, np.float32)
+y = np.asarray(noisy(x, gen.seed, gen.next()))
+<span class="tk-kw">assert</span> abs(y.std() - <span class="tk-num">0.1</span>) &lt; <span class="tk-num">0.002</span>
+saved = gen.state                       <span class="tk-com"># {"seed": 7, "offset": 1}</span>
+<span class="tk-kw">assert</span> np.array_equal(<span class="tk-gs">gs.random</span>(<span class="tk-num">7</span>, np.arange(<span class="tk-num">5</span>), <span class="tk-num">0</span>), <span class="tk-gs">gs.Generator</span>(<span class="tk-num">7</span>).random(<span class="tk-num">5</span>))</code></pre></div>
 <h2 id="the-python-function-stays-usable"><a class="anchor" href="#the-python-function-stays-usable" aria-hidden="true">#</a>The Python function stays usable</h2>
 <p>Outside a kernel, <code>gs.sqrt</code>, <code>gs.exp</code>… are the matching NumPy functions, and <code>kernel.py_func</code> is the original function: an element-wise kernel written with <code>gs.*</code> functions also runs in plain NumPy, which is handy to compare.</p>
 <div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-kw">assert</span> np.allclose(blend.py_func(a, b, <span class="tk-num">0.25</span>), blend(a, b, <span class="tk-num">0.25</span>))</code></pre></div>
@@ -196,7 +210,7 @@ GAIN = <span class="tk-num">3.0</span>                                  <span cl
 <h2 id="compilation"><a class="anchor" href="#compilation" aria-hidden="true">#</a>Compilation</h2>
 <p>A kernel is translated once when it is decorated (type checking, internal representation), then compiled for a device on the first call that runs it there. Later calls reuse the compiled code. <code>kernel.source(target)</code> shows the generated code (<code>"cuda"</code>, <code>"opencl"</code>, <code>"wgsl"</code> or <code>"ir"</code>):</p>
 <div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code>print(blend.source(<span class="tk-str">"opencl"</span>))</code></pre></div><nav class="pager"><a href="installation.html"><span class="dir">← Previous</span><span class="name">Installation</span></a><a class="next" href="results.html"><span class="dir">Next →</span><span class="name">Results and data</span></a></nav></article>
-<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#element-wise">Element-wise</a><a href="#indexed">Indexed</a><a href="#types">Types</a><a href="#what-you-can-write-in-a-kernel">What you can write in a kernel</a><a href="#the-python-function-stays-usable">The Python function stays usable</a><a href="#compilation">Compilation</a></aside>
+<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#element-wise">Element-wise</a><a href="#indexed">Indexed</a><a href="#types">Types</a><a href="#what-you-can-write-in-a-kernel">What you can write in a kernel</a><a href="#random-numbers">Random numbers</a><a href="#the-python-function-stays-usable">The Python function stays usable</a><a href="#compilation">Compilation</a></aside>
 </main>
 <footer class="footer"><span>GPUsync · GPU kernels in Python · CUDA, Metal, Vulkan, DX12, OpenCL</span><span>Generated from docs/markdown by tools/build_pages.py</span></footer>
 </div>

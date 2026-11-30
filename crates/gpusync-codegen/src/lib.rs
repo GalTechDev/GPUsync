@@ -80,6 +80,8 @@ pub(crate) enum Helper {
     ErfF32,
     Log1pF32,
     Expm1F32,
+    /// Philox4x32-10 and `gs.random`, `gs.randn`, `gs.random_u32`.
+    Philox,
 }
 
 pub(crate) const BITS_SHL: u8 = 0;
@@ -175,6 +177,9 @@ pub(crate) fn helpers(k: &Kernel) -> BTreeSet<Helper> {
             if args[0].ty == Scalar::F32 {
                 set.insert(Helper::PowF32);
             }
+        }
+        if let ExprKind::Call(Intrinsic::RandU32 | Intrinsic::Rand | Intrinsic::RandN, _) = &e.kind {
+            set.insert(Helper::Philox);
         }
         if let ExprKind::Call(f @ (Intrinsic::Erf | Intrinsic::Log1p | Intrinsic::Expm1), args) =
             &e.kind

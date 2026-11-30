@@ -274,6 +274,31 @@ assert np.allclose(gained(np.array([4.0], np.float32)), 10.0)
 
 A global constant is frozen when the kernel is decorated: changing it afterwards does not change the kernel.
 
+## Random numbers
+
+`gs.random(seed, i, j)` (uniform f32 in [0, 1)), `gs.randn(seed, i, j)` (standard normal f32) and
+`gs.random_u32(seed, i, j)` are counter-based (Philox4x32-10): pure functions of their integer arguments, without
+state, the same value on every device for the same `(seed, i, j)` (`j` may be left out: 0). The usual pattern:
+`i` the element, `j` the step or the draw. Seed and counters may be 64-bit (`gs.u64`).
+
+On the host, `gs.Generator(seed)` keeps the stream's state, two integers easy to checkpoint: `gen.next()` reserves a
+new `j`, `gen.state` / `gen.state = saved` save and restore it, and `gen.random(shape)` / `gen.randn(shape)` draw on
+the host with the same stream (element `i` of the flattened array is `gs.random(seed, i, j)`).
+
+```python
+@gs.kernel
+def noisy(x: gs.f32["n"], seed: gs.u32, j: gs.i32) -> gs.f32["n"]:
+    i = gs.index()
+    return x[i] + 0.1 * gs.randn(seed, i, j)
+
+gen = gs.Generator(seed=7)
+x = np.zeros(100_000, np.float32)
+y = np.asarray(noisy(x, gen.seed, gen.next()))
+assert abs(y.std() - 0.1) < 0.002
+saved = gen.state                       # {"seed": 7, "offset": 1}
+assert np.array_equal(gs.random(7, np.arange(5), 0), gs.Generator(7).random(5))
+```
+
 ## The Python function stays usable
 
 Outside a kernel, `gs.sqrt`, `gs.exp`… are the matching NumPy functions, and `kernel.py_func` is the original

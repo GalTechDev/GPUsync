@@ -32,6 +32,7 @@ Turns an annotated function into a `gs.Kernel`. See [Writing a kernel](kernels.m
 |---|---|
 | `gs.f32`, `gs.f64`, `gs.i32`, `gs.u32`, `gs.i64`, `gs.u64` | scalar types: parameter annotation, conversion inside a kernel (`gs.i32(v)`), conversion outside (`gs.f32(3)` → `numpy.float32(3.0)`); `.np` gives the NumPy type |
 | `gs.f16`, `gs.bf16` | 16-bit float storage types for arrays (read as f32, rounded to nearest even when written); `gs.bf16.encode(x)` / `gs.bf16.decode(a)` convert on the host (`ml_dtypes.bfloat16` if installed, raw `uint16` bits otherwise) |
+| `gs.Generator(seed)` | random stream state on the host: `next()` (new `j`), `state` (save / restore), `random(shape)`, `randn(shape)`, `random_u32(shape)` |
 | `gs.f32[:]` | array of any shape (element-wise) |
 | `gs.f32["n", "t"]`, `gs.f32[:, :]`, `gs.f32["n", 3]` | array with named, unnamed or fixed-size dimensions |
 | `gs.Out[gs.i32[10]]`, `gs.Out[gs.f32["m"], gs.inf]` | explicit-mode output, with its start value (0 by default) |
@@ -55,6 +56,7 @@ error.
 | `gs.sqrt`, `exp`, `exp2`, `log`, `log2`, `pow`, `sin`, `cos`, `tan`, `tanh`, `atan2`, `floor`, `ceil`, `abs` | everywhere | native GPU functions (also through `math.*`) |
 | `gs.erf`, `gs.log1p`, `gs.expm1`, `gs.rsqrt` | everywhere | error function, log(1 + x) and exp(x) − 1 accurate near 0, 1 / sqrt(x) (software versions in WGSL, a few f32 ulps) |
 | `gs.bitcast(x, type)` | everywhere | same bits, another type of the same size |
+| `gs.random(seed, i, j=0)`, `gs.randn(...)`, `gs.random_u32(...)` | everywhere | counter-based random numbers (Philox4x32-10), identical on every device and on the host |
 | `gs.min(a, b, …)`, `gs.max(a, b, …)` | everywhere | two values or more |
 | `gs.mulhi(a, b)` | everywhere | high half of the full product of two integers of the same type |
 | `gs.popcount(x)`, `gs.clz(x)`, `gs.ctz(x)` | everywhere | bits set, leading and trailing zero bits of an integer |

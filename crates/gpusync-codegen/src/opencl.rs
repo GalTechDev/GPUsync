@@ -54,6 +54,30 @@ inline ushort gs_pack_f16(float v) {
     return (ushort)(s | h);
 }";
 
+/// Philox4x32-10 and the random functions built on it (same algorithm as `gpusync_ir::philox4x32`).
+/// `GS_MULHI`, `GS_LOGF`, `GS_COSF`, `GS_SQRTF`: functions of the dialect.
+const PHILOX_HELPERS: &str = "inline void gs_philox(uint k0, uint k1, uint c0, uint c1, uint c2, uint c3, uint* o) {
+    for (int r = 0; r < 10; r++) {
+        uint h0 = GS_MULHI(0xD2511F53u, c0), l0 = 0xD2511F53u * c0;
+        uint h1 = GS_MULHI(0xCD9E8D57u, c2), l1 = 0xCD9E8D57u * c2;
+        c0 = h1 ^ c1 ^ k0; c1 = l1; c2 = h0 ^ c3 ^ k1; c3 = l0;
+        k0 += 0x9E3779B9u; k1 += 0xBB67AE85u;
+    }
+    o[0] = c0; o[1] = c1; o[2] = c2; o[3] = c3;
+}
+inline uint gs_random_u32(uint k0, uint k1, uint c0, uint c1, uint c2, uint c3) {
+    uint o[4]; gs_philox(k0, k1, c0, c1, c2, c3, o); return o[0];
+}
+inline float gs_random(uint k0, uint k1, uint c0, uint c1, uint c2, uint c3) {
+    uint o[4]; gs_philox(k0, k1, c0, c1, c2, c3, o); return (float)(o[0] >> 8) * 5.9604645e-8f;
+}
+inline float gs_randn(uint k0, uint k1, uint c0, uint c1, uint c2, uint c3) {
+    uint o[4]; gs_philox(k0, k1, c0, c1, c2, c3, o);
+    float u1 = ((float)(o[0] >> 8) + 1.0f) * 5.9604645e-8f;
+    float u2 = (float)(o[1] >> 8) * 5.9604645e-8f;
+    return GS_SQRTF(-2.0f * GS_LOGF(u1)) * GS_COSF(6.2831855f * u2);
+}";
+
 const HALF_HELPERS_BF16: &str = "inline float gs_unpack_bf16(uint h) { return GS_AS_FLOAT(h << 16); }
 inline ushort gs_pack_bf16(float v) {
     uint x = GS_AS_UINT(v);
@@ -617,6 +641,9 @@ pub(crate) fn intrinsic_name(f: Intrinsic) -> &'static str {
         Intrinsic::Log1p => "log1p",
         Intrinsic::Expm1 => "expm1",
         Intrinsic::Rsqrt => "rsqrt",
+        Intrinsic::RandU32 => "gs_random_u32",
+        Intrinsic::Rand => "gs_random",
+        Intrinsic::RandN => "gs_randn",
     }
 }
 
@@ -747,7 +774,15 @@ fn emit_c(
         g.out.line("typedef unsigned short ushort;");
         g.out.line("#define GS_AS_FLOAT __uint_as_float");
         g.out.line("#define GS_AS_UINT __float_as_uint");
+        g.out.line("#define GS_MULHI __umulhi");
+        g.out.line("#define GS_LOGF logf");
+        g.out.line("#define GS_COSF cosf");
+        g.out.line("#define GS_SQRTF sqrtf");
     } else {
+        g.out.line("#define GS_MULHI mul_hi");
+        g.out.line("#define GS_LOGF log");
+        g.out.line("#define GS_COSF cos");
+        g.out.line("#define GS_SQRTF sqrt");
         g.out.line("#define GS_AS_FLOAT as_float");
         g.out.line("#define GS_AS_UINT as_uint");
         if k.requirements().f64 {
@@ -759,7 +794,12 @@ fn emit_c(
         }
     }
     let req = k.requirements();
-    for (on, code) in [(req.f16, HALF_HELPERS_F16), (req.bf16, HALF_HELPERS_BF16)] {
+    let random = helpers(k).contains(&Helper::Philox);
+    for (on, code) in [
+        (req.f16, HALF_HELPERS_F16),
+        (req.bf16, HALF_HELPERS_BF16),
+        (random, PHILOX_HELPERS),
+    ] {
         if on {
             g.out.line(if cuda {
                 code.replace("inline ", "__device__ inline ")

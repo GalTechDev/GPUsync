@@ -63,6 +63,9 @@ def bitcast(value, dtype):
     return out[()] if out.ndim == 0 else out
 
 
+from ._random import randn, random, random_u32  # noqa: E402  (also usable in kernels)
+
+
 def mulhi(a, b):
     """High half of the full product of two integers of the same type (32 or 64 bits): for u32,
     (a * b) >> 32 computed without overflow. In a kernel: native GPU instruction when there is one."""
@@ -186,5 +189,5 @@ nan = _m.nan
 
 __all__ = [
     "sqrt", "exp", "exp2", "log", "log2", "sin", "cos", "tan", "tanh", "atan2",
-    "floor", "ceil", "pow", "abs", "min", "max", "erf", "log1p", "expm1", "rsqrt", "bitcast", "mulhi", "popcount", "clz", "ctz", "index", "local", "shared", "lane", "barrier", "matmul_u8", "store", "atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and", "write", "pi", "e", "tau", "inf", "nan",
+    "floor", "ceil", "pow", "abs", "min", "max", "erf", "log1p", "expm1", "rsqrt", "bitcast", "random", "randn", "random_u32", "mulhi", "popcount", "clz", "ctz", "index", "local", "shared", "lane", "barrier", "matmul_u8", "store", "atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and", "write", "pi", "e", "tau", "inf", "nan",
 ]
