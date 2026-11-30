@@ -284,6 +284,32 @@ impl Gen<'_> {
             ExprKind::GridIndex(a) => format!("gs_g{a}"),
             ExprKind::Lane => "gs_lane".into(),
             ExprKind::Cast(a) if e.ty == Scalar::Bool => format!("({} != 0)", self.expr(a)),
+            ExprKind::Bitcast(a) => {
+                let x = self.expr(a);
+                match (self.cuda, a.ty, e.ty) {
+                    // Integers of the same size: a C conversion keeps the bits.
+                    (_, f, t) if f.is_int() && t.is_int() => format!("(({}){x})", c_type(t)),
+                    (true, Scalar::F32, t) => {
+                        format!("(({})__float_as_uint({x}))", c_type(t))
+                    }
+                    (true, _, Scalar::F32) => format!("__uint_as_float((unsigned int)({x}))"),
+                    (true, Scalar::F64, t) => {
+                        format!("(({})__double_as_longlong({x}))", c_type(t))
+                    }
+                    (true, _, _) => format!("__longlong_as_double((long long)({x}))"),
+                    (false, _, t) => {
+                        let f = match t {
+                            Scalar::F32 => "as_float",
+                            Scalar::I32 => "as_int",
+                            Scalar::U32 => "as_uint",
+                            Scalar::F64 => "as_double",
+                            Scalar::I64 => "as_long",
+                            _ => "as_ulong",
+                        };
+                        format!("{f}({x})")
+                    }
+                }
+            }
             ExprKind::Cast(a) => format!("(({}){})", c_type(e.ty), self.expr(a)),
         }
     }
@@ -587,6 +613,10 @@ pub(crate) fn intrinsic_name(f: Intrinsic) -> &'static str {
         Intrinsic::PopCount => "popcount",
         Intrinsic::Clz => "clz",
         Intrinsic::Ctz => "ctz",
+        Intrinsic::Erf => "erf",
+        Intrinsic::Log1p => "log1p",
+        Intrinsic::Expm1 => "expm1",
+        Intrinsic::Rsqrt => "rsqrt",
     }
 }
 

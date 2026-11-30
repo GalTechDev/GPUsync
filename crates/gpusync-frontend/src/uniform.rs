@@ -27,7 +27,10 @@ impl Taint<'_> {
             ExprKind::LocalLoad(l, i) => {
                 self.k.locals[*l].shared || self.varying[*l] || self.expr(i)
             }
-            ExprKind::Load(_, i) | ExprKind::Unary(_, i) | ExprKind::Cast(i) => self.expr(i),
+            ExprKind::Load(_, i)
+            | ExprKind::Unary(_, i)
+            | ExprKind::Cast(i)
+            | ExprKind::Bitcast(i) => self.expr(i),
             ExprKind::Binary(_, a, b) | ExprKind::Compare(_, a, b) => self.expr(a) || self.expr(b),
             ExprKind::Select(c, a, b) => self.expr(c) || self.expr(a) || self.expr(b),
             ExprKind::Call(_, args) => args.iter().any(|a| self.expr(a)),

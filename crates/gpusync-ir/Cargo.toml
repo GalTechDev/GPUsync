@@ -8,3 +8,4 @@ repository.workspace = true
 
 [dependencies]
 half = "2"
+libm = "0.2"

@@ -822,6 +822,13 @@ impl State<'_, '_> {
                 intrinsic(*f, &vals)
             }
             ExprKind::Cast(a) => convert(self.eval(a)?, e.ty),
+            ExprKind::Bitcast(a) => {
+                let v = self.eval(a)?;
+                let mut b = [0u8; 8];
+                let n = e.ty.size();
+                store(v, &mut b[..n]);
+                load(e.ty, &b[..n])
+            }
         })
     }
 }
@@ -1056,10 +1063,14 @@ fn intrinsic(f: Intrinsic, v: &[Const]) -> Const {
 }
 
 macro_rules! unary_float {
-    ($name:ident, $t:ty) => {
+    ($name:ident, $t:ty, $erf:path) => {
         fn $name(f: Intrinsic, x: $t) -> $t {
             use Intrinsic::*;
             match f {
+                Erf => $erf(x),
+                Log1p => x.ln_1p(),
+                Expm1 => x.exp_m1(),
+                Rsqrt => 1.0 / x.sqrt(),
                 Sqrt => x.sqrt(),
                 Exp => x.exp(),
                 Exp2 => x.exp2(),
@@ -1077,8 +1088,8 @@ macro_rules! unary_float {
         }
     };
 }
-unary_float!(f32_1, f32);
-unary_float!(f64_1, f64);
+unary_float!(f32_1, f32, libm::erff);
+unary_float!(f64_1, f64, libm::erf);
 
 pub fn load(ty: Scalar, b: &[u8]) -> Const {
     match ty {

@@ -23,6 +23,21 @@ floor = _np.floor
 ceil = _np.ceil
 pow = _np.power
 abs = _np.abs
+log1p = _np.log1p
+expm1 = _np.expm1
+_erf = _np.vectorize(_m.erf, otypes=[_np.float64])
+
+
+def erf(x):
+    """Error function (NumPy has none: `math.erf` element by element, in the type of `x`)."""
+    a = _np.asarray(x)
+    out = _erf(a).astype(a.dtype if a.dtype.kind == "f" else _np.float64)
+    return out[()] if out.ndim == 0 else out
+
+
+def rsqrt(x):
+    """1 / sqrt(x)."""
+    return 1 / _np.sqrt(x)
 
 
 def min(*values):
@@ -34,6 +49,18 @@ def max(*values):
     """Element-wise maximum of 2 values or more (np.maximum takes only 2)."""
     return _functools.reduce(_np.maximum, values)
 
+
+
+def bitcast(value, dtype):
+    """Same bits read as another type of the same size: `gs.bitcast(x, gs.u32)` (f32 / i32 / u32,
+    f64 / i64 / u64). Python numbers count as 32-bit values, as in a kernel."""
+    a = _np.asarray(value)
+    if type(value) in (bool, int, float) and a.dtype.itemsize == 8:
+        a = a.astype(_np.float32 if a.dtype.kind == "f" else _np.int32)
+    if a.dtype.itemsize != dtype.np.itemsize:
+        raise TypeError(f"gs.bitcast: {a.dtype} → gs.{dtype.name}: the two types must have the same size")
+    out = a.view(dtype.np)
+    return out[()] if out.ndim == 0 else out
 
 
 def mulhi(a, b):
@@ -159,5 +186,5 @@ nan = _m.nan
 
 __all__ = [
     "sqrt", "exp", "exp2", "log", "log2", "sin", "cos", "tan", "tanh", "atan2",
-    "floor", "ceil", "pow", "abs", "min", "max", "mulhi", "popcount", "clz", "ctz", "index", "local", "shared", "lane", "barrier", "matmul_u8", "store", "atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and", "write", "pi", "e", "tau", "inf", "nan",
+    "floor", "ceil", "pow", "abs", "min", "max", "erf", "log1p", "expm1", "rsqrt", "bitcast", "mulhi", "popcount", "clz", "ctz", "index", "local", "shared", "lane", "barrier", "matmul_u8", "store", "atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and", "write", "pi", "e", "tau", "inf", "nan",
 ]

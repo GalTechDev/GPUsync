@@ -560,6 +560,7 @@ name = "gpusync-ir"
 version = "0.1.0"
 dependencies = [
  "half",
+ "libm",
 ]
 
 [[package]]

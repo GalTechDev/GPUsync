@@ -254,6 +254,10 @@ impl Gen<'_> {
                 let a: Vec<String> = args.iter().map(|x| self.expr(x)).collect();
                 match f {
                     Intrinsic::Pow => format!("gs_pow_f32({}, {})", a[0], a[1]),
+                    Intrinsic::Erf => format!("gs_erf_f32({})", a[0]),
+                    Intrinsic::Log1p => format!("gs_log1p_f32({})", a[0]),
+                    Intrinsic::Expm1 => format!("gs_expm1_f32({})", a[0]),
+                    Intrinsic::Rsqrt => format!("inverseSqrt({})", a[0]),
                     Intrinsic::MulHi => {
                         format!("gs_mulhi_{}({}, {})", args[0].ty.name(), a[0], a[1])
                     }
@@ -286,6 +290,7 @@ impl Gen<'_> {
             ExprKind::GridIndex(a) => format!("gs_g{a}"),
             ExprKind::Lane => "i32(gs_lid)".into(),
             ExprKind::Cast(a) => format!("{}({})", w_type(e.ty), self.expr(a)),
+            ExprKind::Bitcast(a) => format!("bitcast<{}>({})", w_type(e.ty), self.expr(a)),
         }
     }
 
@@ -658,6 +663,21 @@ const HELPERS: &[(Helper, &str)] = &[
         Helper::ModF64,
         "fn gs_mod_f64(a: f64, b: f64) -> f64 {\n    var r = a % b;\n    if (r != 0.0lf && ((r < 0.0lf) != (b < 0.0lf))) { r = r + b; }\n    return r;\n}",
     ),
+    // Missing from WGSL. log1p: atanh series on s = x / (2 + x) for |x| ≤ 0.5 (no cancellation);
+    // expm1: Taylor series for |x| < 0.5; erf: Taylor series for |x| < 0.75, then 1 − erfc with the
+    // Chebyshev fit of Numerical Recipes (relative error < 1.2e-7).
+    (
+        Helper::Log1pF32,
+        "fn gs_log1p_f32(x: f32) -> f32 {\n    if (abs(x) > 0.5f) { return log(1.0f + x); }\n    let s = x / (2.0f + x);\n    let z = s * s;\n    return 2.0f * s * (1.0f + z * (0.33333333f + z * (0.2f + z * (0.14285714f + z * (0.11111111f + z * (0.09090909f + z * 0.07692308f))))));\n}",
+    ),
+    (
+        Helper::Expm1F32,
+        "fn gs_expm1_f32(x: f32) -> f32 {\n    if (abs(x) >= 0.5f) { return exp(x) - 1.0f; }\n    return x * (1.0f + x * (0.5f + x * (0.16666667f + x * (0.041666668f + x * (0.008333334f + x * (0.0013888889f + x * (0.0001984127f + x * (2.4801588e-5f + x * 2.7557319e-6f))))))));\n}",
+    ),
+    (
+        Helper::ErfF32,
+        "fn gs_erf_f32(x: f32) -> f32 {\n    let a = abs(x);\n    if (a < 0.75f) {\n        let z = x * x;\n        return 1.1283792f * x * (1.0f + z * (-0.33333334f + z * (0.1f + z * (-0.023809524f + z * (0.0046296297f + z * (-0.00075757576f + z * (0.00010683761f + z * (-1.3227513e-5f + z * 1.4589169e-6f))))))));\n    }\n    let t = 1.0f / (1.0f + 0.5f * a);\n    let erfc = t * exp(-a * a - 1.26551223f + t * (1.00002368f + t * (0.37409196f + t * (0.09678418f + t * (-0.18628806f + t * (0.27886807f + t * (-1.13520398f + t * (1.48851587f + t * (-0.82215223f + t * 0.17087277f)))))))));\n    return sign(x) * (1.0f - erfc);\n}",
+    ),
     // WGSL pow is only defined for x ≥ 0: restore the C / Python semantics.
     (
         Helper::PowF32,
@@ -754,6 +774,17 @@ pub fn emit_wgsl_variant(
     target: WgslTarget,
 ) -> Result<KernelSource, CodegenError> {
     let metal = target.metal;
+    let mut f64_bitcast = false;
+    visit_exprs(&k.body, &mut |e| {
+        if let ExprKind::Bitcast(a) = &e.kind {
+            f64_bitcast |= e.ty == Scalar::F64 || a.ty == Scalar::F64;
+        }
+    });
+    if f64_bitcast {
+        return Err(CodegenError(
+            "gs.bitcast to or from f64 is not available through wgpu (naga has no 64-bit float bitcast): use CUDA, OpenCL or cpu:0".into(),
+        ));
+    }
     let req = k.requirements();
     if let Some(op) = req.f64_math_op {
         return Err(CodegenError(format!(

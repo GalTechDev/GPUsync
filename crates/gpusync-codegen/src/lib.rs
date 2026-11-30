@@ -76,6 +76,10 @@ pub(crate) enum Helper {
     ModU64,
     /// Bit operation: (operation, integer type) — see `BITS_SHL`… and `int_index`.
     Bits(u8, u8),
+    /// f32 functions missing from WGSL (software versions, WGSL only).
+    ErfF32,
+    Log1pF32,
+    Expm1F32,
 }
 
 pub(crate) const BITS_SHL: u8 = 0;
@@ -170,6 +174,17 @@ pub(crate) fn helpers(k: &Kernel) -> BTreeSet<Helper> {
         if let ExprKind::Call(Intrinsic::Pow, args) = &e.kind {
             if args[0].ty == Scalar::F32 {
                 set.insert(Helper::PowF32);
+            }
+        }
+        if let ExprKind::Call(f @ (Intrinsic::Erf | Intrinsic::Log1p | Intrinsic::Expm1), args) =
+            &e.kind
+        {
+            if args[0].ty == Scalar::F32 {
+                set.insert(match f {
+                    Intrinsic::Erf => Helper::ErfF32,
+                    Intrinsic::Log1p => Helper::Log1pF32,
+                    _ => Helper::Expm1F32,
+                });
             }
         }
     });

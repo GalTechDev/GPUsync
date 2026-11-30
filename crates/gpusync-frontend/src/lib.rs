@@ -2189,6 +2189,36 @@ impl Lowerer<'_> {
                     "gs.barrier() is used alone, as a statement",
                 ));
             }
+            (Some("gpusync"), "bitcast") => {
+                if args.len() != 2 {
+                    return Err(self.e(
+                        ErrorKind::Syntax,
+                        "gs.bitcast(value, type): e.g. gs.bitcast(x, gs.u32)",
+                    ));
+                }
+                let to = self.annotation_type(&args[1])?;
+                let v = self.expr(&args[0])?;
+                let e = match v {
+                    Val::Lit(Lit::Float(_)) => self.to_ty(v, Scalar::F32, "gs.bitcast")?,
+                    Val::Lit(Lit::Int(_)) => self.to_ty(v, Scalar::I32, "gs.bitcast")?,
+                    v => self.materialize(v)?,
+                };
+                let ok = |t: Scalar| t.is_numeric() && !t.is_half();
+                if !ok(e.ty) || !ok(to) || e.ty.size() != to.size() {
+                    return Err(self.e(
+                        ErrorKind::Type,
+                        format!(
+                            "gs.bitcast: {} → {to}: the two types must have the same size (f32, i32, u32 or f64, i64, u64)",
+                            e.ty
+                        ),
+                    ));
+                }
+                return Ok(Val::E(if e.ty == to {
+                    e
+                } else {
+                    ex(to, ExprKind::Bitcast(Box::new(e)))
+                }));
+            }
             (Some("gpusync"), "lane") => {
                 if self.group.is_none() {
                     return Err(self.e(
@@ -2256,6 +2286,10 @@ impl Lowerer<'_> {
                 "floor" => Intrinsic::Floor,
                 "ceil" => Intrinsic::Ceil,
                 "pow" => Intrinsic::Pow,
+                "erf" => Intrinsic::Erf,
+                "log1p" => Intrinsic::Log1p,
+                "expm1" => Intrinsic::Expm1,
+                "rsqrt" => Intrinsic::Rsqrt,
                 _ => {
                     return Err(self.e(
                         ErrorKind::Syntax,

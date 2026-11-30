@@ -53,6 +53,8 @@ error.
 | `gs.atomic_add(out, i, v)`, `gs.atomic_min`, `gs.atomic_max`, `gs.atomic_or`, `gs.atomic_and` | `grid=` | atomic write into a `gs.Out`; `i` integer or tuple; `old = gs.atomic_add(...)` gives the previous value |
 | `gs.write(out, i, v)` | `grid=` | plain write into a `gs.Out`; with `out=` on a result still on the device, in place |
 | `gs.sqrt`, `exp`, `exp2`, `log`, `log2`, `pow`, `sin`, `cos`, `tan`, `tanh`, `atan2`, `floor`, `ceil`, `abs` | everywhere | native GPU functions (also through `math.*`) |
+| `gs.erf`, `gs.log1p`, `gs.expm1`, `gs.rsqrt` | everywhere | error function, log(1 + x) and exp(x) − 1 accurate near 0, 1 / sqrt(x) (software versions in WGSL, a few f32 ulps) |
+| `gs.bitcast(x, type)` | everywhere | same bits, another type of the same size |
 | `gs.min(a, b, …)`, `gs.max(a, b, …)` | everywhere | two values or more |
 | `gs.mulhi(a, b)` | everywhere | high half of the full product of two integers of the same type |
 | `gs.popcount(x)`, `gs.clz(x)`, `gs.ctz(x)` | everywhere | bits set, leading and trailing zero bits of an integer |

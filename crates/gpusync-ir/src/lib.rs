@@ -372,6 +372,8 @@ pub enum ExprKind {
     Call(Intrinsic, Vec<Expr>),
     /// Conversion vers `ty`.
     Cast(Box<Expr>),
+    /// Reinterpretation of the bits as `ty` (same size: f32 / i32 / u32, f64 / i64 / u64).
+    Bitcast(Box<Expr>),
     /// Read `param[index]` (flattened index, i32) of an input array.
     Load(usize, Box<Expr>),
     /// Read `local[index]` of a local array.
@@ -448,6 +450,14 @@ pub enum Intrinsic {
     Clz,
     /// Number of trailing zero bits (`gs.ctz`): the width of the type for 0.
     Ctz,
+    /// Error function (`gs.erf`, `math.erf`).
+    Erf,
+    /// `log(1 + x)`, accurate near 0 (`gs.log1p`).
+    Log1p,
+    /// `exp(x) − 1`, accurate near 0 (`gs.expm1`).
+    Expm1,
+    /// `1 / sqrt(x)` (`gs.rsqrt`), with the GPU's fast instruction.
+    Rsqrt,
 }
 
 impl Intrinsic {
@@ -512,6 +522,7 @@ impl Intrinsic {
         !matches!(
             self,
             Intrinsic::Sqrt
+                | Intrinsic::Rsqrt
                 | Intrinsic::Floor
                 | Intrinsic::Ceil
                 | Intrinsic::Abs
@@ -546,6 +557,10 @@ impl Intrinsic {
             Intrinsic::PopCount => "gs.popcount",
             Intrinsic::Clz => "gs.clz",
             Intrinsic::Ctz => "gs.ctz",
+            Intrinsic::Erf => "gs.erf",
+            Intrinsic::Log1p => "gs.log1p",
+            Intrinsic::Expm1 => "gs.expm1",
+            Intrinsic::Rsqrt => "gs.rsqrt",
         }
     }
 }
@@ -609,6 +624,7 @@ pub fn visit_exprs(block: &Block, f: &mut dyn FnMut(&Expr)) {
             | ExprKind::Lane => {}
             ExprKind::Unary(_, a)
             | ExprKind::Cast(a)
+            | ExprKind::Bitcast(a)
             | ExprKind::Load(_, a)
             | ExprKind::LocalLoad(_, a) => expr(a, f),
             ExprKind::Binary(_, a, b) | ExprKind::Compare(_, a, b) => {

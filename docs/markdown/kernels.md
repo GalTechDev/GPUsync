@@ -250,12 +250,14 @@ Math functions (`gs.name` or `math.name`):
 
 | | |
 |---|---|
-| roots, exponentials | `sqrt`, `exp`, `exp2`, `log`, `log2`, `pow` |
+| roots, exponentials | `sqrt`, `exp`, `exp2`, `log`, `log2`, `pow`; `rsqrt` (1 / sqrt); `log1p`, `expm1` (accurate near 0) |
+| special | `erf` (error function, e.g. the exact GELU) |
 | trigonometry | `sin`, `cos`, `tan`, `tanh`, `atan2` |
 | rounding | `floor`, `ceil`, `abs` |
 | extremes | `gs.min(a, b, …)`, `gs.max(a, b, …)` (2 values or more) |
 | integers | `gs.mulhi(a, b)`: high half of the full product (e.g. `(a * b) >> 32` without overflow, for u32) |
 | bits | `gs.popcount(x)`: bits set; `gs.clz(x)` / `gs.ctz(x)`: leading / trailing zero bits (the width of the type for 0); same type as `x` |
+| reinterpretation | `gs.bitcast(x, gs.u32)`: the same bits read as another type of the same size (f32 / i32 / u32, f64 / i64 / u64; not f64 through wgpu) |
 | constants | `gs.pi`, `gs.e`, `gs.tau`, `gs.inf`, `gs.nan` (and `math.pi`…) |
 
 ```python
