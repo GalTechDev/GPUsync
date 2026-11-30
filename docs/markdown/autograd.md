@@ -24,12 +24,14 @@ assert w.grad.shape == (16, 4) and w.grad.dtype == np.float32
 
 | | |
 |---|---|
-| `a + b`, `a - b` | same shapes, or `b` a bias (C,) along the last axis of `a` |
-| `a * b`, `a * 2.0`, `a / 2.0`, `-a` | element by element (same shapes), or by a Python number |
+| `a + b`, `a - b`, `a * b`, `a / b`, `-a`, `a ** p`, `A.maximum`, `A.minimum` | NumPy broadcasting (a Python number allowed); the gradient is summed back over broadcast axes |
+| `A.exp`, `log`, `sqrt`, `rsqrt`, `tanh`, `sigmoid`, `abs`, `square`, `log1p`, `expm1`, `softplus` | element-wise functions |
 | `a @ b`, `A.matmul(a, b, transpose_a=, transpose_b=, out_dtype=)` | `gs.matmul`: batches, transposes, weights shared by the batch (their gradient sums over it) |
 | `A.conv2d(x, w, bias, stride=, padding=)` | `gs.conv2d` (NCHW) |
 | `A.gelu`, `A.silu`, `A.relu` | activations (exact GELU, with erf) |
-| `A.sum(x)`, `A.mean(x)` | of every element: an f32 scalar |
+| `A.sum`, `A.mean`, `A.max`, `A.min`, `A.var` (`axis=`, `keepdims=`) | reductions (all axes by default: an f32 scalar) |
+| `A.softmax(x, axis)`, `A.log_softmax(x, axis)` | stable (max subtracted) |
+| `x[1:, ::2]`, `x.T`, `A.transpose`, `A.broadcast_to`, `A.cat`, `A.stack`, `A.where(cond, a, b)` | views and assembly of [the tensor layer](tensors.md) |
 | `A.cross_entropy(logits, target)` | mean over the rows of (N, C) logits; integer labels (N,) or soft targets (N, C) (MixUp, CutMix); stable log-softmax inside |
 | `A.reshape(x, shape)`, `x.reshape(...)` | another shape, no copy |
 
@@ -88,5 +90,5 @@ for step in range(3):
             p.data = sgd(p.data, p.grad, 0.1)
 ```
 
-Not available yet: broadcasting beyond a bias, reductions along an axis, views and slices, fused optimizers
-(AdamW), gradient clipping. These belong to the coming "tensors on the GPU" layer.
+Not available yet: fused optimizers (AdamW, with parameter groups), gradient clipping by the global norm, EMA of
+the weights.

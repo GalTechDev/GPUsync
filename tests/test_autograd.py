@@ -205,7 +205,88 @@ def test_train_tiny_mlp(dev):
 
 
 def test_errors():
-    with pytest.raises(ValueError, match="shapes"):
-        A.Tensor(f32(3, 4)) + A.Tensor(f32(3))
+    with pytest.raises(ValueError):
+        A.Tensor(f32(3, 4)) + A.Tensor(f32(3))  # not broadcastable
     with pytest.raises(ValueError, match="logits"):
         A.cross_entropy(A.Tensor(f32(3)), np.zeros(3, np.int32))
+
+
+# ───────────────────────────── tensor layer (section 2) ─────────────────────────────
+
+
+def sigmoid_np(z):
+    return 1 / (1 + np.exp(-z))
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_broadcasting_binary(dev):
+    check_grads(lambda a, b, c: A.sum((a * b - c / (b * b + 1.0)) * 0.5 + A.maximum(a, c) - 2.0 * A.minimum(b, 0.3)),
+                lambda a, b, c: np.sum((a * b - c / (b * b + 1)) * 0.5 + np.maximum(a, c) - 2 * np.minimum(b, 0.3)),
+                [f32(3, 4), f32(1, 4), f32(3, 1)], dev)
+    # A number on the left, a scalar-shaped tensor.
+    check_grads(lambda a, s: A.mean(1.0 - a / (s * s + 2.0)), lambda a, s: np.mean(1 - a / (s * s + 2)),
+                [f32(2, 3, 4), f32(1, 1, 1)], dev)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_unary_functions(dev):
+    check_grads(lambda x: A.sum(A.exp(x * 0.3) + A.tanh(x) + A.sigmoid(x) + A.softplus(x) + A.square(x) * 0.1
+                                + A.pow(A.abs(x) + 1.0, 1.5) + A.log1p(A.abs(x)) + A.expm1(x * 0.2)),
+                lambda x: np.sum(np.exp(x * 0.3) + np.tanh(x) + sigmoid_np(x) + np.logaddexp(0, x) + 0.1 * x * x
+                                 + (np.abs(x) + 1) ** 1.5 + np.log1p(np.abs(x)) + np.expm1(0.2 * x)),
+                [f32(17)], dev)
+    check_grads(lambda x: A.sum(A.log(A.square(x) + 1.0) * A.sqrt(A.square(x) + 1.0) + A.rsqrt(A.square(x) + 1.0)),
+                lambda x: np.sum(np.log(x * x + 1) * np.sqrt(x * x + 1) + 1 / np.sqrt(x * x + 1)), [f32(9)], dev)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_reductions_along_axes(dev):
+    x0 = f32(3, 4, 5)
+    check_grads(lambda x: A.sum(A.square(A.sum(x, axis=1))) + A.sum(A.mean(x, axis=(0, 2), keepdims=True) * 3.0),
+                lambda x: np.sum(x.sum(axis=1) ** 2) + np.sum(x.mean(axis=(0, 2), keepdims=True) * 3), [x0], dev)
+    check_grads(lambda x: A.sum(A.max(x, axis=-1)) - A.sum(A.min(x, axis=0)),
+                lambda x: np.sum(x.max(axis=-1)) - np.sum(x.min(axis=0)), [x0], dev)
+    # RMSNorm, GroupNorm-like statistics.
+    check_grads(lambda x, w: A.sum(A.tanh(x * A.rsqrt(A.mean(A.square(x), axis=-1, keepdims=True) + 1e-5) * w)),
+                lambda x, w: np.sum(np.tanh(x / np.sqrt((x * x).mean(axis=-1, keepdims=True) + 1e-5) * w)),
+                [f32(4, 6), f32(6)], dev, rtol=2e-4)
+    check_grads(lambda x: A.sum(A.var(x, axis=0) * A.var(x, axis=0)),
+                lambda x: np.sum(x.var(axis=0) ** 2), [f32(5, 3)], dev)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_softmax(dev):
+    w = f32(4, 7)
+    check_grads(lambda x: A.sum(A.softmax(x, axis=-1) * w), lambda x: np.sum(np.exp(x - x.max(-1, keepdims=True))
+                / np.exp(x - x.max(-1, keepdims=True)).sum(-1, keepdims=True) * w), [f32(4, 7) * 3], dev)
+    check_grads(lambda x: A.sum(A.log_softmax(x, axis=0) * w), lambda x: np.sum((x - x.max(0) - np.log(
+        np.exp(x - x.max(0)).sum(0))) * w), [f32(4, 7)], dev)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_views_and_assembly(dev):
+    check_grads(lambda x: A.sum(A.square(x[1:, ::2]) * 2.0) + A.sum(x[0].reshape(1, 5) * x[:, -1:]),
+                lambda x: np.sum(2 * x[1:, ::2] ** 2) + np.sum(x[0].reshape(1, 5) * x[:, -1:]), [f32(4, 5)], dev)
+    check_grads(lambda x, y: A.sum(A.tanh(A.transpose(x, (1, 0, 2)) @ y)),
+                lambda x, y: np.sum(np.tanh(np.transpose(x, (1, 0, 2)) @ y)), [f32(3, 2, 4), f32(4, 2)], dev)
+    check_grads(lambda a, b: A.sum(A.square(A.cat([a, b * 2.0, a], axis=1))) + A.sum(A.stack([a, a * a], axis=0)),
+                lambda a, b: np.sum(np.concatenate([a, 2 * b, a], axis=1) ** 2) + np.sum(np.stack([a, a * a])),
+                [f32(2, 3), f32(2, 1)], dev)
+    check_grads(lambda b: A.sum(A.square(A.broadcast_to(b, (3, 4)))), lambda b: np.sum(np.broadcast_to(b, (3, 4)) ** 2),
+                [f32(4)], dev)
+    cond = (RNG.random((3, 4)) > 0.5).astype(np.int32)
+    check_grads(lambda a, b: A.sum(A.where(cond, a * 3.0, b) * A.where(cond, 1.0, a)),
+                lambda a, b: np.sum(np.where(cond, 3 * a, b) * np.where(cond, 1, a)), [f32(3, 4), f32(3, 4)], dev)
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_attention_block(dev):
+    """softmax(q kᵀ / √d) v with heads, on the tensor layer."""
+    def ref(q, k, v):
+        s = q @ np.swapaxes(k, -1, -2) / 2.0
+        p = np.exp(s - s.max(-1, keepdims=True))
+        p /= p.sum(-1, keepdims=True)
+        return np.sum(np.tanh(p @ v))
+
+    check_grads(lambda q, k, v: A.sum(A.tanh(A.softmax(A.matmul(q, k, transpose_b=True) / 2.0, axis=-1) @ v)),
+                ref, [f32(2, 3, 4), f32(2, 5, 4), f32(2, 5, 4)], dev, rtol=2e-4)

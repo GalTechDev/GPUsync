@@ -4,9 +4,11 @@
 applied to it; `loss.backward()` walks the graph back and leaves the gradients in `.grad` (always f32, whatever
 the type of the data: f32, f16 or bf16).
 
-Built-in differentiable operations: `+`, `-`, `*` (same shapes; `+` / `-` also with a bias over the last axis;
-`*` also with a Python number), `@` / `matmul` (batched, transposed, weights shared by the batch), `conv2d`,
-`gelu`, `silu`, `relu`, `sum`, `mean`, `cross_entropy` (soft targets or integer labels), `reshape`.
+Built-in differentiable operations: arithmetic with broadcasting (`+ - * / **`, maximum, minimum), element-wise
+functions (exp, log, sqrt, rsqrt, tanh, sigmoid, abs, softplus…), `@` / `matmul` (batched, transposed, weights
+shared by the batch), `conv2d`, `gelu`, `silu`, `relu`, reductions along axes (`sum`, `mean`, `max`, `min`,
+`var`), `softmax`, `log_softmax`, `cross_entropy` (soft targets or integer labels), views (`x[...]`, `transpose`,
+`reshape`, `broadcast_to`), `cat`, `stack`, `where`.
 
 Your own fused kernels become differentiable with `Function`: write `forward` and `backward` (with GPUsync
 kernels), as with `torch.autograd.Function`::
@@ -23,6 +25,7 @@ kernels), as with `torch.autograd.Function`::
     y = Scale.apply(x, 2.0)
 """
 
+import builtins
 import contextlib
 import functools
 import threading
@@ -35,7 +38,9 @@ from ._types import BY_NUMPY, f32
 
 __all__ = [
     "Tensor", "Function", "no_grad", "tensor",
-    "add", "sub", "mul", "matmul", "conv2d", "gelu", "silu", "relu", "sum", "mean", "cross_entropy", "reshape",
+    "add", "sub", "mul", "div", "maximum", "minimum", "pow", "exp", "log", "sqrt", "rsqrt", "tanh", "sigmoid",
+    "square", "log1p", "expm1", "softplus", "abs", "matmul", "conv2d", "gelu", "silu", "relu", "sum", "mean", "max", "min",
+    "var", "softmax", "log_softmax", "cross_entropy", "reshape", "transpose", "broadcast_to", "cat", "stack", "where",
 ]
 
 _state = threading.local()
@@ -122,12 +127,61 @@ class Tensor:
         return mul(o, self)
 
     def __truediv__(self, o):
-        if isinstance(o, (int, float)):
-            return mul(self, 1.0 / o)
-        return NotImplemented
+        return div(self, o)
+
+    def __rtruediv__(self, o):
+        return div(o, self)
+
+    def __pow__(self, p):
+        return pow(self, p)
 
     def __neg__(self):
         return mul(self, -1.0)
+
+    def __getitem__(self, key):
+        return _GetItem.apply(self, key)
+
+    @property
+    def T(self):
+        return transpose(self)
+
+    def transpose(self, *axes):
+        return transpose(self, axes[0] if len(axes) == 1 and isinstance(axes[0], (tuple, list)) else (axes or None))
+
+    permute = transpose
+
+    def exp(self):
+        return exp(self)
+
+    def log(self):
+        return log(self)
+
+    def sqrt(self):
+        return sqrt(self)
+
+    def tanh(self):
+        return tanh(self)
+
+    def sigmoid(self):
+        return sigmoid(self)
+
+    def abs(self):
+        return abs_(self)
+
+    def max(self, axis=None, keepdims=False):
+        return max(self, axis, keepdims)
+
+    def min(self, axis=None, keepdims=False):
+        return min(self, axis, keepdims)
+
+    def var(self, axis=None, keepdims=False):
+        return var(self, axis, keepdims)
+
+    def softmax(self, axis=-1):
+        return softmax(self, axis)
+
+    def log_softmax(self, axis=-1):
+        return log_softmax(self, axis)
 
     def __matmul__(self, o):
         return matmul(self, o)
@@ -135,11 +189,11 @@ class Tensor:
     def __rmatmul__(self, o):
         return matmul(o, self)
 
-    def sum(self):
-        return sum(self)
+    def sum(self, axis=None, keepdims=False):
+        return sum(self, axis, keepdims)
 
-    def mean(self):
-        return mean(self)
+    def mean(self, axis=None, keepdims=False):
+        return mean(self, axis, keepdims)
 
     def reshape(self, *shape):
         return reshape(self, shape[0] if len(shape) == 1 and isinstance(shape[0], tuple) else shape)
@@ -453,7 +507,7 @@ def _colsum(x2d):
     """Σ over the rows of an (R, C) array → f32 (C,), in two passes of partial sums."""
     r, c = x2d.shape
     t = _gs_type(x2d)
-    parts = max(1, min(r, 65536 // max(c, 1)))
+    parts = builtins.max(1, builtins.min(r, 65536 // builtins.max(c, 1)))
     p = _k_colsum(t)(x2d, _carrier(parts), device=_device_of(x2d))
     if parts > 1:
         p = _k_colsum(f32)(p, _carrier(1))
@@ -481,94 +535,176 @@ def _data(x):
 # ───────────────────────────── operations ─────────────────────────────
 
 
-class _Add(Function):
+def _tensor_ops():
+    from . import _tensor
+
+    return _tensor
+
+
+def _result_dtype(*xs):
+    """Type of an element-wise result (NumPy's rules, float64 only from a float64 operand)."""
+    T = _tensor_ops()
+    arrays = [x for x in xs if not isinstance(x, (int, float))]
+    out = T._result_type(arrays) if arrays else f32
+    if any(isinstance(x, float) for x in xs) and out.name not in ("f32", "f64", "f16", "bf16"):
+        out = f32
+    return out
+
+
+def _reduce_to(g, shape):
+    """Sum of a broadcast gradient back to `shape` (the leading axes and the length-1 axes)."""
+    shape = tuple(shape)
+    if tuple(g.shape) == shape:
+        return g
+    T = _tensor_ops()
+    lead = len(g.shape) - len(shape)
+    axes = tuple(range(lead)) + tuple(lead + d for d, n in enumerate(shape) if n == 1 and g.shape[lead + d] != 1)
+    r = T.reduce(g, "sum", axes, keepdims=True) if axes else g
+    return T.reshape(r, shape)
+
+
+def _zeros_like_f32(shape, device):
+    T = _tensor_ops()
+    z = T.broadcast_to(Array(None, np.zeros(1, np.float32), "cpu:0"), tuple(shape)) if shape else np.zeros((), np.float32)
+    return T.elementwise("a0", [z], f32, device=device)
+
+
+_BIN = {"add": "a0 + a1", "sub": "a0 - a1", "mul": "a0 * a1", "div": "a0 / a1",
+        "maximum": "gs.max(a0, a1)", "minimum": "gs.min(a0, a1)"}
+
+
+class _Binary(Function):
+    """a (op) b with broadcasting; either side may be a Python number."""
+
     @staticmethod
-    def forward(ctx, a, b, sign=1):
-        ctx.sign, ctx.shapes = sign, (tuple(a.shape), tuple(b.shape))
-        to = _out_type(a, b)
-        if tuple(a.shape) == tuple(b.shape):
-            return _k_add(_gs_type(a), _gs_type(b), to, sign)(a, b, device=_device_of(a, b))
-        c = b.shape[0]
-        rows = int(np.prod(a.shape[:-1], dtype=np.int64))
-        y = _k_add_bias(_gs_type(a), _gs_type(b), to, 1)(_flat(a, (rows, c)), b, float(sign), device=_device_of(a, b))
-        return _flat(y, a.shape)
+    def forward(ctx, a, b, op):
+        T = _tensor_ops()
+        ctx.op = op
+        ctx.save_for_backward(a, b)
+        ctx.shapes = tuple(np.shape(x) if isinstance(x, (int, float)) else tuple(x.shape) for x in (a, b))
+        return T.elementwise(_BIN[op], [a, b], _result_dtype(a, b), device=_device_of(a, b))
 
     @staticmethod
     def backward(ctx, g):
+        T = _tensor_ops()
+        a, b = ctx.saved
+        op = ctx.op
         sa, sb = ctx.shapes
-        ga = g if ctx.needs_input_grad[0] else None
-        gb = None
-        if ctx.needs_input_grad[1]:
-            gb = g if sa == sb else _colsum(_flat(g, (int(np.prod(sa[:-1])), sb[0])))
-            if ctx.sign < 0:
-                gb = _k_scale(f32, f32)(gb, -1.0)
-        return ga, gb
+        exprs = {
+            "add": ("a2", "a2"), "sub": ("a2", "-a2"), "mul": ("a2 * a1", "a2 * a0"),
+            "div": ("a2 / a1", "-a2 * a0 / (a1 * a1)"),
+            "maximum": ("a2 if a0 >= a1 else 0.0", "a2 if a1 > a0 else 0.0"),
+            "minimum": ("a2 if a0 <= a1 else 0.0", "a2 if a1 < a0 else 0.0"),
+        }[op]
+        out = []
+        for k, (shape, expr) in enumerate(zip((sa, sb), exprs)):
+            if not ctx.needs_input_grad[k]:
+                out.append(None)
+                continue
+            if expr == "a2":
+                gk = g
+            else:
+                gk = T.elementwise(expr, [a, b, g], f32)
+            out.append(_reduce_to(gk, shape))
+        return out[0], out[1], None
 
 
-def _bias_ok(a, b):
-    return len(b.shape) == 1 and len(a.shape) >= 1 and a.shape[-1] == b.shape[0]
+def _binary(a, b, op):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        raise TypeError("gs.autograd: at least one operand must be a tensor")
+    a = a if isinstance(a, (int, float)) else _tensor(a)
+    b = b if isinstance(b, (int, float)) else _tensor(b)
+    return _Binary.apply(a, b, op)
 
 
 def add(a, b) -> Tensor:
-    """a + b: same shapes, or `b` a bias (C,) added along the last axis of `a`."""
-    return _binary(a, b, 1)
+    """a + b (broadcasting; a Python number allowed)."""
+    return _binary(a, b, "add")
 
 
 def sub(a, b) -> Tensor:
-    """a − b: same shapes, or `b` a bias (C,) subtracted along the last axis of `a`."""
-    return _binary(a, b, -1)
+    """a − b (broadcasting)."""
+    return _binary(a, b, "sub")
 
 
-def _binary(a, b, sign):
-    if isinstance(b, (int, float)) or isinstance(a, (int, float)):
-        raise TypeError("gs.autograd: adding a Python number is not supported yet (use a bias tensor)")
-    a, b = _tensor(a), _tensor(b)
-    if a.shape != b.shape and not _bias_ok(a, b):
-        if sign > 0 and _bias_ok(b, a):
-            return _Add.apply(b, a, 1)
-        raise ValueError(f"gs.autograd: shapes {a.shape} and {b.shape}: equal shapes, or a bias over the last axis")
-    return _Add.apply(a, b, sign)
+def mul(a, b) -> Tensor:
+    """a × b (broadcasting)."""
+    return _binary(a, b, "mul")
+
+
+def div(a, b) -> Tensor:
+    """a / b (broadcasting)."""
+    return _binary(a, b, "div")
+
+
+def maximum(a, b) -> Tensor:
+    """Element-wise maximum (the gradient goes to `a` on ties)."""
+    return _binary(a, b, "maximum")
+
+
+def minimum(a, b) -> Tensor:
+    return _binary(a, b, "minimum")
 
 
 def _tensor(x):
     return x if isinstance(x, Tensor) else Tensor(x)
 
 
-class _Mul(Function):
+# y = f(x): forward expression of a0 = x; backward of a0 = x, a1 = y, a2 = g.
+_UN = {
+    "exp": ("gs.exp(a0)", "a2 * a1"),
+    "log": ("gs.log(a0)", "a2 / a0"),
+    "sqrt": ("gs.sqrt(a0)", "a2 * 0.5 / a1"),
+    "rsqrt": ("gs.rsqrt(a0)", "-0.5 * a2 * a1 * a1 * a1"),
+    "tanh": ("gs.tanh(a0)", "a2 * (1.0 - a1 * a1)"),
+    "sigmoid": ("1.0 / (1.0 + gs.exp(-a0))", "a2 * a1 * (1.0 - a1)"),
+    "abs": ("abs(a0)", "a2 if a0 > 0.0 else (-a2 if a0 < 0.0 else 0.0)"),
+    "square": ("a0 * a0", "2.0 * a2 * a0"),
+    "log1p": ("gs.log1p(a0)", "a2 / (1.0 + a0)"),
+    "expm1": ("gs.expm1(a0)", "a2 * (a1 + 1.0)"),
+    "softplus": ("gs.log1p(gs.exp(-abs(a0))) + gs.max(a0, 0.0)", "a2 / (1.0 + gs.exp(-a0))"),
+}
+
+
+class _Unary(Function):
     @staticmethod
-    def forward(ctx, a, b):
-        ctx.save_for_backward(a, b)
-        return _k_mul(_gs_type(a), _gs_type(b), _out_type(a, b))(a, b, device=_device_of(a, b))
+    def forward(ctx, x, name, p=None):
+        T = _tensor_ops()
+        ctx.name, ctx.p = name, p
+        out = _gs_type(x) if _gs_type(x).name in ("f32", "f64", "f16", "bf16") else f32
+        if name == "pow":
+            y = T.elementwise("a0 ** a1", [x, float(p)], out, device=_device_of(x))
+        else:
+            y = T.elementwise(_UN[name][0], [x], out, device=_device_of(x), float_inputs=True)
+        ctx.save_for_backward(x, y)
+        return y
 
     @staticmethod
     def backward(ctx, g):
-        a, b = ctx.saved
-        ga = _k_mul(f32, _gs_type(b), f32)(g, b) if ctx.needs_input_grad[0] else None
-        gb = _k_mul(f32, _gs_type(a), f32)(g, a) if ctx.needs_input_grad[1] else None
-        return ga, gb
+        T = _tensor_ops()
+        x, y = ctx.saved
+        if ctx.name == "pow":
+            return T.elementwise("a2 * a1 * a0 ** (a1 - 1.0)", [x, float(ctx.p), g], f32), None, None
+        return T.elementwise(_UN[ctx.name][1], [x, y, g], f32, float_inputs=True), None, None
 
 
-class _Scale(Function):
-    @staticmethod
-    def forward(ctx, a, s):
-        ctx.s = float(s)
-        return _k_scale(_gs_type(a), _gs_type(a))(a, ctx.s, device=_device_of(a))
+def _unary(name):
+    def f(x) -> Tensor:
+        return _Unary.apply(_tensor(x), name)
 
-    @staticmethod
-    def backward(ctx, g):
-        return _k_scale(f32, f32)(g, ctx.s), None
+    f.__name__ = name
+    f.__doc__ = f"Element-wise {name}, differentiable."
+    return f
 
 
-def mul(a, b) -> Tensor:
-    """a * b: element by element (same shapes), or by a Python number."""
-    if isinstance(b, (int, float)):
-        return _Scale.apply(_tensor(a), b)
-    if isinstance(a, (int, float)):
-        return _Scale.apply(_tensor(b), a)
-    a, b = _tensor(a), _tensor(b)
-    if a.shape != b.shape:
-        raise ValueError(f"gs.autograd.mul: shapes {a.shape} and {b.shape} differ")
-    return _Mul.apply(a, b)
+exp, log, sqrt, rsqrt, tanh, sigmoid, abs_, square, log1p, expm1, softplus = (
+    _unary(n) for n in ("exp", "log", "sqrt", "rsqrt", "tanh", "sigmoid", "abs", "square", "log1p", "expm1",
+                        "softplus"))
+
+
+def pow(x, p: float) -> Tensor:
+    """x ** p (p a number)."""
+    return _Unary.apply(_tensor(x), "pow", float(p))
 
 
 class _MatMul(Function):
@@ -679,33 +815,201 @@ def relu(x) -> Tensor:
     return _Act.apply(_tensor(x), "relu")
 
 
-class _Sum(Function):
+class _Reduce(Function):
     @staticmethod
-    def forward(ctx, x, scale):
-        ctx.shape, ctx.scale = tuple(x.shape), float(scale)
-        ctx.save_for_backward(x)  # gives its shape to the gradient kernel
-        n = int(np.prod(x.shape, dtype=np.int64))
-        s = _colsum(_flat(x, (n, 1)))
-        if scale != 1.0:
-            s = _k_scale(f32, f32)(s, scale)
-        return _flat(s, ())
+    def forward(ctx, x, op, axis, keepdims):
+        T = _tensor_ops()
+        ctx.op, ctx.shape = op, tuple(x.shape)
+        ctx.axes = T._axes(axis, len(x.shape))
+        y = T.reduce(x, op, axis, keepdims)
+        if op == "max" or op == "min":
+            ctx.save_for_backward(x, T.reshape(y, tuple(1 if d in ctx.axes else n for d, n in enumerate(x.shape))))
+        if np.dtype(y.dtype) != np.float32 and op in ("sum", "mean"):
+            y = T.astype(y, f32)
+        return y
 
     @staticmethod
     def backward(ctx, g):
-        (x,) = ctx.saved
-        n = int(np.prod(ctx.shape, dtype=np.int64))
-        return _flat(_k_fill(_gs_type(x))(_flat(x, (n,)), _flat(_as_f32(g), (1,)), ctx.scale), ctx.shape), None
+        T = _tensor_ops()
+        kshape = tuple(1 if d in ctx.axes else n for d, n in enumerate(ctx.shape))
+        gk = T.reshape(_as_f32(g), kshape)
+        if ctx.op in ("sum", "mean"):
+            n = int(np.prod([ctx.shape[d] for d in ctx.axes], dtype=np.int64))
+            scale = 1.0 if ctx.op == "sum" else 1.0 / builtins.max(n, 1)
+            r = T.elementwise("a0 * a1", [T.broadcast_to(gk, ctx.shape), scale], f32)
+        else:  # max / min: to the positions of the extreme (every one on ties)
+            x, m = ctx.saved
+            r = T.elementwise("a2 if a0 == a1 else 0.0", [x, m, gk], f32)
+        return r, None, None, None
 
 
-def sum(x) -> Tensor:
-    """Sum of every element (f32 scalar)."""
-    return _Sum.apply(_tensor(x), 1.0)
+def sum(x, axis=None, keepdims: bool = False) -> Tensor:
+    """Sum along `axis` (None: of every element, an f32 scalar)."""
+    return _Reduce.apply(_tensor(x), "sum", axis, keepdims)
 
 
-def mean(x) -> Tensor:
-    """Mean of every element (f32 scalar)."""
-    x = _tensor(x)
-    return _Sum.apply(x, 1.0 / max(1, int(np.prod(x.shape, dtype=np.int64))))
+def mean(x, axis=None, keepdims: bool = False) -> Tensor:
+    """Mean along `axis` (None: of every element)."""
+    return _Reduce.apply(_tensor(x), "mean", axis, keepdims)
+
+
+def max(x, axis=None, keepdims: bool = False) -> Tensor:
+    """Maximum along `axis` (the gradient goes to every position of the maximum)."""
+    return _Reduce.apply(_tensor(x), "max", axis, keepdims)
+
+
+def min(x, axis=None, keepdims: bool = False) -> Tensor:
+    return _Reduce.apply(_tensor(x), "min", axis, keepdims)
+
+
+def var(x, axis=None, keepdims: bool = False) -> Tensor:
+    """Variance (biased, as `np.var`)."""
+    m = mean(x, axis, keepdims=True)
+    d = sub(x, m)
+    return mean(mul(d, d), axis, keepdims)
+
+
+class _Softmax(Function):
+    @staticmethod
+    def forward(ctx, x, axis, log):
+        T = _tensor_ops()
+        m = T.reduce(x, "max", axis, keepdims=True)
+        z = T.elementwise("a0 - a1", [x, m], f32)
+        e = T.elementwise("gs.exp(a0)", [z], f32)
+        s = T.reduce(e, "sum", axis, keepdims=True)
+        ctx.axis, ctx.log = axis, log
+        if log:
+            y = T.elementwise("a0 - gs.log(a1)", [z, s], f32)
+        else:
+            y = T.elementwise("a0 / a1", [e, s], f32)
+        ctx.save_for_backward(y)
+        out = _gs_type(x)
+        return y if out == f32 or out.name not in ("f16", "bf16", "f64") else T.astype(y, out)
+
+    @staticmethod
+    def backward(ctx, g):
+        T = _tensor_ops()
+        (y,) = ctx.saved
+        if ctx.log:
+            s = T.reduce(g, "sum", ctx.axis, keepdims=True)
+            return T.elementwise("a0 - gs.exp(a1) * a2", [g, y, s], f32), None, None
+        s = T.reduce(T.elementwise("a0 * a1", [g, y], f32), "sum", ctx.axis, keepdims=True)
+        return T.elementwise("a1 * (a0 - a2)", [g, y, s], f32), None, None
+
+
+def softmax(x, axis: int = -1) -> Tensor:
+    """Softmax along `axis` (stable: max subtracted)."""
+    return _Softmax.apply(_tensor(x), axis, False)
+
+
+def log_softmax(x, axis: int = -1) -> Tensor:
+    """log(softmax) along `axis`, computed stably."""
+    return _Softmax.apply(_tensor(x), axis, True)
+
+
+class _GetItem(Function):
+    @staticmethod
+    def forward(ctx, x, key):
+        T = _tensor_ops()
+        ctx.key, ctx.shape = key, tuple(x.shape)
+        x = x if isinstance(x, Array) else Array(None, np.asarray(x), "cpu:0")
+        r = x[key]
+        return r if isinstance(r, Array) else Array(None, np.asarray(r), x.device)
+
+    @staticmethod
+    def backward(ctx, g):
+        z = _zeros_like_f32(ctx.shape, _device_of(g))
+        z[ctx.key] = g
+        return z, None
+
+
+class _Transpose(Function):
+    @staticmethod
+    def forward(ctx, x, axes):
+        T = _tensor_ops()
+        nd = len(x.shape)
+        axes = tuple(range(nd))[::-1] if axes is None else tuple(a % nd for a in axes)
+        ctx.inv = tuple(np.argsort(axes))
+        return T.transpose(x if isinstance(x, Array) else Array(None, np.asarray(x), "cpu:0"), axes)
+
+    @staticmethod
+    def backward(ctx, g):
+        return _tensor_ops().transpose(g, ctx.inv), None
+
+
+def transpose(x, axes=None) -> Tensor:
+    """Permuted axes (reversed by default): a view."""
+    return _Transpose.apply(_tensor(x), axes)
+
+
+class _BroadcastTo(Function):
+    @staticmethod
+    def forward(ctx, x, shape):
+        ctx.shape = tuple(x.shape)
+        return _tensor_ops().broadcast_to(x if isinstance(x, Array) else Array(None, np.asarray(x), "cpu:0"), shape)
+
+    @staticmethod
+    def backward(ctx, g):
+        return _reduce_to(g, ctx.shape), None
+
+
+def broadcast_to(x, shape) -> Tensor:
+    return _BroadcastTo.apply(_tensor(x), tuple(shape))
+
+
+class _Cat(Function):
+    @staticmethod
+    def forward(ctx, axis, *xs):
+        T = _tensor_ops()
+        nd = len(xs[0].shape)
+        ctx.axis = axis % nd
+        ctx.sizes = [x.shape[ctx.axis] for x in xs]
+        return T.cat(list(xs), ctx.axis)
+
+    @staticmethod
+    def backward(ctx, g):
+        out, start = [None], 0
+        for n in ctx.sizes:
+            key = (slice(None),) * ctx.axis + (slice(start, start + n),)
+            out.append(_tensor_ops().contiguous(g[key]) if isinstance(g, Array) else np.asarray(g)[key])
+            start += n
+        return tuple(out)
+
+
+def cat(tensors, axis: int = 0) -> Tensor:
+    """Concatenation along `axis`, differentiable."""
+    return _Cat.apply(axis, *[_tensor(t) for t in tensors])
+
+
+def stack(tensors, axis: int = 0) -> Tensor:
+    tensors = [_tensor(t) for t in tensors]
+    nd = len(tensors[0].shape) + 1
+    axis %= nd
+    return cat([reshape(t, t.shape[:axis] + (1,) + t.shape[axis:]) for t in tensors], axis)
+
+
+class _Where(Function):
+    @staticmethod
+    def forward(ctx, a, b, cond):
+        ctx.save_for_backward(cond)
+        ctx.shapes = tuple(np.shape(x) if isinstance(x, (int, float)) else tuple(x.shape) for x in (a, b))
+        return _tensor_ops().where(cond, a, b)
+
+    @staticmethod
+    def backward(ctx, g):
+        T = _tensor_ops()
+        (cond,) = ctx.saved
+        ga = _reduce_to(T.elementwise("a1 if a0 != 0 else 0.0", [cond, g], f32), ctx.shapes[0])
+        gb = _reduce_to(T.elementwise("0.0 if a0 != 0 else a1", [cond, g], f32), ctx.shapes[1])
+        return ga, gb, None
+
+
+def where(cond, a, b) -> Tensor:
+    """`a` where `cond` (an array, no gradient) is non-zero, `b` elsewhere."""
+    c = cond.data if isinstance(cond, Tensor) else cond
+    a = a if isinstance(a, (int, float)) else _tensor(a)
+    b = b if isinstance(b, (int, float)) else _tensor(b)
+    return _Where.apply(a, b, c)
 
 
 class _CrossEntropy(Function):
@@ -762,3 +1066,6 @@ class _Reshape(Function):
 def reshape(x, shape) -> Tensor:
     """Same data, another shape (no copy)."""
     return _Reshape.apply(_tensor(x), tuple(shape))
+
+
+abs = abs_  # noqa: A001  (gs.autograd.abs; the module uses builtins.* for Python's own)
