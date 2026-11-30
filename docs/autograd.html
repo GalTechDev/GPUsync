@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Automatic differentiation — GPUsync</title>
+<meta name="description" content="gs.autograd computes gradients by reverse mode, on a tape: each operation on a gs.autograd.Tensor is recorded with its inputs, and loss.backward() walks the graph back, calling the backward kernel of ">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24,400,0..1,0&display=block">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<script src="assets/site.js"></script>
+</head>
+<body>
+<aside class="side" aria-label="Navigation">
+<a class="brand" href="index.html">GPUsync <small>v0.1.0</small></a>
+<nav class="nav">
+<a href="index.html"><span class="icon">home</span>Home</a>
+<div class="nav-group">Guide</div>
+<a href="installation.html"><span class="icon">download</span>Installation</a>
+<a href="kernels.html"><span class="icon">code</span>Writing a kernel</a>
+<a href="results.html"><span class="icon">database</span>Results and data</a>
+<a href="devices.html"><span class="icon">developer_board</span>Devices</a>
+<a href="atomics.html"><span class="icon">scatter_plot</span>Atomics</a>
+<a href="groups.html"><span class="icon">hub</span>Thread groups</a>
+<a href="autograd.html" aria-current="page"><span class="icon">functions</span>Automatic differentiation</a>
+<a href="window.html"><span class="icon">desktop_windows</span>Window</a>
+<a href="errors.html"><span class="icon">bug_report</span>Errors and performance</a>
+<div class="nav-group">API</div>
+<a href="reference.html"><span class="icon">menu_book</span>Reference</a>
+</nav>
+<div class="side-foot">MIT licence · <a href="https://github.com/GalTechDev/GPUsync/tree/new-rust">Source code</a></div>
+</aside>
+<div class="scrim"></div>
+<div class="page">
+<header class="top">
+<button class="menu-toggle" type="button" aria-label="Menu" aria-expanded="false"><span class="icon">menu</span></button>
+<h1 class="top-title">Automatic differentiation</h1>
+<button class="btn btn-plain theme-toggle" type="button" aria-label="Theme"><span class="icon">dark_mode</span></button>
+<a class="btn" href="https://github.com/GalTechDev/GPUsync/tree/new-rust"><span class="label">GitHub</span><span class="icon">terminal</span></a>
+</header>
+<main class="content">
+<article class="doc"><h2 class="lead-title">Automatic differentiation</h2><p class="lead"><code>gs.autograd</code> computes gradients by reverse mode, on a <strong>tape</strong>: each operation on a <code>gs.autograd.Tensor</code> is recorded with its inputs, and <code>loss.backward()</code> walks the graph back, calling the backward kernel of each operation. Gradients land in <code>.grad</code>, always in f32 (even for f16 or bf16 data), as <code>gs.Array</code> kept on the device.</p><hr class="rule"><div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-kw">import</span> numpy <span class="tk-kw">as</span> np
+<span class="tk-kw">import</span> gpusync <span class="tk-kw">as</span> gs
+
+A = <span class="tk-gs">gs.autograd</span>
+gen = <span class="tk-gs">gs.Generator</span>(<span class="tk-num">0</span>)
+w = A.Tensor(gen.randn((<span class="tk-num">16</span>, <span class="tk-num">4</span>)) * <span class="tk-num">0.3</span>, requires_grad=<span class="tk-kw">True</span>)   <span class="tk-com"># parameters</span>
+b = A.Tensor(np.zeros(<span class="tk-num">4</span>, np.float32), requires_grad=<span class="tk-kw">True</span>)
+
+x = gen.randn((<span class="tk-num">32</span>, <span class="tk-num">16</span>))
+labels = np.arange(<span class="tk-num">32</span>) % <span class="tk-num">4</span>
+loss = A.cross_entropy(A.gelu(x @ w + b), labels)            <span class="tk-com"># x is a plain array: no gradient for it</span>
+loss.backward()
+<span class="tk-kw">assert</span> w.grad.shape == (<span class="tk-num">16</span>, <span class="tk-num">4</span>) <span class="tk-kw">and</span> w.grad.dtype == np.float32</code></pre></div>
+<h2 id="operations"><a class="anchor" href="#operations" aria-hidden="true">#</a>Operations</h2>
+<div class="table-wrap"><table><tbody><tr><td><code>a + b</code>, <code>a - b</code></td><td>same shapes, or <code>b</code> a bias (C,) along the last axis of <code>a</code></td></tr><tr><td><code>a * b</code>, <code>a * 2.0</code>, <code>a / 2.0</code>, <code>-a</code></td><td>element by element (same shapes), or by a Python number</td></tr><tr><td><code>a @ b</code>, <code>A.matmul(a, b, transpose_a=, transpose_b=, out_dtype=)</code></td><td><code>gs.matmul</code>: batches, transposes, weights shared by the batch (their gradient sums over it)</td></tr><tr><td><code>A.conv2d(x, w, bias, stride=, padding=)</code></td><td><code>gs.conv2d</code> (NCHW)</td></tr><tr><td><code>A.gelu</code>, <code>A.silu</code>, <code>A.relu</code></td><td>activations (exact GELU, with erf)</td></tr><tr><td><code>A.sum(x)</code>, <code>A.mean(x)</code></td><td>of every element: an f32 scalar</td></tr><tr><td><code>A.cross_entropy(logits, target)</code></td><td>mean over the rows of (N, C) logits; integer labels (N,) or soft targets (N, C) (MixUp, CutMix); stable log-softmax inside</td></tr><tr><td><code>A.reshape(x, shape)</code>, <code>x.reshape(...)</code></td><td>another shape, no copy</td></tr></tbody></table></div>
+<p><code>with A.no_grad():</code> records nothing (evaluation, parameter updates). Gradients accumulate over several <code>backward()</code> calls: reset them with <code>p.grad = None</code>.</p>
+<h2 id="your-own-kernels-a-function"><a class="anchor" href="#your-own-kernels-a-function" aria-hidden="true">#</a>Your own kernels: <code>A.Function</code></h2>
+<p>The fastest models are written as a few large fused kernels, forward and backward. <code>A.Function</code> makes such a kernel a differentiable operation: <code>forward</code> receives the data (NumPy arrays or <code>gs.Array</code>) and returns the result, <code>backward</code> receives the f32 gradient of the result and returns one gradient per input (<code>None</code> for an input without gradient).</p>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>
+<span class="tk-kw">def</span> swish_beta(x: <span class="tk-gs">gs.f32</span>[:], beta: <span class="tk-gs">gs.f32</span>) -&gt; <span class="tk-gs">gs.f32</span>[:]:
+    <span class="tk-kw">return</span> x / (<span class="tk-num">1.0</span> + <span class="tk-gs">gs.exp</span>(-beta * x))
+
+<span class="tk-dec">@gs.kernel</span>
+<span class="tk-kw">def</span> swish_beta_grad(x: <span class="tk-gs">gs.f32</span>[:], g: <span class="tk-gs">gs.f32</span>[:], beta: <span class="tk-gs">gs.f32</span>) -&gt; <span class="tk-gs">gs.f32</span>[:]:
+    s = <span class="tk-num">1.0</span> / (<span class="tk-num">1.0</span> + <span class="tk-gs">gs.exp</span>(-beta * x))
+    <span class="tk-kw">return</span> g * (s + beta * x * s * (<span class="tk-num">1.0</span> - s))
+
+<span class="tk-kw">class</span> SwishBeta(A.Function):
+<span class="tk-dec">    @staticmethod</span>
+    <span class="tk-kw">def</span> forward(ctx, x, beta):
+        ctx.save_for_backward(x)
+        ctx.beta = beta
+        <span class="tk-kw">return</span> swish_beta(x, beta)
+
+<span class="tk-dec">    @staticmethod</span>
+    <span class="tk-kw">def</span> backward(ctx, g):
+        (x,) = ctx.saved
+        <span class="tk-kw">return</span> swish_beta_grad(x, g, ctx.beta), <span class="tk-kw">None</span>      <span class="tk-com"># no gradient for beta (a number)</span>
+
+h = A.Tensor(np.linspace(-<span class="tk-num">3</span>, <span class="tk-num">3</span>, <span class="tk-num">7</span>, dtype=np.float32), requires_grad=<span class="tk-kw">True</span>)
+A.sum(SwishBeta.apply(h, <span class="tk-num">1.5</span>)).backward()
+<span class="tk-kw">assert</span> np.all(np.isfinite(np.asarray(h.grad)))</code></pre></div>
+<h2 id="a-training-step"><a class="anchor" href="#a-training-step" aria-hidden="true">#</a>A training step</h2>
+<p>Parameters are tensors whose <code>data</code> is replaced by the update, computed by a kernel without recording:</p>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>
+<span class="tk-kw">def</span> sgd(p: <span class="tk-gs">gs.f32</span>[:], g: <span class="tk-gs">gs.f32</span>[:], lr: <span class="tk-gs">gs.f32</span>) -&gt; <span class="tk-gs">gs.f32</span>[:]:
+    <span class="tk-kw">return</span> p - lr * g
+
+<span class="tk-kw">for</span> step <span class="tk-kw">in</span> range(<span class="tk-num">3</span>):
+    loss = A.cross_entropy(A.gelu(x @ w + b), labels)
+    w.grad = b.grad = <span class="tk-kw">None</span>
+    loss.backward()
+    <span class="tk-kw">with</span> A.no_grad():
+        <span class="tk-kw">for</span> p <span class="tk-kw">in</span> (w, b):
+            p.data = sgd(p.data, p.grad, <span class="tk-num">0.1</span>)</code></pre></div>
+<p>Not available yet: broadcasting beyond a bias, reductions along an axis, views and slices, fused optimizers (AdamW), gradient clipping. These belong to the coming "tensors on the GPU" layer.</p><nav class="pager"><a href="groups.html"><span class="dir">← Previous</span><span class="name">Thread groups</span></a><a class="next" href="window.html"><span class="dir">Next →</span><span class="name">Window</span></a></nav></article>
+<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#operations">Operations</a><a href="#your-own-kernels-a-function">Your own kernels: <code>A.Function</code></a><a href="#a-training-step">A training step</a></aside>
+</main>
+<footer class="footer"><span>GPUsync · GPU kernels in Python · CUDA, Metal, Vulkan, DX12, OpenCL</span><span>Generated from docs/markdown by tools/build_pages.py</span></footer>
+</div>
+</body>
+</html>

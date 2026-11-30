@@ -29,6 +29,7 @@ PAGES = [
     ("devices", "developer_board", "Devices"),
     ("atomics", "scatter_plot", "Atomics"),
     ("groups", "hub", "Thread groups"),
+    ("autograd", "functions", "Automatic differentiation"),
     ("window", "desktop_windows", "Window"),
     ("errors", "bug_report", "Errors and performance"),
     ("reference", "menu_book", "Reference"),

@@ -1,0 +1,92 @@
+# Automatic differentiation
+
+`gs.autograd` computes gradients by reverse mode, on a **tape**: each operation on a `gs.autograd.Tensor` is
+recorded with its inputs, and `loss.backward()` walks the graph back, calling the backward kernel of each
+operation. Gradients land in `.grad`, always in f32 (even for f16 or bf16 data), as `gs.Array` kept on the device.
+
+```python
+import numpy as np
+import gpusync as gs
+
+A = gs.autograd
+gen = gs.Generator(0)
+w = A.Tensor(gen.randn((16, 4)) * 0.3, requires_grad=True)   # parameters
+b = A.Tensor(np.zeros(4, np.float32), requires_grad=True)
+
+x = gen.randn((32, 16))
+labels = np.arange(32) % 4
+loss = A.cross_entropy(A.gelu(x @ w + b), labels)            # x is a plain array: no gradient for it
+loss.backward()
+assert w.grad.shape == (16, 4) and w.grad.dtype == np.float32
+```
+
+## Operations
+
+| | |
+|---|---|
+| `a + b`, `a - b` | same shapes, or `b` a bias (C,) along the last axis of `a` |
+| `a * b`, `a * 2.0`, `a / 2.0`, `-a` | element by element (same shapes), or by a Python number |
+| `a @ b`, `A.matmul(a, b, transpose_a=, transpose_b=, out_dtype=)` | `gs.matmul`: batches, transposes, weights shared by the batch (their gradient sums over it) |
+| `A.conv2d(x, w, bias, stride=, padding=)` | `gs.conv2d` (NCHW) |
+| `A.gelu`, `A.silu`, `A.relu` | activations (exact GELU, with erf) |
+| `A.sum(x)`, `A.mean(x)` | of every element: an f32 scalar |
+| `A.cross_entropy(logits, target)` | mean over the rows of (N, C) logits; integer labels (N,) or soft targets (N, C) (MixUp, CutMix); stable log-softmax inside |
+| `A.reshape(x, shape)`, `x.reshape(...)` | another shape, no copy |
+
+`with A.no_grad():` records nothing (evaluation, parameter updates). Gradients accumulate over several
+`backward()` calls: reset them with `p.grad = None`.
+
+## Your own kernels: `A.Function`
+
+The fastest models are written as a few large fused kernels, forward and backward. `A.Function` makes such a
+kernel a differentiable operation: `forward` receives the data (NumPy arrays or `gs.Array`) and returns the
+result, `backward` receives the f32 gradient of the result and returns one gradient per input (`None` for an
+input without gradient).
+
+```python
+@gs.kernel
+def swish_beta(x: gs.f32[:], beta: gs.f32) -> gs.f32[:]:
+    return x / (1.0 + gs.exp(-beta * x))
+
+@gs.kernel
+def swish_beta_grad(x: gs.f32[:], g: gs.f32[:], beta: gs.f32) -> gs.f32[:]:
+    s = 1.0 / (1.0 + gs.exp(-beta * x))
+    return g * (s + beta * x * s * (1.0 - s))
+
+class SwishBeta(A.Function):
+    @staticmethod
+    def forward(ctx, x, beta):
+        ctx.save_for_backward(x)
+        ctx.beta = beta
+        return swish_beta(x, beta)
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved
+        return swish_beta_grad(x, g, ctx.beta), None      # no gradient for beta (a number)
+
+h = A.Tensor(np.linspace(-3, 3, 7, dtype=np.float32), requires_grad=True)
+A.sum(SwishBeta.apply(h, 1.5)).backward()
+assert np.all(np.isfinite(np.asarray(h.grad)))
+```
+
+## A training step
+
+Parameters are tensors whose `data` is replaced by the update, computed by a kernel without recording:
+
+```python
+@gs.kernel
+def sgd(p: gs.f32[:], g: gs.f32[:], lr: gs.f32) -> gs.f32[:]:
+    return p - lr * g
+
+for step in range(3):
+    loss = A.cross_entropy(A.gelu(x @ w + b), labels)
+    w.grad = b.grad = None
+    loss.backward()
+    with A.no_grad():
+        for p in (w, b):
+            p.data = sgd(p.data, p.grad, 0.1)
+```
+
+Not available yet: broadcasting beyond a bias, reductions along an axis, views and slices, fused optimizers
+(AdamW), gradient clipping. These belong to the coming "tensors on the GPU" layer.

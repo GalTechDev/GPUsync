@@ -34,6 +34,7 @@ Turns an annotated function into a `gs.Kernel`. See [Writing a kernel](kernels.m
 | `gs.f16`, `gs.bf16` | 16-bit float storage types for arrays (read as f32, rounded to nearest even when written); `gs.bf16.encode(x)` / `gs.bf16.decode(a)` convert on the host (`ml_dtypes.bfloat16` if installed, raw `uint16` bits otherwise) |
 | `gs.matmul(a, b, *, transpose_a=False, transpose_b=False, out_dtype=None, device=None)` | float matrix product (f32, f16, bf16), batched, transposed or strided operands, f32 accumulation; returns a `gs.Array` |
 | `gs.conv2d(x, w, bias=None, *, stride=1, padding=0, out_dtype=None, device=None)` | 2-D convolution, NCHW (im2col + `gs.matmul`) |
+| `gs.autograd` | reverse-mode differentiation on a tape: `Tensor`, `Function` (your kernels with a hand-written backward), `no_grad`, differentiable `matmul`, `conv2d`, activations, `sum`, `mean`, `cross_entropy`… (see [Automatic differentiation](autograd.md)) |
 | `gs.Generator(seed)` | random stream state on the host: `next()` (new `j`), `state` (save / restore), `random(shape)`, `randn(shape)`, `random_u32(shape)` |
 | `gs.f32[:]` | array of any shape (element-wise) |
 | `gs.f32["n", "t"]`, `gs.f32[:, :]`, `gs.f32["n", 3]` | array with named, unnamed or fixed-size dimensions |

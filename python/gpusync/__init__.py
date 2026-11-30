@@ -67,6 +67,7 @@ from ._device import (
 from ._kernel import Kernel, OutOfBounds, OutOfMemory, kernel
 from ._random import Generator
 from ._linalg import conv2d, matmul
+from . import autograd  # noqa: E402
 from ._math import *  # noqa: F403  (sqrt, exp, … usable in kernels)
 from ._math import __all__ as _math_all
 from ._types import Out, bf16, f16, f32, f64, i32, i64, u32, u64

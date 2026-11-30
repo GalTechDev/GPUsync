@@ -25,6 +25,7 @@
 <a href="devices.html"><span class="icon">developer_board</span>Devices</a>
 <a href="atomics.html"><span class="icon">scatter_plot</span>Atomics</a>
 <a href="groups.html"><span class="icon">hub</span>Thread groups</a>
+<a href="autograd.html"><span class="icon">functions</span>Automatic differentiation</a>
 <a href="window.html" aria-current="page"><span class="icon">desktop_windows</span>Window</a>
 <a href="errors.html"><span class="icon">bug_report</span>Errors and performance</a>
 <div class="nav-group">API</div>
@@ -76,7 +77,7 @@
 <div class="table-wrap"><table><tbody><tr><td><code>win.key_down("z")</code></td><td>key held right now (for continuous movement)</td></tr><tr><td><code>win.keys</code>, <code>win.mouse_buttons</code></td><td>sets of keys and buttons held</td></tr><tr><td><code>win.mouse_pos</code></td><td>mouse position <code>(x, y)</code> (an attribute, not a function)</td></tr><tr><td><code>win.size</code>, <code>win.width</code>, <code>win.height</code></td><td>logical size of the drawing area</td></tr><tr><td><code>win.physical_size</code></td><td>size in real pixels (Retina / HiDPI screens)</td></tr><tr><td><code>win.open</code></td><td><code>False</code> once closed</td></tr></tbody></table></div>
 <h2 id="settings"><a class="anchor" href="#settings" aria-hidden="true">#</a>Settings</h2>
 <p><code>gs.Window(width, height, title=..., vsync=False, resizable=True, device=None)</code>. <code>win.vsync</code> can be changed on the fly; <code>win.set_title(...)</code> changes the title (handy to show frames per second); <code>win.close()</code> closes.</p>
-<p>The window must be created and used on the main thread (a macOS requirement).</p><nav class="pager"><a href="groups.html"><span class="dir">← Previous</span><span class="name">Thread groups</span></a><a class="next" href="errors.html"><span class="dir">Next →</span><span class="name">Errors and performance</span></a></nav></article>
+<p>The window must be created and used on the main thread (a macOS requirement).</p><nav class="pager"><a href="autograd.html"><span class="dir">← Previous</span><span class="name">Automatic differentiation</span></a><a class="next" href="errors.html"><span class="dir">Next →</span><span class="name">Errors and performance</span></a></nav></article>
 <aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#images-accepted-by-present">Images accepted by <code>present</code></a><a href="#events">Events</a><a href="#settings">Settings</a></aside>
 </main>
 <footer class="footer"><span>GPUsync · GPU kernels in Python · CUDA, Metal, Vulkan, DX12, OpenCL</span><span>Generated from docs/markdown by tools/build_pages.py</span></footer>
