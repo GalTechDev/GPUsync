@@ -121,7 +121,7 @@ pub fn run(kernel: &Kernel, n: usize, args: &[Arg], outs: &mut [&mut [u8]]) -> R
         };
         for ((v, o), t) in values.into_iter().zip(outs.iter_mut()).zip(&kernel.outputs) {
             let j = i + obase;
-            store(v, &mut o[j * t.size()..(j + 1) * t.size()]);
+            store_as(*t, v, &mut o[j * t.size()..(j + 1) * t.size()]);
         }
     }
     Ok(())
@@ -448,7 +448,7 @@ fn run_groups(
                             let o = unsafe {
                                 std::slice::from_raw_parts_mut((*p as *mut u8).add(j), t.size())
                             };
-                            store(v, o);
+                            store_as(*t, v, o);
                         }
                     }
                     if group.wait(0, next_group).is_err() {
@@ -620,7 +620,7 @@ impl State<'_, '_> {
                     let o = unsafe {
                         std::slice::from_raw_parts_mut((co.ptr as *mut u8).add(j), t.size())
                     };
-                    store(v, o);
+                    store_as(t, v, o);
                 }
                 Ok(Flow::Normal)
             }
@@ -827,7 +827,7 @@ impl State<'_, '_> {
 }
 
 pub fn zero(ty: Scalar) -> Const {
-    match ty {
+    match ty.compute() {
         Scalar::Bool => Const::Bool(false),
         Scalar::I32 => Const::I32(0),
         Scalar::U32 => Const::U32(0),
@@ -835,6 +835,7 @@ pub fn zero(ty: Scalar) -> Const {
         Scalar::F64 => Const::F64(0.0),
         Scalar::I64 => Const::I64(0),
         Scalar::U64 => Const::U64(0),
+        Scalar::F16 | Scalar::BF16 => unreachable!(),
     }
 }
 
@@ -853,6 +854,8 @@ fn as_bool(c: Const) -> bool {
 /// Type conversion, as in C: integer → integer by bit truncation (exact, also in 64 bits);
 /// float → integer: truncation toward 0, saturated.
 pub fn convert(c: Const, to: Scalar) -> Const {
+    // 16-bit storage types: values are f32 (rounded only when stored, see `store_as`).
+    let to = to.compute();
     if c.ty() == to {
         return c;
     }
@@ -867,7 +870,7 @@ pub fn convert(c: Const, to: Scalar) -> Const {
             Scalar::U64 => Const::U64(v as u64),
             Scalar::F32 => Const::F32(v as f32),
             Scalar::F64 => Const::F64(v as f64),
-            Scalar::Bool => unreachable!(),
+            Scalar::Bool | Scalar::F16 | Scalar::BF16 => unreachable!(),
         };
     }
     let f = match c {
@@ -882,7 +885,7 @@ pub fn convert(c: Const, to: Scalar) -> Const {
         Scalar::U64 => Const::U64(f as u64),
         Scalar::F32 => Const::F32(f as f32),
         Scalar::F64 => Const::F64(f),
-        Scalar::Bool => unreachable!(),
+        Scalar::Bool | Scalar::F16 | Scalar::BF16 => unreachable!(),
     }
 }
 
@@ -1086,7 +1089,19 @@ pub fn load(ty: Scalar, b: &[u8]) -> Const {
         Scalar::F64 => Const::F64(f64::from_ne_bytes(b[..8].try_into().unwrap())),
         Scalar::I64 => Const::I64(i64::from_ne_bytes(b[..8].try_into().unwrap())),
         Scalar::U64 => Const::U64(u64::from_ne_bytes(b[..8].try_into().unwrap())),
+        Scalar::F16 => Const::F32(crate::f16_to_f32(u16::from_ne_bytes(b[..2].try_into().unwrap()))),
+        Scalar::BF16 => Const::F32(crate::bf16_to_f32(u16::from_ne_bytes(b[..2].try_into().unwrap()))),
     }
+}
+
+/// Stores `c` as an element of an array of type `ty` (f16 / bf16: f32 value rounded to nearest even).
+pub fn store_as(ty: Scalar, c: Const, out: &mut [u8]) {
+    let bits = match (ty, convert(c, ty)) {
+        (Scalar::F16, Const::F32(v)) => crate::f32_to_f16(v),
+        (Scalar::BF16, Const::F32(v)) => crate::f32_to_bf16(v),
+        (_, c) => return store(c, out),
+    };
+    out[..2].copy_from_slice(&bits.to_ne_bytes());
 }
 
 pub fn store(c: Const, out: &mut [u8]) {

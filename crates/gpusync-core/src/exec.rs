@@ -976,7 +976,15 @@ unsafe fn wg_direct(
         .unwrap_or(u64::MAX)
         .min(usize::MAX as u64) as usize;
     let chunk_bytes = limits.direct_chunk_bytes.unwrap_or(max_buf).min(max_buf);
-    let step = PAGE / 4; // chunk starts aligned on a page for 4- or 8-byte elements
+    // Chunk starts aligned on a page for every array: a multiple of PAGE / (smallest element size).
+    let elem_min = arrays
+        .iter()
+        .map(|t| t.size())
+        .chain(out_elems.iter().copied())
+        .min()
+        .unwrap_or(4)
+        .max(1);
+    let step = PAGE / elem_min;
     let chunk = ((chunk_bytes / elem_max(arrays, out_elems)) / step * step).max(step);
     let refused = || CoreError::Device("Metal refused part of the host memory".into());
     let mut out_bufs: Vec<Vec<WgBuffer>> = outs.iter().map(|_| Vec::new()).collect();

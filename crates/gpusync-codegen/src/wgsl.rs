@@ -17,8 +17,64 @@ fn w_type(t: Scalar) -> &'static str {
         Scalar::F64 => "f64",
         Scalar::I64 => "i64",
         Scalar::U64 => "u64",
+        Scalar::F16 => "f16",
+        // Never the type of a value (storage only): emulated arrays are words of two halves.
+        Scalar::BF16 => "u32",
     }
 }
+
+/// Target of the WGSL emitter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WgslTarget {
+    /// Metal: 64-bit integer division and remainder without the `/` and `%` operators (naga 30
+    /// translates them into invalid MSL: "call to 'select' is ambiguous").
+    pub metal: bool,
+    /// The device has `shader-f16`: f16 arrays are `array<f16>` (`enable f16;`). Otherwise they are
+    /// emulated like bf16: two 16-bit halves per `u32` word, converted in software.
+    pub native_f16: bool,
+}
+
+/// Software conversions of the 16-bit float types (round to nearest even, as NumPy and
+/// ml_dtypes), on the 16-bit half `i & 1` of word `w`.
+const HALF_HELPERS_F16: &str = "fn gs_unpack_f16(w: u32, i: u32) -> f32 {
+    let h = (w >> ((i & 1u) * 16u)) & 0xffffu;
+    let s = (h & 0x8000u) << 16u;
+    let e = (h >> 10u) & 0x1fu;
+    let m = h & 0x3ffu;
+    if (e == 0u) { return bitcast<f32>(s | bitcast<u32>(f32(m) * 5.9604644775390625e-8f)); }
+    if (e == 31u) { return bitcast<f32>(s | 0x7f800000u | (m << 13u)); }
+    return bitcast<f32>(s | ((e + 112u) << 23u) | (m << 13u));
+}
+fn gs_pack_f16(v: f32) -> u32 {
+    let x = bitcast<u32>(v);
+    let s = (x >> 16u) & 0x8000u;
+    let a = x & 0x7fffffffu;
+    if (a > 0x7f800000u) { return s | 0x7e00u | ((a >> 13u) & 0x3ffu); }
+    if (a >= 0x477ff000u) { return s | 0x7c00u; }
+    if (a >= 0x38800000u) {
+        let r = a & 0x1fffu;
+        var h = (a - 0x38000000u) >> 13u;
+        if (r > 0x1000u || (r == 0x1000u && (h & 1u) == 1u)) { h = h + 1u; }
+        return s | h;
+    }
+    if (a < 0x33000001u) { return s; }
+    let sh = 126u - (a >> 23u);
+    let m = (a & 0x7fffffu) | 0x800000u;
+    var h = m >> sh;
+    let r = m & ((1u << sh) - 1u);
+    let hw = 1u << (sh - 1u);
+    if (r > hw || (r == hw && (h & 1u) == 1u)) { h = h + 1u; }
+    return s | h;
+}";
+
+const HALF_HELPERS_BF16: &str = "fn gs_unpack_bf16(w: u32, i: u32) -> f32 {
+    return bitcast<f32>(((w >> ((i & 1u) * 16u)) & 0xffffu) << 16u);
+}
+fn gs_pack_bf16(v: f32) -> u32 {
+    let x = bitcast<u32>(v);
+    if ((x & 0x7fffffffu) > 0x7f800000u) { return (x >> 16u) | 0x40u; }
+    return (x + 0x7fffu + ((x >> 16u) & 1u)) >> 16u;
+}";
 
 fn lit(c: Const) -> String {
     match c {
@@ -62,9 +118,52 @@ struct Gen<'a> {
     /// Locals with a constant integer value (assigned once, at top level, from a
     /// constant expression: `t = len(ref)` once the size is specialized).
     const_locals: Vec<(usize, i64)>,
+    target: WgslTarget,
 }
 
 impl Gen<'_> {
+    /// Array of this type stored as 16-bit halves of `u32` words (bf16, f16 without `shader-f16`).
+    fn packed(&self, t: Scalar) -> bool {
+        t == Scalar::BF16 || (t == Scalar::F16 && !self.target.native_f16)
+    }
+
+    /// WGSL type of the elements of an array of type `t`.
+    fn storage_type(&self, t: Scalar) -> &'static str {
+        if self.packed(t) { "u32" } else { w_type(t) }
+    }
+
+    /// Reads element `idx` (u32 expression) of input array `p`, as a value of its compute type.
+    fn read(&self, p: usize, idx: String) -> String {
+        let name = param_name(self.k, p);
+        match self.k.params[p].ty {
+            t if self.packed(t) => {
+                format!("gs_unpack_{}({name}[({idx}) >> 1u], {idx})", t.name())
+            }
+            Scalar::F16 => format!("f32({name}[{idx}])"),
+            _ => format!("{name}[{idx}]"),
+        }
+    }
+
+    /// Writes `value` (compute type) into cell `idx` (u32 expression) of output `o`.
+    fn write(&mut self, o: usize, idx: String, value: String) {
+        match self.k.outputs[o] {
+            t if self.packed(t) => {
+                // Two threads may share a word: each one replaces its own half, atomically.
+                self.out.line("{");
+                self.out.line(format!("    let gs_hi = {idx};"));
+                self.out.line(format!("    let gs_hv = gs_pack_{}({value});", t.name()));
+                self.out.line("    let gs_hs = (gs_hi & 1u) * 16u;");
+                self.out
+                    .line(format!("    _ = atomicAnd(&gs_out{o}[gs_hi >> 1u], ~(0xffffu << gs_hs));"));
+                self.out
+                    .line(format!("    _ = atomicOr(&gs_out{o}[gs_hi >> 1u], gs_hv << gs_hs);"));
+                self.out.line("}");
+            }
+            Scalar::F16 => self.out.line(format!("gs_out{o}[{idx}] = f16({value});")),
+            _ => self.out.line(format!("gs_out{o}[{idx}] = {value};")),
+        }
+    }
+
     /// Write index of the outputs: offset by `obase` for an indexed kernel launched in blocks.
     fn out_index(&self) -> String {
         match &self.k.grid {
@@ -78,7 +177,7 @@ impl Gen<'_> {
             ExprKind::Const(c) => lit(*c),
             ExprKind::Local(i) => local_name(self.k, *i),
             ExprKind::Param(i) => match self.k.params[*i].kind {
-                ParamKind::Array => format!("{}[gs_i]", param_name(self.k, *i)),
+                ParamKind::Array => self.read(*i, "gs_i".into()),
                 ParamKind::Scalar => match crate::spec_value(&self.spec, *i) {
                     Some(v) => format!("{v}i"),
                     None => param_name(self.k, *i),
@@ -179,7 +278,10 @@ impl Gen<'_> {
                     _ => format!("{}({})", intrinsic_name(*f), a.join(", ")),
                 }
             }
-            ExprKind::Load(p, i) => format!("{}[{}]", param_name(self.k, *p), self.expr(i)),
+            ExprKind::Load(p, i) if self.packed(self.k.params[*p].ty) => {
+                self.read(*p, format!("u32({})", self.expr(i)))
+            }
+            ExprKind::Load(p, i) => self.read(*p, self.expr(i)),
             ExprKind::LocalLoad(l, i) => format!("{}[{}]", local_name(self.k, *l), self.expr(i)),
             ExprKind::GridIndex(a) => format!("gs_g{a}"),
             ExprKind::Lane => "i32(gs_lid)".into(),
@@ -238,6 +340,7 @@ impl Gen<'_> {
                         tmp: 0,
                         spec: self.spec.clone(),
                         const_locals: out.clone(),
+                        target: self.target,
                     };
                     if let Some(v) = g.const_int(value) {
                         out.push((*local, v));
@@ -483,13 +586,9 @@ impl Gen<'_> {
             }
             Stmt::Store { k, value } => {
                 let g = self.k.group.unwrap_or(1);
-                let l = format!(
-                    "gs_out0[{} + u32({}) * {g}u] = {};",
-                    self.out_index(),
-                    self.expr(k),
-                    self.expr(value)
-                );
-                self.out.line(l);
+                let idx = format!("{} + u32({}) * {g}u", self.out_index(), self.expr(k));
+                let v = self.expr(value);
+                self.write(0, idx, v);
             }
             Stmt::Barrier => self.out.line("workgroupBarrier();"),
             Stmt::Break => self.out.line("break;"),
@@ -509,8 +608,8 @@ impl Gen<'_> {
             }
             Stmt::Return(es) => {
                 for (o, e) in es.iter().enumerate() {
-                    let r = format!("gs_out{o}[{}] = {};", self.out_index(), self.expr(e));
-                    self.out.line(r);
+                    let v = self.expr(e);
+                    self.write(o, self.out_index(), v);
                 }
                 self.out.line("return;");
             }
@@ -645,17 +744,16 @@ pub fn has_f64_params(k: &Kernel) -> bool {
 
 /// Generates the WGSL module. Entry point: `main`.
 pub fn emit_wgsl(k: &Kernel) -> Result<KernelSource, CodegenError> {
-    emit_wgsl_variant(k, &[], false)
+    emit_wgsl_variant(k, &[], WgslTarget::default())
 }
 
-/// Variant whose `spec` parameters (i32 sizes known at call time) are constants.
-/// `metal`: 64-bit integer division and remainder without the `/` and `%` operators (naga 30 translates
-/// them into invalid MSL: "call to 'select' is ambiguous").
+/// Variant whose `spec` parameters (i32 sizes known at call time) are constants, for `target`.
 pub fn emit_wgsl_variant(
     k: &Kernel,
     spec: &crate::Spec,
-    metal: bool,
+    target: WgslTarget,
 ) -> Result<KernelSource, CodegenError> {
+    let metal = target.metal;
     let req = k.requirements();
     if let Some(op) = req.f64_math_op {
         return Err(CodegenError(format!(
@@ -671,10 +769,14 @@ pub fn emit_wgsl_variant(
         tmp: 0,
         spec: spec.to_vec(),
         const_locals: Vec::new(),
+        target,
     };
     g.const_locals = g.find_const_locals();
     g.out
         .line(format!("// GPUsync — kernel \"{}\" (WGSL, generated)", k.name));
+    if req.f16 && target.native_f16 {
+        g.out.line("enable f16;");
+    }
     let mut binding = 0;
     for (i, p) in k.array_params() {
         if k.writable().contains(&i) {
@@ -688,17 +790,30 @@ pub fn emit_wgsl_variant(
             g.out.line(format!(
                 "@group(0) @binding({binding}) var<storage, read> {}: array<{}>;",
                 param_name(k, i),
-                w_type(p.ty)
+                g.storage_type(p.ty)
             ));
         }
         binding += 1;
     }
     for (o, t) in k.outputs.iter().enumerate() {
+        let elem = if g.packed(*t) {
+            "atomic<u32>".to_string()
+        } else {
+            w_type(*t).to_string()
+        };
         g.out.line(format!(
-            "@group(0) @binding({binding}) var<storage, read_write> gs_out{o}: array<{}>;",
-            w_type(*t)
+            "@group(0) @binding({binding}) var<storage, read_write> gs_out{o}: array<{elem}>;"
         ));
         binding += 1;
+    }
+    let packed_types = |t: Scalar| {
+        k.params.iter().any(|p| p.kind == ParamKind::Array && p.ty == t) || k.outputs.contains(&t)
+    };
+    if packed_types(Scalar::F16) && g.packed(Scalar::F16) {
+        g.out.line(HALF_HELPERS_F16);
+    }
+    if packed_types(Scalar::BF16) {
+        g.out.line(HALF_HELPERS_BF16);
     }
     let binding = binding - 1; // last output binding: the parameters follow
     g.out.line(format!(
@@ -871,6 +986,60 @@ mod tests {
         assert!(c.contains("if (gs_i >= gs_params[2]) { return; }"), "{c}");
         assert!(c.contains("gs_pow_f32(p0_x[gs_i], 2.0f)"), "{c}");
         assert!(c.contains("select("), "{c}");
+    }
+
+    /// copy(x: f16[:], y: bf16[:]) -> (f16[:], bf16[:])
+    fn halves() -> Kernel {
+        let arr = |name: &str, ty| Param {
+            name: name.into(),
+            kind: ParamKind::Array,
+            ty,
+            dims: vec![],
+            hidden: false,
+        };
+        let read = |p| Expr {
+            ty: Scalar::F32,
+            kind: ExprKind::Param(p),
+        };
+        Kernel {
+            name: "copy".into(),
+            params: vec![arr("x", Scalar::F16), arr("y", Scalar::BF16)],
+            outputs: vec![Scalar::F16, Scalar::BF16],
+            grid: Grid::Elementwise,
+            group: None,
+            cells: 1,
+            locals: vec![],
+            body: vec![Stmt::Return(vec![read(0), read(1)])],
+        }
+    }
+
+    #[test]
+    fn f16_native_and_bf16_packed() {
+        let target = WgslTarget {
+            native_f16: true,
+            ..Default::default()
+        };
+        let c = emit_wgsl_variant(&halves(), &[], target).unwrap().code;
+        assert!(c.contains("enable f16;"), "{c}");
+        assert!(c.contains("var<storage, read> p0_x: array<f16>;"), "{c}");
+        assert!(c.contains("var<storage, read> p1_y: array<u32>;"), "{c}");
+        assert!(c.contains("gs_out0: array<f16>;"), "{c}");
+        assert!(c.contains("gs_out1: array<atomic<u32>>;"), "{c}");
+        assert!(c.contains("gs_out0[gs_i] = f16(f32(p0_x[gs_i]));"), "{c}");
+        assert!(c.contains("gs_unpack_bf16(p1_y[(gs_i) >> 1u], gs_i)"), "{c}");
+        assert!(c.contains("atomicOr(&gs_out1[gs_hi >> 1u], gs_hv << gs_hs)"), "{c}");
+        assert!(!c.contains("fn gs_pack_f16"), "{c}");
+    }
+
+    #[test]
+    fn f16_emulated_without_shader_f16() {
+        let c = emit_wgsl(&halves()).unwrap().code;
+        assert!(!c.contains("enable f16;"), "{c}");
+        assert!(!c.contains("array<f16>"), "{c}");
+        assert!(c.contains("var<storage, read> p0_x: array<u32>;"), "{c}");
+        assert!(c.contains("gs_out0: array<atomic<u32>>;"), "{c}");
+        assert!(c.contains("fn gs_pack_f16(v: f32) -> u32"), "{c}");
+        assert!(c.contains("let gs_hv = gs_pack_f16(gs_unpack_f16(p0_x[(gs_i) >> 1u], gs_i));"), "{c}");
     }
 
     #[test]

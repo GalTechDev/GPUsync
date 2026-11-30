@@ -70,7 +70,7 @@ pub fn lower(spec: &J) -> R<Kernel> {
         if !t.is_numeric() {
             return Err(err(
                 ErrorKind::Type,
-                "the return type must be numeric (f32, f64, i32, u32, i64, u64)".into(),
+                "the return type must be numeric (f32, f64, i32, u32, i64, u64, f16, bf16)".into(),
                 None,
             ));
         }
@@ -107,7 +107,7 @@ pub fn lower(spec: &J) -> R<Kernel> {
             return Err(err(
                 ErrorKind::Type,
                 format!(
-                    "parameter '{pname}': type {ty} not supported (f32, f64, i32, u32, i64, u64)"
+                    "parameter '{pname}': type {ty} not supported (f32, f64, i32, u32, i64, u64, f16, bf16)"
                 ),
                 None,
             ));
@@ -122,7 +122,7 @@ pub fn lower(spec: &J) -> R<Kernel> {
                         None,
                     ));
                 }
-                if ty == Scalar::F64 || ty.is_int64() {
+                if ty == Scalar::F64 || ty.is_int64() || ty.is_half() {
                     return Err(err(
                         ErrorKind::Type,
                         format!(
@@ -133,6 +133,15 @@ pub fn lower(spec: &J) -> R<Kernel> {
                 }
                 out_params.push(params.len());
                 ParamKind::Array
+            }
+            _ if ty.is_half() => {
+                return Err(err(
+                    ErrorKind::Type,
+                    format!(
+                        "parameter '{pname}': gs.{ty} is a storage type for arrays (gs.{ty}[:]); a scalar parameter computes in f32: declare it gs.f32"
+                    ),
+                    None,
+                ));
             }
             _ => ParamKind::Scalar,
         };
@@ -1018,7 +1027,8 @@ impl Lowerer<'_> {
                     let mut es = Vec::new();
                     for (v, t) in values.iter().zip(self.outputs.to_vec()) {
                         let v = self.expr(v)?;
-                        es.push(self.to_ty(v, t, "returned value")?);
+                        // f16 / bf16 outputs: the f32 value is rounded when written.
+                        es.push(self.to_ty(v, t.compute(), "returned value")?);
                     }
                     out.push(Stmt::Return(es));
                 }
@@ -1050,7 +1060,7 @@ impl Lowerer<'_> {
                     }
                     let k = self.index_expr(&args[0])?;
                     let v = self.expr(&args[1])?;
-                    let value = self.to_ty(v, self.outputs[0], "gs.store")?;
+                    let value = self.to_ty(v, self.outputs[0].compute(), "gs.store")?;
                     out.push(Stmt::Store { k, value });
                 }
                 "Expr" if self.is_gs_call(&s["value"], "barrier") => {
@@ -1100,13 +1110,25 @@ impl Lowerer<'_> {
             "float" => Ok(Scalar::F32),
             "int" => Ok(Scalar::I32),
             "bool" => Ok(Scalar::Bool),
-            n => Scalar::parse(n).ok_or_else(|| {
-                self.e(
+            n => match Scalar::parse(n) {
+                Some(t) if t.is_half() => Err(self.half_value(t)),
+                Some(t) => Ok(t),
+                None => Err(self.e(
                     ErrorKind::Type,
                     "variable annotation: use gs.f32, gs.i32, gs.u32, gs.f64 or bool",
-                )
-            }),
+                )),
+            },
         }
+    }
+
+    /// f16 / bf16 used as the type of a value (variable, local array, conversion).
+    fn half_value(&self, t: Scalar) -> FrontendError {
+        self.e(
+            ErrorKind::Type,
+            format!(
+                "gs.{t} is a storage type for arrays (gs.{t}[:] parameters and outputs): elements are read as f32, every computation is done in f32, and the result is rounded to {t} (to nearest even) when written. Use gs.f32 here"
+            ),
+        )
     }
 
     /// Is `node` a call `gs.<fname>(...)`?
@@ -1772,7 +1794,8 @@ impl Lowerer<'_> {
                     format!("'{id}' is an array: index it ({id}[i, ...]) with the coordinates from gs.index()"),
                 ));
             }
-            return Ok(Val::E(ex(self.params[i].ty, ExprKind::Param(i))));
+            // f16 / bf16 arrays: the element is read as an f32 (exact).
+            return Ok(Val::E(ex(self.params[i].ty.compute(), ExprKind::Param(i))));
         }
         if let Some(&i) = self.local_index.get(id) {
             if self.locals[i].len.is_some() {
@@ -1978,7 +2001,9 @@ impl Lowerer<'_> {
                 }
                 let (param, local, index) = self.subscript(node)?;
                 Ok(Val::E(match (param, local) {
-                    (Some(p), _) => ex(self.params[p].ty, ExprKind::Load(p, Box::new(index))),
+                    (Some(p), _) => {
+                        ex(self.params[p].ty.compute(), ExprKind::Load(p, Box::new(index)))
+                    }
                     (_, Some(l)) => ex(self.locals[l].ty, ExprKind::LocalLoad(l, Box::new(index))),
                     _ => unreachable!(),
                 }))
@@ -2189,6 +2214,9 @@ impl Lowerer<'_> {
             _ => None,
         };
         if let Some(to) = cast_to {
+            if to.is_half() {
+                return Err(self.half_value(to));
+            }
             if vals.len() != 1 {
                 return Err(self.e(ErrorKind::Syntax, format!("{fname}() expects one argument")));
             }

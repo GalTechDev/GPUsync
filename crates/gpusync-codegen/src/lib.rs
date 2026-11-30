@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use gpusync_ir::*;
 
 pub use opencl::{emit_c_variant, emit_cuda, emit_opencl};
-pub use wgsl::{WGSL_WORKGROUP_SIZE, emit_wgsl, emit_wgsl_variant, has_f64_params};
+pub use wgsl::{WGSL_WORKGROUP_SIZE, WgslTarget, emit_wgsl, emit_wgsl_variant, has_f64_params};
 
 /// Scalar parameters replaced by a constant in the generated code (specialization, §5.4):
 /// (parameter index, value). The parameter stays in the signature, unused.

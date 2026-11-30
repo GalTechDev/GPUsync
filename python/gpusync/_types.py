@@ -2,6 +2,12 @@
 
 A scalar type serves at once as an annotation (`x: gs.f32[:]`, `s: gs.f32`), as a conversion inside
 a kernel (`gs.i32(x)`) and as a conversion in plain Python (`gs.f32(3)` → `numpy.float32(3.0)`).
+
+`gs.f16` and `gs.bf16` are *storage* types, for arrays only (`x: gs.f16[:]`, `-> gs.bf16[:]`): an element
+is read as an f32 (exactly), every computation in the kernel is done in f32, and a value written to an
+f16 / bf16 array is rounded to nearest even. On the host, `gs.f16` is `numpy.float16`; `gs.bf16` is
+`ml_dtypes.bfloat16` when the `ml_dtypes` package is installed, otherwise the raw bits as `numpy.uint16`
+(convert with `gs.bf16.encode(x)` and `gs.bf16.decode(bits)`).
 """
 
 from __future__ import annotations
@@ -45,6 +51,20 @@ class DType:
     def __call__(self, value):
         """Conversion in plain Python (outside a kernel)."""
         return self.np.type(value)
+
+    def encode(self, values) -> np.ndarray:
+        """Host values (array or list of numbers) → NumPy array of this type, as a kernel expects it
+        (rounded to nearest even for the 16-bit float types)."""
+        return np.asarray(values).astype(self.np)
+
+    def decode(self, a) -> np.ndarray:
+        """Array of this type → NumPy array of ordinary numbers (float32 for the 16-bit float types)."""
+        a = np.asarray(a, dtype=self.np)
+        return a.astype(np.float32) if self.name in ("f16", "bf16") else a
+
+    def astype_hint(self, name: str) -> str:
+        """How to convert the argument `name` to this type (for error messages)."""
+        return f"{name}.astype(np.{self.np.name})"
 
     def __repr__(self) -> str:
         return f"gs.{self.name}"
@@ -105,12 +125,48 @@ class _Out:
 Out = _Out()
 
 
+class _BF16Bits(DType):
+    """`gs.bf16` without `ml_dtypes`: the host sees the raw bits (`numpy.uint16`, the top half of the
+    float32), converted with `encode` / `decode` (round to nearest even, NaN kept)."""
+
+    __slots__ = ()
+
+    def __call__(self, value):
+        return self.encode(value)[()]
+
+    def encode(self, values) -> np.ndarray:
+        a = np.asarray(values)
+        if a.dtype == np.uint16:
+            return a.copy()
+        x = np.array(a, dtype=np.float32).view(np.uint32)
+        nan = (x & 0x7FFFFFFF) > 0x7F800000
+        rounded = (x + (0x7FFF + ((x >> 16) & 1))) >> 16  # no uint32 overflow outside the NaN patterns
+        return np.where(nan, (x >> 16) | 0x40, rounded).astype(np.uint16)
+
+    def decode(self, a) -> np.ndarray:
+        bits = np.asarray(a, dtype=np.uint16)
+        return (bits.astype(np.uint32) << 16).view(np.float32)
+
+    def astype_hint(self, name: str) -> str:
+        return f"gs.bf16.encode({name}) (or install ml_dtypes: bf16 arrays are then ml_dtypes.bfloat16)"
+
+
+def _bf16() -> DType:
+    try:
+        import ml_dtypes
+    except ImportError:
+        return _BF16Bits("bf16", np.uint16)
+    return DType("bf16", ml_dtypes.bfloat16)
+
+
 f32 = DType("f32", np.float32)
 f64 = DType("f64", np.float64)
 i32 = DType("i32", np.int32)
 u32 = DType("u32", np.uint32)
 i64 = DType("i64", np.int64)
 u64 = DType("u64", np.uint64)
+f16 = DType("f16", np.float16)
+bf16 = _bf16()
 
-DTYPES = {d.name: d for d in (f32, f64, i32, u32, i64, u64)}
+DTYPES = {d.name: d for d in (f32, f64, i32, u32, i64, u64, f16, bf16)}
 BY_NUMPY = {d.np: d for d in DTYPES.values()}

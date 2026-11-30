@@ -558,6 +558,9 @@ dependencies = [
 [[package]]
 name = "gpusync-ir"
 version = "0.1.0"
+dependencies = [
+ "half",
+]
 
 [[package]]
 name = "gpusync-py"

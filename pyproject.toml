@@ -20,6 +20,7 @@ dependencies = ["numpy>=1.22"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+bf16 = ["ml_dtypes>=0.4"]  # gs.bf16 arrays as ml_dtypes.bfloat16 on the host (raw uint16 bits otherwise)
 
 [tool.maturin]
 manifest-path = "crates/gpusync-py/Cargo.toml"

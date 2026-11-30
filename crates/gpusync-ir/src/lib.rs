@@ -32,6 +32,12 @@ pub enum Scalar {
     F64,
     I64,
     U64,
+    /// IEEE 754 half precision. Like `BF16`, a *storage* type: allowed for array parameters and
+    /// outputs only. Reading an element gives an f32 (exact); writing one rounds the f32 value to
+    /// nearest even. Every computation in a kernel is done in f32 (see [`Scalar::compute`]).
+    F16,
+    /// bfloat16 (the top 16 bits of an f32), storage type like `F16`.
+    BF16,
 }
 
 impl Scalar {
@@ -44,6 +50,8 @@ impl Scalar {
             Scalar::F64 => "f64",
             Scalar::I64 => "i64",
             Scalar::U64 => "u64",
+            Scalar::F16 => "f16",
+            Scalar::BF16 => "bf16",
         }
     }
 
@@ -56,12 +64,25 @@ impl Scalar {
             "f64" => Scalar::F64,
             "i64" => Scalar::I64,
             "u64" => Scalar::U64,
+            "f16" => Scalar::F16,
+            "bf16" => Scalar::BF16,
             _ => return None,
         })
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Scalar::F32 | Scalar::F64)
+        matches!(self, Scalar::F32 | Scalar::F64 | Scalar::F16 | Scalar::BF16)
+    }
+
+    /// 16-bit float storage type (f16, bf16): never the type of an expression.
+    pub fn is_half(self) -> bool {
+        matches!(self, Scalar::F16 | Scalar::BF16)
+    }
+
+    /// Type of the values read from an array of this type: f32 for the 16-bit storage types,
+    /// the type itself otherwise.
+    pub fn compute(self) -> Scalar {
+        if self.is_half() { Scalar::F32 } else { self }
     }
 
     pub fn is_int(self) -> bool {
@@ -86,6 +107,7 @@ impl Scalar {
     pub fn size(self) -> usize {
         match self {
             Scalar::Bool => 1,
+            Scalar::F16 | Scalar::BF16 => 2,
             Scalar::I32 | Scalar::U32 | Scalar::F32 => 4,
             Scalar::F64 | Scalar::I64 | Scalar::U64 => 8,
         }
@@ -477,6 +499,11 @@ pub struct Requirements {
     pub f64_math_op: Option<&'static str>,
     /// The kernel handles 64-bit integers (i64, u64).
     pub int64: bool,
+    /// The kernel reads or writes f16 arrays (native storage where the device supports it,
+    /// emulated otherwise: never a reason to refuse a device).
+    pub f16: bool,
+    /// The kernel reads or writes bf16 arrays (always emulated: 16-bit words, f32 arithmetic).
+    pub bf16: bool,
 }
 
 impl Intrinsic {
@@ -549,11 +576,16 @@ impl Kernel {
                 f64_math_op = op;
             }
         });
+        let uses = |t: Scalar| {
+            self.outputs.contains(&t) || self.params.iter().any(|p| p.ty == t)
+        };
         Requirements {
             f64,
             f64_math: f64_math_op.is_some(),
             f64_math_op,
             int64,
+            f16: uses(Scalar::F16),
+            bf16: uses(Scalar::BF16),
         }
     }
 
@@ -641,6 +673,31 @@ pub fn visit_exprs(block: &Block, f: &mut dyn FnMut(&Expr)) {
             Stmt::Break | Stmt::Continue | Stmt::Barrier | Stmt::MatMul { .. } => {}
         }
     }
+}
+
+/// f16 bits → f32 (exact).
+pub fn f16_to_f32(bits: u16) -> f32 {
+    half::f16::from_bits(bits).to_f32()
+}
+
+/// f32 → f16 bits, rounded to nearest even (overflow → ±inf, NaN kept as a quiet NaN).
+pub fn f32_to_f16(v: f32) -> u16 {
+    half::f16::from_f32(v).to_bits()
+}
+
+/// bf16 bits → f32 (exact: the bits are the top half of the f32).
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// f32 → bf16 bits, rounded to nearest even (NaN kept as a quiet NaN). Same formula in every
+/// emitter: `(x + 0x7fff + ((x >> 16) & 1)) >> 16`.
+pub fn f32_to_bf16(v: f32) -> u16 {
+    let x = v.to_bits();
+    if (x & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((x >> 16) | 0x40) as u16;
+    }
+    (x.wrapping_add(0x7fff + ((x >> 16) & 1)) >> 16) as u16
 }
 
 /// Python-style integer quotient (rounded toward −∞), zero divisor → 0.
@@ -734,5 +791,35 @@ mod tests {
         assert_eq!(mod_f64(-7.5, 2.0), 0.5);
         assert_eq!(mod_f64(7.5, -2.0), -0.5);
         assert_eq!(mod_f32(-1.0, 3.0), 2.0);
+    }
+
+    #[test]
+    fn half_conversions_round_to_nearest_even() {
+        // Every f16 / bf16 value survives the trip through f32.
+        for h in 0..=u16::MAX {
+            let f = f16_to_f32(h);
+            if f.is_nan() {
+                assert!(f16_to_f32(f32_to_f16(f)).is_nan());
+            } else {
+                assert_eq!(f32_to_f16(f), h, "{h:#06x}");
+            }
+            let b = bf16_to_f32(h);
+            if b.is_nan() {
+                assert!(bf16_to_f32(f32_to_bf16(b)).is_nan());
+            } else {
+                assert_eq!(f32_to_bf16(b), h, "{h:#06x}");
+            }
+        }
+        // Ties to even, overflow to infinity, underflow to zero.
+        assert_eq!(f32_to_f16(1.0 + 2f32.powi(-11)), 0x3c00);
+        assert_eq!(f32_to_f16(1.0 + 3.0 * 2f32.powi(-11)), 0x3c02);
+        assert_eq!(f32_to_f16(65519.0), 0x7bff);
+        assert_eq!(f32_to_f16(65520.0), 0x7c00);
+        assert_eq!(f32_to_f16(2f32.powi(-25)), 0);
+        assert_eq!(f32_to_f16(-(2f32.powi(-25) * 1.5)), 0x8001);
+        assert_eq!(f32_to_bf16(1.0 + 2f32.powi(-8)), 0x3f80);
+        assert_eq!(f32_to_bf16(1.0 + 3.0 * 2f32.powi(-8)), 0x3f82);
+        assert_eq!(f32_to_bf16(f32::MAX), 0x7f80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x7f80_0001)) & 0x7fc0, 0x7fc0); // quiet NaN
     }
 }

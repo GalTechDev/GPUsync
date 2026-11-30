@@ -159,6 +159,8 @@ gets slow.
 | `gs.f64` | `float64` | missing on Metal and on many consumer GPUs: see [Devices](devices.md) |
 | `gs.i32`, `gs.u32` | `int32`, `uint32` | |
 | `gs.i64`, `gs.u64` | `int64`, `uint64` | 64-bit division and remainder are slow on Metal (prefer OpenCL on a Mac for these) |
+| `gs.f16` | `float16` | storage only (arrays): see below |
+| `gs.bf16` | `ml_dtypes.bfloat16`, or the raw bits in `uint16` | storage only (arrays): see below |
 
 Arrays must have **exactly** the declared type. A `float64` array passed to a `gs.f32[:]` parameter is rejected
 (`gs.TypeMismatch`, with the fix to apply); `@gs.kernel(cast="auto")` allows the conversion, which costs a copy.
@@ -169,6 +171,46 @@ def twice(x: gs.f32[:]) -> gs.f32[:]:
     return x * 2.0
 
 assert twice(np.arange(3)).dtype == np.float32      # 64-bit integers converted to float32
+```
+
+### 16-bit floats: `gs.f16`, `gs.bf16`
+
+`gs.f16` (IEEE half) and `gs.bf16` (bfloat16) halve the memory and the traffic of large arrays. They are **storage
+types**, for array parameters and outputs (`x: gs.f16[:]`, `-> gs.bf16["n"]`):
+
+- an element read from an f16 / bf16 array is an f32 (exactly); every computation, sums and accumulations included,
+  is done in f32;
+- a value written to an f16 / bf16 output is rounded to nearest even (as NumPy's `astype(np.float16)` and
+  `ml_dtypes`): too large becomes ±inf, NaN stays NaN;
+- scalars, local variables, `gs.local` / `gs.shared` arrays and `gs.Out` outputs stay in f32 (or another 32/64-bit
+  type); `gs.f16(v)` inside a kernel is rejected for the same reason.
+
+The results are the same bit for bit on every device. Metal (and Vulkan or DX12 with `shader-f16`) stores f16
+natively; elsewhere, and always for bf16, the arrays are 16-bit words converted in software (`Device.f16` says which).
+
+On the host, `gs.f16` is `numpy.float16`. `gs.bf16` is `ml_dtypes.bfloat16` when the `ml_dtypes` package is installed
+(`pip install ml_dtypes`); otherwise bf16 arrays hold the raw bits as `numpy.uint16`. Either way,
+`gs.bf16.encode(x)` converts numbers to bf16 and `gs.bf16.decode(a)` gives them back as float32.
+
+```python
+@gs.kernel
+def axpy_bf16(x: gs.bf16[:], y: gs.bf16[:], a: gs.f32) -> gs.bf16[:]:
+    return a * x + y            # x and y read as f32, the result rounded once to bf16
+
+x = gs.bf16.encode([1.0, 2.0, 3.0])
+y = gs.bf16.encode([0.5, 0.25, 1e-3])
+r = axpy_bf16(x, y, 2.0)
+assert list(gs.bf16.decode(r)) == [2.5, 4.25, 6.0]  # 6.001 rounded: bf16 keeps 8 significant bits
+
+@gs.kernel
+def mean_rows(x: gs.f16["n", "k"]) -> gs.f32["n"]:
+    i = gs.index()
+    s = 0.0                     # accumulated in f32
+    for j in range(x.shape[1]):
+        s += x[i, j]
+    return s / x.shape[1]
+
+assert np.allclose(mean_rows(np.full((2, 1000), 0.1, np.float16)), 0.1, rtol=1e-3)
 ```
 
 Inside a kernel:

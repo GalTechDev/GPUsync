@@ -141,6 +141,8 @@ impl KernelIR {
         d.set_item("f64_math", r.f64_math)?;
         d.set_item("f64_math_op", r.f64_math_op)?;
         d.set_item("int64", r.int64)?;
+        d.set_item("f16", r.f16)?;
+        d.set_item("bf16", r.bf16)?;
         Ok(d.unbind())
     }
 
@@ -191,7 +193,7 @@ impl KernelIR {
         let mut consts = Vec::with_capacity(scalars.len());
         for (v, p) in scalars.iter().zip(&scalar_params) {
             consts.push(match p.ty {
-                Scalar::F32 | Scalar::F64 => Const::F64(v.extract::<f64>().map_err(|_| {
+                Scalar::F32 | Scalar::F64 | Scalar::F16 | Scalar::BF16 => Const::F64(v.extract::<f64>().map_err(|_| {
                     TypeMismatch::new_err(format!(
                         "parameter '{}': number expected, got {}",
                         p.name,

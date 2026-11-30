@@ -31,6 +31,7 @@ Turns an annotated function into a `gs.Kernel`. See [Writing a kernel](kernels.m
 | | |
 |---|---|
 | `gs.f32`, `gs.f64`, `gs.i32`, `gs.u32`, `gs.i64`, `gs.u64` | scalar types: parameter annotation, conversion inside a kernel (`gs.i32(v)`), conversion outside (`gs.f32(3)` → `numpy.float32(3.0)`); `.np` gives the NumPy type |
+| `gs.f16`, `gs.bf16` | 16-bit float storage types for arrays (read as f32, rounded to nearest even when written); `gs.bf16.encode(x)` / `gs.bf16.decode(a)` convert on the host (`ml_dtypes.bfloat16` if installed, raw `uint16` bits otherwise) |
 | `gs.f32[:]` | array of any shape (element-wise) |
 | `gs.f32["n", "t"]`, `gs.f32[:, :]`, `gs.f32["n", 3]` | array with named, unnamed or fixed-size dimensions |
 | `gs.Out[gs.i32[10]]`, `gs.Out[gs.f32["m"], gs.inf]` | explicit-mode output, with its start value (0 by default) |

@@ -91,6 +91,8 @@ pub(crate) fn enumerate() -> Result<Vec<(sys::CUdevice, DeviceInfo)>, BackendErr
                 f64: true,
                 f64_math: true,
                 int64: true,
+                // f16 / bf16 arrays: 16-bit words converted in software (no CUDA headers with NVRTC).
+                f16: false,
                 // Jetson: shared memory, but treated as a discrete GPU (no Direct mode in M6).
                 unified_memory: false,
                 memory_bytes: Some(mem as u64),

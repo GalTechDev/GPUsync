@@ -65,7 +65,14 @@ pub fn source(k: &Kernel, target: &str) -> R<String> {
         "opencl" => gpusync_codegen::emit_opencl(k)
             .map(|s| s.code)
             .map_err(|e| CoreError::Unsupported(e.0)),
-        "metal" => gpusync_codegen::emit_wgsl_variant(k, &[], true)
+        "metal" => gpusync_codegen::emit_wgsl_variant(
+            k,
+            &[],
+            gpusync_codegen::WgslTarget {
+                metal: true,
+                native_f16: true,
+            },
+        )
             .map(|s| s.code)
             .map_err(|e| CoreError::Unsupported(e.0)),
         "wgsl" | "vulkan" | "dx12" => gpusync_codegen::emit_wgsl(k)
@@ -90,6 +97,7 @@ pub fn cpu_info() -> DeviceInfo {
         f64: true,
         f64_math: true,
         int64: true,
+        f16: false,
         unified_memory: true,
         memory_bytes: None,
         max_buffer_bytes: None,
@@ -345,8 +353,11 @@ fn build(dev: &Device, k: &Kernel, wide: bool, spec: &[(usize, i64)]) -> R<Imp> 
             )));
         }
         Device::Wg(d) => {
-            let metal = d.info.backend == "metal";
-            let src = gpusync_codegen::emit_wgsl_variant(k, spec, metal).map_err(gen_err)?;
+            let target = gpusync_codegen::WgslTarget {
+                metal: d.info.backend == "metal",
+                native_f16: d.info.f16,
+            };
+            let src = gpusync_codegen::emit_wgsl_variant(k, spec, target).map_err(gen_err)?;
             dump(k, wide, spec, "wgsl", &src.code);
             Imp::Wg(
                 d.compile(

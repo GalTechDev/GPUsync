@@ -66,6 +66,9 @@ pub struct DeviceInfo {
     pub f64_math: bool,
     /// 64-bit integers (i64, u64) in kernels?
     pub int64: bool,
+    /// f16 arrays stored as the shader's native half type (wgpu with `shader-f16`). Otherwise they
+    /// are 16-bit words converted in software: same results, never a reason to refuse a kernel.
+    pub f16: bool,
     /// Memory shared with the host (zero-copy possible, §8.4 of the architecture).
     pub unified_memory: bool,
     /// Global memory in bytes, if the backend exposes it (wgpu does not).
@@ -189,6 +192,7 @@ mod tests {
                         f64: true,
                         f64_math: true,
                         int64: true,
+                        f16: false,
                         unified_memory: false,
                         memory_bytes: None,
                         max_buffer_bytes: None,

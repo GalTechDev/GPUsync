@@ -193,6 +193,11 @@ fn aligned(bytes: usize) -> u64 {
     (bytes.max(4) as u64).div_ceil(4) * 4
 }
 
+/// Transfer chunk for `bytes` bytes: at most `chunk`, a multiple of 4 bytes, at least 4.
+fn chunk_bytes(chunk: usize, bytes: usize) -> usize {
+    (chunk.min(bytes) / 4 * 4).max(4)
+}
+
 impl WgDevice {
     /// Clear error if the driver lost the device (it is then forgotten and will be reopened
     /// on the next `open`), or if an uncaptured wgpu error happened.
@@ -363,6 +368,9 @@ impl WgDevice {
                 }
                 if info.int64 {
                     f |= wgpu::Features::SHADER_INT64;
+                }
+                if info.f16 {
+                    f |= wgpu::Features::SHADER_F16;
                 }
                 f
             },
@@ -882,7 +890,9 @@ impl WgDevice {
             return self.write_at(dst, dst_off, data);
         }
         let _ = self.flush_batch(); // a rejected batch only affects its own results
-        let chunk = chunk.min(bytes).max(4);
+        // Chunks of a multiple of 4 bytes (wgpu copy alignment); only the last one may end
+        // mid-word (16-bit elements): it is copied rounded up, into the padding of `dst`.
+        let chunk = chunk_bytes(chunk, bytes);
         let mut ring: Vec<Staging> = (0..3).map(|_| self.staging(chunk, true)).collect();
         let mut off = 0;
         let mut i = 0;
@@ -893,13 +903,13 @@ impl WgDevice {
             {
                 let mut view = st
                     .buf
-                    .get_mapped_range_mut(..len as u64)
+                    .get_mapped_range_mut(..aligned(len))
                     .map_err(|e| err("writing a buffer", e))?;
-                view.copy_from_slice(unsafe { std::slice::from_raw_parts(src.add(off), len) });
+                view.slice(..len).copy_from_slice(unsafe { std::slice::from_raw_parts(src.add(off), len) });
             }
             st.buf.unmap();
             let mut enc = self.device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&st.buf, 0, &dst.buf, (dst_off + off) as u64, len as u64);
+            enc.copy_buffer_to_buffer(&st.buf, 0, &dst.buf, (dst_off + off) as u64, aligned(len));
             let idx = self.queue.submit([enc.finish()]);
             self.remap(st, wgpu::MapMode::Write, &idx);
             off += len;
@@ -929,7 +939,7 @@ impl WgDevice {
         if bytes == 0 {
             return Ok(());
         }
-        let chunk = chunk.min(bytes).max(4);
+        let chunk = chunk_bytes(chunk, bytes);
         let mut ring: Vec<Staging> = (0..3).map(|_| self.staging(chunk, false)).collect();
         let mut pending: std::collections::VecDeque<(usize, usize, usize)> = Default::default(); // (slot, off, len)
         let mut off = 0;
@@ -943,7 +953,7 @@ impl WgDevice {
                 {
                     let view = st
                         .buf
-                        .get_mapped_range(..len as u64)
+                        .get_mapped_range(..aligned(len))
                         .map_err(|e| err("reading a buffer", e))?;
                     unsafe { std::ptr::copy_nonoverlapping(view.as_ptr(), dst.add(o), len) };
                 }
@@ -1037,7 +1047,9 @@ impl WgDevice {
             backs: Vec<Staging>,
             busy: Option<(usize, usize)>, // (first element, number of elements)
         }
-        let chunk_elems = chunk_elems.max(1).min(n);
+        // A multiple of 4 elements: every chunk starts on a 4-byte boundary, whatever the element
+        // size (16-bit elements included); only the last chunk may end mid-word.
+        let chunk_elems = if chunk_elems >= 4 { chunk_elems / 4 * 4 } else { 4 }.min(n);
         let mut ring: Vec<Slot> = Vec::with_capacity(slots);
         for _ in 0..slots.min(n.div_ceil(chunk_elems)) {
             let mut ins = Vec::new();
@@ -1069,7 +1081,7 @@ impl WgDevice {
                     {
                         let view = back
                             .buf
-                            .get_mapped_range(..bytes as u64)
+                            .get_mapped_range(..aligned(bytes))
                             .map_err(|e| err("reading a buffer", e))?;
                         unsafe {
                             std::ptr::copy_nonoverlapping(
@@ -1101,14 +1113,14 @@ impl WgDevice {
                         {
                             let mut view = st
                                 .buf
-                                .get_mapped_range_mut(..bytes as u64)
+                                .get_mapped_range_mut(..aligned(bytes))
                                 .map_err(|e| err("writing a buffer", e))?;
-                            view.copy_from_slice(unsafe {
+                            view.slice(..bytes).copy_from_slice(unsafe {
                                 std::slice::from_raw_parts(ptr.add(start * elem), bytes)
                             });
                         }
                         st.buf.unmap();
-                        enc.copy_buffer_to_buffer(&st.buf, 0, &s.ins[a].buf, 0, bytes as u64);
+                        enc.copy_buffer_to_buffer(&st.buf, 0, &s.ins[a].buf, 0, aligned(bytes));
                     }
                     FluxIn::Dev { buf, elem } => {
                         enc.copy_buffer_to_buffer(
@@ -1116,7 +1128,7 @@ impl WgDevice {
                             (start * elem) as u64,
                             &s.ins[a].buf,
                             0,
-                            bytes as u64,
+                            aligned(bytes),
                         );
                     }
                 }

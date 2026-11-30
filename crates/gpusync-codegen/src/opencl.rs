@@ -16,8 +16,50 @@ fn c_type(t: Scalar) -> &'static str {
         // Aliases defined at the top of the code: `long` / `ulong` in OpenCL, `long long` in CUDA.
         Scalar::I64 => "gs_i64",
         Scalar::U64 => "gs_u64",
+        // 16-bit storage types: raw bits, converted by the `gs_unpack_*` / `gs_pack_*` helpers.
+        Scalar::F16 | Scalar::BF16 => "ushort",
     }
 }
+
+/// Software conversions of the 16-bit float types (round to nearest even, as NumPy and
+/// ml_dtypes; same algorithm as the WGSL emitter). `GS_AS_FLOAT` / `GS_AS_UINT`: bit casts of
+/// the dialect.
+const HALF_HELPERS_F16: &str = "inline float gs_unpack_f16(uint h) {
+    uint s = (h & 0x8000u) << 16;
+    uint e = (h >> 10) & 0x1fu;
+    uint m = h & 0x3ffu;
+    if (e == 0u) return GS_AS_FLOAT(s | GS_AS_UINT((float)m * 5.9604644775390625e-8f));
+    if (e == 31u) return GS_AS_FLOAT(s | 0x7f800000u | (m << 13));
+    return GS_AS_FLOAT(s | ((e + 112u) << 23) | (m << 13));
+}
+inline ushort gs_pack_f16(float v) {
+    uint x = GS_AS_UINT(v);
+    uint s = (x >> 16) & 0x8000u;
+    uint a = x & 0x7fffffffu;
+    if (a > 0x7f800000u) return (ushort)(s | 0x7e00u | ((a >> 13) & 0x3ffu));
+    if (a >= 0x477ff000u) return (ushort)(s | 0x7c00u);
+    if (a >= 0x38800000u) {
+        uint r = a & 0x1fffu;
+        uint h = (a - 0x38000000u) >> 13;
+        if (r > 0x1000u || (r == 0x1000u && (h & 1u))) h += 1u;
+        return (ushort)(s | h);
+    }
+    if (a < 0x33000001u) return (ushort)s;
+    uint sh = 126u - (a >> 23);
+    uint m = (a & 0x7fffffu) | 0x800000u;
+    uint h = m >> sh;
+    uint r = m & ((1u << sh) - 1u);
+    uint hw = 1u << (sh - 1u);
+    if (r > hw || (r == hw && (h & 1u))) h += 1u;
+    return (ushort)(s | h);
+}";
+
+const HALF_HELPERS_BF16: &str = "inline float gs_unpack_bf16(uint h) { return GS_AS_FLOAT(h << 16); }
+inline ushort gs_pack_bf16(float v) {
+    uint x = GS_AS_UINT(v);
+    if ((x & 0x7fffffffu) > 0x7f800000u) return (ushort)((x >> 16) | 0x40u);
+    return (ushort)((x + 0x7fffu + ((x >> 16) & 1u)) >> 16);
+}";
 
 fn lit(c: Const) -> String {
     match c {
@@ -66,6 +108,23 @@ struct Gen<'a> {
 }
 
 impl Gen<'_> {
+    /// Reads element `idx` of input array `p`, as a value of its compute type.
+    fn read(&self, p: usize, idx: String) -> String {
+        let name = param_name(self.k, p);
+        match self.k.params[p].ty {
+            t if t.is_half() => format!("gs_unpack_{}({name}[{idx}])", t.name()),
+            _ => format!("{name}[{idx}]"),
+        }
+    }
+
+    /// `gs_out<o>[idx] = value;` (value in the compute type).
+    fn write(&self, o: usize, idx: String, value: String) -> String {
+        match self.k.outputs[o] {
+            t if t.is_half() => format!("gs_out{o}[{idx}] = gs_pack_{}({value});", t.name()),
+            _ => format!("gs_out{o}[{idx}] = {value};"),
+        }
+    }
+
     /// Write index of the outputs: offset by `obase` for an indexed kernel launched in blocks.
     fn out_index(&self) -> String {
         match &self.k.grid {
@@ -104,7 +163,7 @@ impl Gen<'_> {
             ExprKind::Const(c) => lit(*c),
             ExprKind::Local(i) => local_name(self.k, *i),
             ExprKind::Param(i) => match self.k.params[*i].kind {
-                ParamKind::Array => format!("{}[gs_i]", param_name(self.k, *i)),
+                ParamKind::Array => self.read(*i, "gs_i".into()),
                 ParamKind::Scalar => match crate::spec_value(&self.spec, *i) {
                     Some(v) => format!("{v}"),
                     None => param_name(self.k, *i),
@@ -220,7 +279,7 @@ impl Gen<'_> {
                     ),
                 }
             }
-            ExprKind::Load(p, i) => format!("{}[{}]", param_name(self.k, *p), self.index(i)),
+            ExprKind::Load(p, i) => self.read(*p, self.index(i)),
             ExprKind::LocalLoad(l, i) => format!("{}[{}]", local_name(self.k, *l), self.expr(i)),
             ExprKind::GridIndex(a) => format!("gs_g{a}"),
             ExprKind::Lane => "gs_lane".into(),
@@ -389,12 +448,8 @@ impl Gen<'_> {
             Stmt::MatMul { c, a, b, m, n, k } => self.matmul(*c, *a, *b, *m, *n, *k),
             Stmt::Store { k, value } => {
                 let g = self.k.group.unwrap_or(1);
-                let l = format!(
-                    "gs_out0[{} + (uint)({}) * {g}u] = {};",
-                    self.out_index(),
-                    self.expr(k),
-                    self.expr(value)
-                );
+                let idx = format!("{} + (uint)({}) * {g}u", self.out_index(), self.expr(k));
+                let l = self.write(0, idx, self.expr(value));
                 self.out.line(l);
             }
             Stmt::Barrier => self.out.line(if self.cuda {
@@ -469,7 +524,7 @@ impl Gen<'_> {
             }
             Stmt::Return(es) => {
                 for (o, e) in es.iter().enumerate() {
-                    let r = format!("gs_out{o}[{}] = {};", self.out_index(), self.expr(e));
+                    let r = self.write(o, self.out_index(), self.expr(e));
                     self.out.line(r);
                 }
                 self.out.line("return;");
@@ -659,13 +714,28 @@ fn emit_c(
         g.out.line("typedef unsigned long long gs_u64;");
         g.out.line("#define INFINITY __int_as_float(0x7f800000)");
         g.out.line("#define NAN __int_as_float(0x7fffffff)");
+        g.out.line("typedef unsigned short ushort;");
+        g.out.line("#define GS_AS_FLOAT __uint_as_float");
+        g.out.line("#define GS_AS_UINT __float_as_uint");
     } else {
+        g.out.line("#define GS_AS_FLOAT as_float");
+        g.out.line("#define GS_AS_UINT as_uint");
         if k.requirements().f64 {
             g.out.line("#pragma OPENCL EXTENSION cl_khr_fp64 : enable");
         }
         if k.requirements().int64 {
             g.out.line("typedef long gs_i64;");
             g.out.line("typedef ulong gs_u64;");
+        }
+    }
+    let req = k.requirements();
+    for (on, code) in [(req.f16, HALF_HELPERS_F16), (req.bf16, HALF_HELPERS_BF16)] {
+        if on {
+            g.out.line(if cuda {
+                code.replace("inline ", "__device__ inline ")
+            } else {
+                code.to_string()
+            });
         }
     }
     let used = helpers(k);

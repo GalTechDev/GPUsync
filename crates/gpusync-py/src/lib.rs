@@ -54,6 +54,8 @@ struct PyDevice {
     f64_math: bool,
     /// 64-bit integers (gs.i64, gs.u64) supported.
     int64: bool,
+    /// f16 arrays stored as the shader's native half type (otherwise emulated, same results).
+    f16: bool,
     /// Memory shared with the host (zero-copy possible).
     unified_memory: bool,
     /// Global memory in bytes (None if the backend does not expose it).
@@ -78,6 +80,7 @@ impl From<&DeviceInfo> for PyDevice {
             f64: d.f64,
             f64_math: d.f64_math,
             int64: d.int64,
+            f16: d.f16,
             unified_memory: d.unified_memory,
             memory_bytes: d.memory_bytes,
             max_buffer_bytes: d.max_buffer_bytes,

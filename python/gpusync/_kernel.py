@@ -27,6 +27,7 @@ import numpy as np
 from . import _core
 from ._array import Array, Results
 from ._ast import KernelDeclarationError, kernel_json
+from ._types import BY_NUMPY
 from ._device import CompatibilityWarning, _by_id, _known, capable, fallback, ranked, resolve
 
 _ALIGN = 16384  # output alignment: a page on Apple Silicon (16 KiB), 4 elsewhere
@@ -220,12 +221,12 @@ class Kernel:
             else:
                 a = _host_array(value, name)
                 if a.dtype != dtype.np:
-                    if self._cast == "auto" and a.dtype.kind in "biuf":
-                        a = a.astype(dtype.np)
+                    if self._cast == "auto" and (a.dtype.kind in "biuf" or a.dtype in BY_NUMPY):
+                        a = dtype.encode(a)
                     else:
                         raise _core.TypeMismatch(
                             f"argument '{name}': gs.{dtype.name}[:] expected, got a {a.dtype} array. "
-                            f"Use {name}.astype(np.{dtype.np.name}), or @gs.kernel(cast='auto') to convert"
+                            f"Use {dtype.astype_hint(name)}, or @gs.kernel(cast='auto') to convert"
                         )
                 a = np.ascontiguousarray(a)
                 arr_shape = a.shape
