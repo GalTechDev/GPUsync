@@ -240,6 +240,10 @@ def _shape_carrier(*shape):
 def _reshaped(r: Array, shape) -> Array:
     if tuple(r.shape) == tuple(shape):
         return r
+    if r._view is not None:
+        from . import _tensor
+
+        return _tensor.reshape(r, shape)
     if r._ready:
         return Array(None, r._host.reshape(shape), r.device)
     return Array(r._handle, None, r.device, shape=tuple(shape), dtype=r.dtype)
@@ -284,9 +288,11 @@ def _add_bias(t, tb):
 
 
 def _as_shape(x, shape):
-    """Same data, another shape (NumPy reshape, or a gs.Array sharing its buffer)."""
+    """Same data, another shape (NumPy reshape, or a gs.Array: a view, or a copy if the memory requires it)."""
     if isinstance(x, Array):
-        return _reshaped(x, shape)
+        from . import _tensor
+
+        return _tensor.reshape(x, shape)
     return np.ascontiguousarray(x).reshape(shape)
 
 
