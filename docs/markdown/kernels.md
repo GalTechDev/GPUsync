@@ -299,6 +299,31 @@ saved = gen.state                       # {"seed": 7, "offset": 1}
 assert np.array_equal(gs.random(7, np.arange(5), 0), gs.Generator(7).random(5))
 ```
 
+## Matrix product: `gs.matmul`
+
+`gs.matmul(a, b)` multiplies float matrices on the GPU (it is a library function, called from Python, not inside a
+kernel):
+
+- types f32, f16, bf16, mixed if needed; accumulation in f32, one rounding (to nearest even) to the result type:
+  that of the operands when they agree, f32 otherwise, or `out_dtype=`;
+- batches: `a` (..., M, K), `b` (..., K, N); an operand without batch axes is shared by the whole batch
+  (a `Linear` on (B, T, C));
+- `transpose_a=True` / `transpose_b=True`, or directly a transposed or strided NumPy view (`w.T`, `x[:, ::2]`): read
+  in place through its strides, without a copy;
+- the result is a `gs.Array` that stays on the device: it feeds the next product or kernel without a round trip.
+
+On a GPU, 64 × 64 tiles in shared memory (about 2 TFLOP/s in f32 on an Apple M5 Pro at 2048²; matrix units —
+simdgroup matrices, Tensor Cores — are not used yet); on `cpu:0`, the interpreter, one thread per cell.
+
+```python
+x = gs.bf16.encode(np.random.rand(8, 128, 64))      # (batch, tokens, features)
+w = gs.bf16.encode(np.random.rand(96, 64))          # nn.Linear layout: (out, in)
+y = gs.matmul(x, w, transpose_b=True)               # (8, 128, 96), bf16, x @ wᵀ for each batch element
+assert y.shape == (8, 128, 96) and y.dtype == gs.bf16.np
+ref = gs.bf16.decode(x) @ gs.bf16.decode(w).T
+assert np.allclose(gs.bf16.decode(y), ref, rtol=2**-7, atol=1e-3)
+```
+
 ## The Python function stays usable
 
 Outside a kernel, `gs.sqrt`, `gs.exp`… are the matching NumPy functions, and `kernel.py_func` is the original
