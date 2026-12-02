@@ -30,6 +30,9 @@ package ([gpusync-gfx](../../gfx/README.md)) and is not described here.
 | [Devices](devices.md) | automatic choice, manual choice, fallback when an operation is missing, memory |
 | [Explicit mode and atomics](atomics.md) | histograms, scattering: one thread per input, `gs.atomic_*` writes |
 | [Thread groups](groups.md) | shared memory, barriers, several cells per thread, byte matrix products |
+| [Tensors on the GPU](tensors.md) | views, broadcasting, reductions, assembly and indexing without leaving the GPU |
+| [Automatic differentiation](autograd.md) | `gs.autograd`: tape, differentiable operations, your kernels with a backward |
+| [Training a network](training.md) | `gs.nn`, `gs.optim`, `gs.augment`: layers, AdamW, augmentation, a full training loop |
 | [Window](window.md) | `gs.Window`: show a GPU result without going through main memory |
 | [Errors, debugging, performance](errors.md) | exceptions, generated code, pitfalls, known limits |
 | [Reference](reference.md) | every public name, on one page |

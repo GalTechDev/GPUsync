@@ -31,6 +31,13 @@ z = normalize(y, 0.0, 2.0)              # chaining: y stays on the GPU
 - **Results stay on the GPU** until read: chaining, `await`, Jupyter, threads, zero-copy DLPack, `y.save()`.
 - **Thread groups**: shared memory, barriers checked at compile time, several cells per thread, byte matrix
   products on Tensor Cores (CUDA).
+- **Tensors and training on the GPU.** Views, broadcasting and reductions on `gs.Array`; float matrix products
+  and convolutions (f32, f16, bf16; Metal matrix units); reverse-mode `gs.autograd`; layers, AdamW and
+  augmentation (`gs.nn`, `gs.optim`, `gs.augment`); counter-based random numbers (Philox).
+- **Capture once, replay** (`gs.compile`): a whole step recorded on its first call, then replayed in a single
+  submission, with optional fusion of element-wise chains.
+- **Native Metal kernels** (`native_msl=`) when hand-written code is worth it; the Python body stays the
+  definition on every other device.
 - **Native window** (`gs.Window`) that shows GPU results without a copy.
 
 ## Documentation
@@ -38,7 +45,9 @@ z = normalize(y, 0.0, 2.0)              # chaining: y stays on the GPU
 Full documentation in [docs/markdown](docs/markdown/README.md), also published as a website (generated into
 `docs/`): [installation](docs/markdown/installation.md), [writing a kernel](docs/markdown/kernels.md),
 [results and large data](docs/markdown/results.md), [devices](docs/markdown/devices.md),
-[atomics](docs/markdown/atomics.md), [thread groups](docs/markdown/groups.md), [window](docs/markdown/window.md),
+[atomics](docs/markdown/atomics.md), [thread groups](docs/markdown/groups.md),
+[tensors](docs/markdown/tensors.md), [automatic differentiation](docs/markdown/autograd.md),
+[training](docs/markdown/training.md), [window](docs/markdown/window.md),
 [errors and performance](docs/markdown/errors.md), [reference](docs/markdown/reference.md). Every Python example in
 it is run by the tests.
 
@@ -50,7 +59,7 @@ package, [gpusync-gfx](gfx/README.md), installed on top of the library.
 
 ## Status
 
-Version 0.1. Tested on macOS (Apple M5 Pro: Metal, OpenCL) and Windows (RTX 4080 SUPER and Intel
+Version 0.2. Tested on macOS (Apple M5 Pro: Metal, OpenCL) and Windows (RTX 4080 SUPER and Intel
 UHD 770: CUDA, Vulkan, OpenCL); Linux is built by the CI but not tested on a GPU yet.
 
 ## Development
@@ -71,7 +80,8 @@ machine. To run on every test machine at once, see [tools/remote](tools/remote/R
 python3 tools/remote/gs_remote.py run all -- @python tools/dev.py test
 ```
 
-Benchmarks of each milestone are in `tools/bench_m*.py` (see ARCHITECTURE.md for their results).
+Benchmarks against NumPy, pandas and PyTorch (CPU and GPU) are in [bench/](bench/README.md), with the latest
+report; those of each milestone are in `tools/bench_m*.py` (see ARCHITECTURE.md for their results).
 
 ## Layout
 
@@ -86,7 +96,8 @@ crates/
   gpusync-backend-cuda/     CUDA (driver and NVRTC loaded dynamically): discovery, execution
   gpusync-core/             compilation and launch (no Python); multi-GPU differential test
   gpusync-py/               PyO3 binding → gpusync._core module
-python/gpusync/             Python package: @gs.kernel, gs.Array, types, devices, gs.Window
+python/gpusync/             Python package: @gs.kernel, gs.Array, tensors, matmul, autograd, nn, optim, gs.Window
+bench/                      benchmarks against NumPy, pandas and PyTorch, with reports
 gfx/                        gpusync-gfx package: the gpusync.gfx engine and its tests
 docs/                       GitHub Pages website, generated from docs/markdown by tools/build_pages.py
 docs/markdown/              library documentation (examples checked by tests/test_docs.py)

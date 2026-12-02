@@ -15,7 +15,7 @@
 </head>
 <body>
 <aside class="side" aria-label="Navigation">
-<a class="brand" href="index.html">GPUsync <small>v0.1.0</small></a>
+<a class="brand" href="index.html">GPUsync <small>v0.2.0</small></a>
 <nav class="nav">
 <a href="index.html"><span class="icon">home</span>Home</a>
 <div class="nav-group">Guide</div>
@@ -114,13 +114,13 @@ zone = np.array([<span class="tk-num">0</span>, <span class="tk-num">0</span>, <
 <span class="tk-kw">assert</span> np.array_equal(coldest(t, zone), [<span class="tk-num">3.5</span>, -<span class="tk-num">1.0</span>, <span class="tk-num">20.0</span>])</code></pre></div>
 <p>With several <code>gs.Out</code>, the call returns a tuple, in parameter order: <code>low, high = k(t, zone)</code>.</p>
 <h3 id="an-output-whose-size-depends-on-the-data"><a class="anchor" href="#an-output-whose-size-depends-on-the-data" aria-hidden="true">#</a>An output whose size depends on the data</h3>
-<p>Above, sizes are written as constants (<code>gs.f32[3]</code>). To make them follow the data, give them the name of an <strong>input</strong> dimension: the size is read from that input at each call. When there is no natural input of that size, add one that is only there for it:</p>
-<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>(grid=<span class="tk-str">"t"</span>)
-<span class="tk-kw">def</span> coldest_n(t: <span class="tk-gs">gs.f32</span>[<span class="tk-str">"n"</span>], zone: <span class="tk-gs">gs.i32</span>[<span class="tk-str">"n"</span>], zones: <span class="tk-gs">gs.i32</span>[<span class="tk-str">"m"</span>], low: <span class="tk-gs">gs.Out</span>[<span class="tk-gs">gs.f32</span>[<span class="tk-str">"m"</span>], <span class="tk-gs">gs.inf</span>]):
+<p>Above, sizes are written as constants (<code>gs.f32[3]</code>). To make them follow the data, give them the name of an <strong>input</strong> dimension: the size is read from that input at each call. When no input has that size, declare the name with <code>dims=</code> and give its value at the call:</p>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>(grid=<span class="tk-str">"t"</span>, dims=(<span class="tk-str">"m"</span>,))
+<span class="tk-kw">def</span> coldest_n(t: <span class="tk-gs">gs.f32</span>[<span class="tk-str">"n"</span>], zone: <span class="tk-gs">gs.i32</span>[<span class="tk-str">"n"</span>], low: <span class="tk-gs">gs.Out</span>[<span class="tk-gs">gs.f32</span>[<span class="tk-str">"m"</span>], <span class="tk-gs">gs.inf</span>]):
     i = <span class="tk-gs">gs.index</span>()
     <span class="tk-gs">gs.atomic_min</span>(low, zone[i], t[i])
 
-low = coldest_n(t, zone, np.zeros(<span class="tk-num">3</span>, np.int32))    <span class="tk-com"># `zones` is not read: its size gives m = 3</span>
+low = coldest_n(t, zone, dims={<span class="tk-str">"m"</span>: <span class="tk-num">3</span>})            <span class="tk-com"># m = 3 zones</span>
 <span class="tk-kw">assert</span> np.array_equal(low, [<span class="tk-num">3.5</span>, -<span class="tk-num">1.0</span>, <span class="tk-num">20.0</span>])</code></pre></div>
 <h2 id="accumulating-over-several-calls-out"><a class="anchor" href="#accumulating-over-several-calls-out" aria-hidden="true">#</a>Accumulating over several calls: <code>out=</code></h2>
 <p>For data that arrives in batches, pass an existing array with <code>out=</code>: the output starts from its contents instead of zero, and successive calls add up.</p>

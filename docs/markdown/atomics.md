@@ -149,16 +149,16 @@ With several `gs.Out`, the call returns a tuple, in parameter order: `low, high 
 ### An output whose size depends on the data
 
 Above, sizes are written as constants (`gs.f32[3]`). To make them follow the data, give them the name of an
-**input** dimension: the size is read from that input at each call. When there is no natural input of that size,
-add one that is only there for it:
+**input** dimension: the size is read from that input at each call. When no input has that size, declare the
+name with `dims=` and give its value at the call:
 
 ```python
-@gs.kernel(grid="t")
-def coldest_n(t: gs.f32["n"], zone: gs.i32["n"], zones: gs.i32["m"], low: gs.Out[gs.f32["m"], gs.inf]):
+@gs.kernel(grid="t", dims=("m",))
+def coldest_n(t: gs.f32["n"], zone: gs.i32["n"], low: gs.Out[gs.f32["m"], gs.inf]):
     i = gs.index()
     gs.atomic_min(low, zone[i], t[i])
 
-low = coldest_n(t, zone, np.zeros(3, np.int32))    # `zones` is not read: its size gives m = 3
+low = coldest_n(t, zone, dims={"m": 3})            # m = 3 zones
 assert np.array_equal(low, [3.5, -1.0, 20.0])
 ```
 

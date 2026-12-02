@@ -25,6 +25,7 @@ Attributes of a `gs.Device`:
 | `f64_math` | math functions (`exp`, `sin`…) in f64 are possible |
 | `int64` | `gs.i64` / `gs.u64` computation is possible |
 | `f16` | `gs.f16` arrays are stored natively (`shader-f16`); otherwise they are emulated, with the same results |
+| `matrix_units` | `gs.matmul` runs on the matrix units of the GPU (Metal simdgroup matrices through wgpu); `GPUSYNC_MATRIX_UNITS=0` turns them off |
 | `max_group`, `shared_bytes` | largest thread group and its shared memory (see [Thread groups](groups.md)) |
 
 Discovery runs once; `gs.devices(refresh=True)` runs it again. `gs.backends()` gives the status of each backend

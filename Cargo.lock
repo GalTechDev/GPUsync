@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "gpusync-backend-cuda"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpusync-runtime",
  "libloading",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "gpusync-backend-opencl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cl3",
  "gpusync-runtime",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "gpusync-backend-wgpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpusync-runtime",
  "naga",
@@ -531,14 +531,14 @@ dependencies = [
 
 [[package]]
 name = "gpusync-codegen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpusync-ir",
 ]
 
 [[package]]
 name = "gpusync-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpusync-backend-cuda",
  "gpusync-backend-opencl",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "gpusync-frontend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpusync-ir",
  "serde_json",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "gpusync-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "libm",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "gpusync-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpusync-backend-cuda",
  "gpusync-backend-opencl",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "gpusync-runtime"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "half"

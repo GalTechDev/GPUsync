@@ -4,7 +4,7 @@ Every public name of `gpusync` (imported as `gs`). The graphics engine `gs.gfx` 
 
 ## Decorator and kernel
 
-### `@gs.kernel` / `@gs.kernel(cast=None, compat="auto", grid=None, group=None, cells=None)`
+### `@gs.kernel` / `@gs.kernel(cast=None, compat="auto", grid=None, group=None, cells=None, dims=None, native_msl=None, native_writes=None)`
 
 Turns an annotated function into a `gs.Kernel`. See [Writing a kernel](kernels.md).
 
@@ -15,12 +15,15 @@ Turns an annotated function into a `gs.Kernel`. See [Writing a kernel](kernels.m
 | `grid` | name of an input, or tuple of dimensions | explicit mode: one thread per grid cell, `gs.Out` outputs ([Explicit mode](atomics.md)) |
 | `group` | integer from 1 to 1024 | thread groups: `gs.shared`, `gs.lane`, `gs.barrier` ([Thread groups](groups.md)) |
 | `cells` | integer ≥ 1, with `group` | several output cells per thread, written with `gs.store` |
+| `dims` | tuple of dimension names | dimensions that no input array carries, given at the call: `k(x, dims={"n": 10})` |
+| `native_msl` | Metal Shading Language source | replaces the generated code on Metal; the Python body stays the definition elsewhere ([Native Metal kernels](kernels.md#native-metal-kernels-native-msl)) |
+| `native_writes` | tuple of array parameter names | arrays the native code writes in place, returned after the outputs (Metal only) |
 
 ### `gs.Kernel`
 
 | | |
 |---|---|
-| `k(*args, device=None, out=None)` | runs the computation; returns a `gs.Array`, or a tuple of `gs.Array` (several outputs or several `gs.Out`). `out=`: NumPy destination(s), or starting contents of the `gs.Out` |
+| `k(*args, device=None, out=None, dims=None)` | runs the computation; returns a `gs.Array`, or a tuple of `gs.Array` (several outputs or several `gs.Out`). `out=`: NumPy destination(s), or starting contents of the `gs.Out`; `dims=`: sizes of the `dims` of the decorator |
 | `k.stream(source, *rest, device=None)` | iterator of NumPy results, one per chunk of `source`; the next chunk is launched before the current one is returned |
 | `k.source(target="opencl")` | generated code: `"cuda"`, `"opencl"`, `"wgsl"`, `"ir"` |
 | `k.py_func` | the original Python function |
@@ -106,7 +109,9 @@ A kernel with several outputs returns a tuple of `gs.Array` that can be awaited 
 | `gs.set_memory_budget(nbytes=None)` | budget of `resident` mode (`None`: 50 % of the device memory) |
 | `gs.batch(device=None)` | `with` context: a single submission for the block's kernels (wgpu) |
 | `gs.sync(device=None)` | waits for submitted work, without copying anything back |
-| `gs.Device` | `id`, `name`, `backend`, `kind`, `index`, `vendor`, `version`, `memory_bytes`, `max_buffer_bytes`, `unified_memory`, `f64`, `f64_math`, `int64`, `max_group`, `shared_bytes` |
+| `gs.compile(fn=None, *, device=None, strict=False, fuse=False)` | decorator: captures `fn` on its first call, then replays it in one submission (wgpu); `fuse=True` merges chains of element-wise operations ([Results](results.md)) |
+| `gs.empty(shape, dtype=gs.f32, device=None)` | array on the device, contents undefined (destination of `native_writes`) |
+| `gs.Device` | `id`, `name`, `backend`, `kind`, `index`, `vendor`, `version`, `memory_bytes`, `max_buffer_bytes`, `unified_memory`, `f64`, `f64_math`, `int64`, `f16`, `matrix_units`, `max_group`, `shared_bytes` |
 
 `dev`: a `gs.Device`, an identifier (`"cuda:0"`), a backend name (`"opencl"`) or `"gpu"`. See
 [Devices](devices.md).

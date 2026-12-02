@@ -15,7 +15,7 @@
 </head>
 <body>
 <aside class="side" aria-label="Navigation">
-<a class="brand" href="index.html">GPUsync <small>v0.1.0</small></a>
+<a class="brand" href="index.html">GPUsync <small>v0.2.0</small></a>
 <nav class="nav">
 <a href="index.html"><span class="icon">home</span>Home</a>
 <div class="nav-group">Guide</div>
@@ -101,6 +101,14 @@ ref = np.sqrt(((pts[:, <span class="tk-kw">None</span>] - pts[<span class="tk-kw
 
 m = np.arange(<span class="tk-num">12</span>, dtype=np.float32).reshape(<span class="tk-num">3</span>, <span class="tk-num">4</span>)
 <span class="tk-kw">assert</span> np.allclose(row_mean(m), m.mean(axis=<span class="tk-num">1</span>))</code></pre></div>
+<p>An output dimension that no input carries is declared with <code>dims=</code> and sized at the call:</p>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>(dims=(<span class="tk-str">"h"</span>, <span class="tk-str">"w"</span>))
+<span class="tk-kw">def</span> gradient(scale: <span class="tk-gs">gs.f32</span>[<span class="tk-str">"k"</span>]) -&gt; <span class="tk-gs">gs.f32</span>[<span class="tk-str">"h"</span>, <span class="tk-str">"w"</span>]:
+    i, j = <span class="tk-gs">gs.index</span>()
+    <span class="tk-kw">return</span> scale[<span class="tk-num">0</span>] * (i + j)
+
+img = gradient(np.array([<span class="tk-num">0.5</span>], np.float32), dims={<span class="tk-str">"h"</span>: <span class="tk-num">4</span>, <span class="tk-str">"w"</span>: <span class="tk-num">6</span>})
+<span class="tk-kw">assert</span> img.shape == (<span class="tk-num">4</span>, <span class="tk-num">6</span>) <span class="tk-kw">and</span> np.asarray(img)[<span class="tk-num">3</span>, <span class="tk-num">5</span>] == <span class="tk-num">4.0</span></code></pre></div>
 <h3 id="several-outputs"><a class="anchor" href="#several-outputs" aria-hidden="true">#</a>Several outputs</h3>
 <p>A tuple of types as the return type, a tuple of values in <code>return</code>; the call returns a tuple of results:</p>
 <div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>
@@ -209,7 +217,7 @@ saved = gen.state                       <span class="tk-com"># {"seed": 7, "offs
 <h2 id="matrix-product-gs-matmul"><a class="anchor" href="#matrix-product-gs-matmul" aria-hidden="true">#</a>Matrix product: <code>gs.matmul</code></h2>
 <p><code>gs.matmul(a, b)</code> multiplies float matrices on the GPU (it is a library function, called from Python, not inside a kernel):</p>
 <ul><li>types f32, f16, bf16, mixed if needed; accumulation in f32, one rounding (to nearest even) to the result type: that of the operands when they agree, f32 otherwise, or <code>out_dtype=</code>;</li><li>batches: <code>a</code> (..., M, K), <code>b</code> (..., K, N); an operand without batch axes is shared by the whole batch (a <code>Linear</code> on (B, T, C));</li><li><code>transpose_a=True</code> / <code>transpose_b=True</code>, or directly a transposed or strided NumPy view (<code>w.T</code>, <code>x[:, ::2]</code>): read in place through its strides, without a copy;</li><li>the result is a <code>gs.Array</code> that stays on the device: it feeds the next product or kernel without a round trip.</li></ul>
-<p>On a GPU, 64 × 64 tiles in shared memory (about 2 TFLOP/s in f32 on an Apple M5 Pro at 2048²; matrix units — simdgroup matrices, Tensor Cores — are not used yet); on <code>cpu:0</code>, the interpreter, one thread per cell.</p>
+<p>On a GPU, 64 × 64 tiles in shared memory; on devices with matrix units (<code>gs.Device.matrix_units</code>), the matrix accelerators: on Metal, simdgroup matrices and the Metal 4 tensor operations (see <a href="#native-metal-kernels-native-msl">Native Metal kernels</a>); Tensor Cores (CUDA) are not used yet. On <code>cpu:0</code>, the interpreter, one thread per cell. Measurements against PyTorch: <a href="https://github.com/GalTechDev/GPUsync/tree/new-rust/bench"><code>bench/</code></a>.</p>
 <div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code>x = <span class="tk-gs">gs.bf16</span>.encode(np.random.rand(<span class="tk-num">8</span>, <span class="tk-num">128</span>, <span class="tk-num">64</span>))      <span class="tk-com"># (batch, tokens, features)</span>
 w = <span class="tk-gs">gs.bf16</span>.encode(np.random.rand(<span class="tk-num">96</span>, <span class="tk-num">64</span>))          <span class="tk-com"># nn.Linear layout: (out, in)</span>
 y = <span class="tk-gs">gs.matmul</span>(x, w, transpose_b=<span class="tk-kw">True</span>)               <span class="tk-com"># (8, 128, 96), bf16, x @ wᵀ for each batch element</span>

@@ -65,7 +65,7 @@ hand:
 lists each backend, its devices and, when a backend is unavailable, why (here on the Mac):
 
 ```text
-gpusync 0.1.0 — Darwin arm64, Python 3.15.2
+gpusync 0.2.0 — Darwin arm64, Python 3.15.2
 
 [cuda] unavailable: no CUDA driver on macOS (no NVIDIA GPU)
 [wgpu] 1 device(s)
@@ -76,7 +76,7 @@ gpusync 0.1.0 — Darwin arm64, Python 3.15.2
              integrated_gpu, Apple, OpenCL 1.2 | memory 17.8 GB, buffer max 3.3 GB | unified memory
 [cpu] 1 device(s)
   cpu:0      GPUsync interpreter (CPU, slow)
-             cpu, GPUsync, 0.1.0 | memory ?, buffer max ? | f64, unified memory
+             cpu, GPUsync, 0.2.0 | memory ?, buffer max ? | f64, unified memory
 
 Default device: Device('Apple M5 Pro', backend='metal', f64=False, unified_memory=True)
 ```
@@ -154,6 +154,12 @@ and on the `PATH`. Compiled code (PTX) is cached on disk.
 | `GPUSYNC_NVRTC_DIRS` | folders where NVRTC is looked for (separated by `:`, or `;` on Windows); empty: do not look in pip wheels |
 | `GPUSYNC_SPECIALIZE=0` | disables size specialization (see [Errors, debugging, performance](errors.md)) |
 | `GPUSYNC_DUMP_DIR` | writes every generated code to this folder when it is compiled |
+| `GPUSYNC_MATRIX_UNITS=0` | does not use the matrix units of wgpu devices (`gs.Device.matrix_units` becomes `False`) |
+| `GPUSYNC_MSL=0` | ignores native Metal kernels (`native_msl=`): back to the generated WGSL |
+| `GPUSYNC_MPP=0` | `gs.matmul` on Metal: does not use the Metal 4 tensor operations (`matmul2d`) |
+| `GPUSYNC_MATMUL_RELAXED=1` | lets `matmul2d` trade f32 precision for speed |
+| `GPUSYNC_NATIVE_REPLAY=0` | `gs.compile` on Metal: replays graphs serially through wgpu instead of concurrently |
+| `GPUSYNC_AUTOBATCH=1` | wgpu: records launches and submits them by groups, as inside `gs.batch()` (often slower: off by default) |
 
 ## Tests
 

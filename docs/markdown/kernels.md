@@ -100,6 +100,18 @@ m = np.arange(12, dtype=np.float32).reshape(3, 4)
 assert np.allclose(row_mean(m), m.mean(axis=1))
 ```
 
+An output dimension that no input carries is declared with `dims=` and sized at the call:
+
+```python
+@gs.kernel(dims=("h", "w"))
+def gradient(scale: gs.f32["k"]) -> gs.f32["h", "w"]:
+    i, j = gs.index()
+    return scale[0] * (i + j)
+
+img = gradient(np.array([0.5], np.float32), dims={"h": 4, "w": 6})
+assert img.shape == (4, 6) and np.asarray(img)[3, 5] == 4.0
+```
+
 ### Several outputs
 
 A tuple of types as the return type, a tuple of values in `return`; the call returns a tuple of results:
@@ -313,8 +325,10 @@ kernel):
   in place through its strides, without a copy;
 - the result is a `gs.Array` that stays on the device: it feeds the next product or kernel without a round trip.
 
-On a GPU, 64 × 64 tiles in shared memory (about 2 TFLOP/s in f32 on an Apple M5 Pro at 2048²; matrix units —
-simdgroup matrices, Tensor Cores — are not used yet); on `cpu:0`, the interpreter, one thread per cell.
+On a GPU, 64 × 64 tiles in shared memory; on devices with matrix units (`gs.Device.matrix_units`), the matrix
+accelerators: on Metal, simdgroup matrices and the Metal 4 tensor operations (see
+[Native Metal kernels](#native-metal-kernels-native-msl)); Tensor Cores (CUDA) are not used yet. On `cpu:0`, the
+interpreter, one thread per cell. Measurements against PyTorch: [`bench/`](../../bench/README.md).
 
 ```python
 x = gs.bf16.encode(np.random.rand(8, 128, 64))      # (batch, tokens, features)
