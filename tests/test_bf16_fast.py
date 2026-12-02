@@ -9,6 +9,8 @@ import gpusync as gs
 
 GPUS = [d.id for d in gs.devices() if d.id != "cpu:0"]
 BF = gs.bf16
+# Without ml_dtypes a bf16 array is plain uint16 on the host: tensor operations then treat it as integers.
+NEEDS_ML_DTYPES = pytest.mark.skipif(BF.np == np.uint16, reason="bf16 tensor operations need ml_dtypes")
 
 
 def _bf(x, dev):
@@ -53,6 +55,7 @@ def test_matmul_result_view_is_read_correctly(dev):
     np.testing.assert_allclose(np.asarray(gs.matmul(y, a)), ref @ np.asarray(a), rtol=1e-4, atol=1e-3)
 
 
+@NEEDS_ML_DTYPES
 @pytest.mark.parametrize("dev", GPUS)
 def test_elementwise_bf16_pairs(dev):
     rng = np.random.default_rng(2)

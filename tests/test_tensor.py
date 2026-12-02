@@ -104,6 +104,8 @@ def test_types(dev):
     same(i % 5, ih % 5, exact=True)
     same(i / 2, (ih / 2).astype(np.float32))  # true division: f32
     assert (i / 2).dtype == np.float32
+    if gs.bf16.np == np.uint16:
+        pytest.skip("bf16 tensor operations need ml_dtypes (a bf16 array is plain uint16 without it)")
     b = dev_array(gs.bf16.encode(A), dev)
     r = b * 2.0 + 1.0
     assert r.dtype == gs.bf16.np
@@ -227,6 +229,8 @@ def test_setitem(dev):
     y[np.array([0, 3]), 1] = 0.5  # advanced indexing: on the host
     ref[[0, 3], 1] = 0.5
     same(y, ref, exact=True)
+    if gs.bf16.np == np.uint16:
+        pytest.skip("bf16 tensor operations need ml_dtypes (a bf16 array is plain uint16 without it)")
     b = dev_array(gs.bf16.encode(A), dev)
     b[:, 0] = 1.0
     rb = gs.bf16.encode(A)

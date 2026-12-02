@@ -201,10 +201,11 @@ ones, and the recorded commands are replayed in one submission (consecutive laun
 def step(x, w):                                # e.g. forward, loss and backward of a network
     return gs.matmul(x, w) * 2.0
 
-w = gs.nn.to_device(np.ones((8, 4), np.float32))
-y = step(gs.nn.to_device(np.ones((2, 8), np.float32)), w)          # capture (runs normally)
-y = step(gs.nn.to_device(np.full((2, 8), 3.0, np.float32)), w)     # replay, without running the Python
-assert np.asarray(y)[0, 0] == 48.0
+if gs.default_device().backend in ("metal", "vulkan", "dx12"):    # wgpu devices only
+    w = gs.nn.to_device(np.ones((8, 4), np.float32))
+    y = step(gs.nn.to_device(np.ones((2, 8), np.float32)), w)          # capture (runs normally)
+    y = step(gs.nn.to_device(np.full((2, 8), 3.0, np.float32)), w)     # replay, without running the Python
+    assert np.asarray(y)[0, 0] == 48.0
 ```
 
 On a training step of 6,000 kernels, a replay costs about 10 ms of CPU.

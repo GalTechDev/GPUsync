@@ -27,7 +27,7 @@ be passed to a kernel (it is then copied once into its own memory) or to `gs.mat
 crop = x[:, 4:28, 4:28]        # view
 flip = x[..., ::-1]            # horizontal mirror, view
 rows = x.reshape(8, -1)        # view (contiguous memory)
-assert crop.mode == "view" and rows.shape == (8, 1024)
+assert crop.shape == (8, 24, 24) and rows.shape == (8, 1024)
 assert x[2, 3, 4] == np.asarray(x)[2, 3, 4]      # a full integer index reads one value
 ```
 
@@ -37,7 +37,8 @@ assert x[2, 3, 4] == np.asarray(x)[2, 3, 4]      # a full integer index reads on
 `square`, `reciprocal`, `sin`, `cos`, `tan`, `tanh`, `floor`, `ceil`, `maximum`, `minimum`, `arctan2` run on the
 device, with NumPy's broadcasting and type rules — except that float64 appears only if an operand is float64
 (`int32 / int32` gives f32). With 16-bit types, the computation is in f32 and the result is rounded to the type.
-`gs.where(cond, a, b)` selects; `y.astype(gs.bf16)` converts. Comparisons (`y > 0`) are computed on the host
+`gs.where(cond, a, b)` selects; `y.astype(gs.bf16)` converts. Operations on bf16 arrays need `ml_dtypes`
+(`pip install gpusync[bf16]`): without it a bf16 array is a plain `uint16` array and is computed as integers. Comparisons (`y > 0`) are computed on the host
 (NumPy booleans: there are no booleans in kernels).
 
 ## Reductions
