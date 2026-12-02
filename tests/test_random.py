@@ -67,8 +67,9 @@ def test_same_stream_everywhere(dev):
     u, r, n = draws(i, 2024, 7, device=dev)
     np.testing.assert_array_equal(np.asarray(u), gs.random_u32(2024, i, 7))
     np.testing.assert_array_equal(np.asarray(r), gs.random(2024, i, 7))
-    # randn: the GPU's log / cos may differ by a few ulps.
-    np.testing.assert_allclose(np.asarray(n), gs.randn(2024, i, 7), rtol=1e-5, atol=2e-6)
+    # randn: the GPU's log / cos may differ by a few ulps (cos(2π·u) near its zeros: ~1e-5 absolute on the
+    # paravirtual Metal device of the CI's macOS runners).
+    np.testing.assert_allclose(np.asarray(n), gs.randn(2024, i, 7), rtol=1e-5, atol=3e-5)
     # Two-argument form: j = 0.
     np.testing.assert_array_equal(np.asarray(two_args(np.arange(100, dtype=np.float32), device=dev)),
                                   gs.random(42, np.arange(100), 0))
