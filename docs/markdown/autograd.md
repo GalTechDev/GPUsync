@@ -38,6 +38,10 @@ assert w.grad.shape == (16, 4) and w.grad.dtype == np.float32
 `with A.no_grad():` records nothing (evaluation, parameter updates). Gradients accumulate over several
 `backward()` calls: reset them with `p.grad = None`.
 
+The gradients of several slices of one tensor (`z[:, :P]` and `z[:, P:]`, the halves of a weight…) are kept
+pending and assembled once: a single concatenation when the slices tile the tensor along one axis, instead of a
+zero-filled tensor per slice and their sums.
+
 ## Your own kernels: `A.Function`
 
 The fastest models are written as a few large fused kernels, forward and backward. `A.Function` makes such a
@@ -70,6 +74,36 @@ class SwishBeta(A.Function):
 h = A.Tensor(np.linspace(-3, 3, 7, dtype=np.float32), requires_grad=True)
 A.sum(SwishBeta.apply(h, 1.5)).backward()
 assert np.all(np.isfinite(np.asarray(h.grad)))
+```
+
+`forward` may return a tuple of arrays (a kernel with several outputs): `apply` then returns a tuple of
+tensors, and `backward(ctx, g_0, g_1, …)` is called once with the gradient of each output, `None` for an output
+that received none. Two normalizations of the same input, for example, share one backward pass:
+
+```python
+@gs.kernel
+def two_scales(x: gs.f32[:], a: gs.f32, b: gs.f32) -> (gs.f32[:], gs.f32[:]):
+    return x * a, x * b
+
+class TwoScales(A.Function):
+    @staticmethod
+    def forward(ctx, x, a, b):
+        ctx.ab = (a, b)
+        return two_scales(x, a, b)
+
+    @staticmethod
+    def backward(ctx, ga, gb):                    # one call for both outputs
+        a, b = ctx.ab
+        dx = None
+        for g, s in ((ga, a), (gb, b)):
+            if g is not None:
+                dx = g * s if dx is None else dx + g * s
+        return dx, None, None
+
+h = A.Tensor(np.ones(4, np.float32), requires_grad=True)
+u, v = TwoScales.apply(h, 2.0, 3.0)
+A.sum(u + v).backward()
+assert np.allclose(np.asarray(h.grad), 5.0)
 ```
 
 ## A training step

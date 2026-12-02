@@ -151,12 +151,15 @@ impl Gen<'_> {
                 // Two threads may share a word: each one replaces its own half, atomically.
                 self.out.line("{");
                 self.out.line(format!("    let gs_hi = {idx};"));
-                self.out.line(format!("    let gs_hv = gs_pack_{}({value});", t.name()));
+                self.out
+                    .line(format!("    let gs_hv = gs_pack_{}({value});", t.name()));
                 self.out.line("    let gs_hs = (gs_hi & 1u) * 16u;");
-                self.out
-                    .line(format!("    _ = atomicAnd(&gs_out{o}[gs_hi >> 1u], ~(0xffffu << gs_hs));"));
-                self.out
-                    .line(format!("    _ = atomicOr(&gs_out{o}[gs_hi >> 1u], gs_hv << gs_hs);"));
+                self.out.line(format!(
+                    "    _ = atomicAnd(&gs_out{o}[gs_hi >> 1u], ~(0xffffu << gs_hs));"
+                ));
+                self.out.line(format!(
+                    "    _ = atomicOr(&gs_out{o}[gs_hi >> 1u], gs_hv << gs_hs);"
+                ));
                 self.out.line("}");
             }
             Scalar::F16 => self.out.line(format!("gs_out{o}[{idx}] = f16({value});")),
@@ -263,11 +266,16 @@ impl Gen<'_> {
                     }
                     Intrinsic::Abs if args[0].ty.is_unsigned() => a[0].clone(),
                     // 64 bits: on the two halves (no 64-bit bit counts in every WGSL backend)
-                    Intrinsic::PopCount | Intrinsic::Clz | Intrinsic::Ctz if args[0].ty.is_int64() => {
+                    Intrinsic::PopCount | Intrinsic::Clz | Intrinsic::Ctz
+                        if args[0].ty.is_int64() =>
+                    {
                         let t = w_type(args[0].ty);
-                        let (lo, hi) = (format!("u32({})", a[0]), format!("u32(({}) >> 32u)", a[0]));
+                        let (lo, hi) =
+                            (format!("u32({})", a[0]), format!("u32(({}) >> 32u)", a[0]));
                         match f {
-                            Intrinsic::PopCount => format!("{t}(countOneBits({lo}) + countOneBits({hi}))"),
+                            Intrinsic::PopCount => {
+                                format!("{t}(countOneBits({lo}) + countOneBits({hi}))")
+                            }
                             Intrinsic::Clz => format!(
                                 "{t}(select(32u + countLeadingZeros({lo}), countLeadingZeros({hi}), {hi} != 0u))"
                             ),
@@ -448,7 +456,11 @@ impl Gen<'_> {
                     AtomicOp::And => "atomicAnd",
                 };
                 if *op == AtomicOp::Write {
-                    let bits = if ty == Scalar::F32 { "bitcast<u32>(gs_av)" } else { "gs_av" };
+                    let bits = if ty == Scalar::F32 {
+                        "bitcast<u32>(gs_av)"
+                    } else {
+                        "gs_av"
+                    };
                     self.out
                         .line(format!("    atomicStore(&{p}[u32(gs_ai)], {bits});"));
                 } else if ty == Scalar::F32 {
@@ -808,8 +820,10 @@ pub fn emit_wgsl_variant(
         target,
     };
     g.const_locals = g.find_const_locals();
-    g.out
-        .line(format!("// GPUsync — kernel \"{}\" (WGSL, generated)", k.name));
+    g.out.line(format!(
+        "// GPUsync — kernel \"{}\" (WGSL, generated)",
+        k.name
+    ));
     if req.f16 && target.native_f16 {
         g.out.line("enable f16;");
     }
@@ -843,7 +857,10 @@ pub fn emit_wgsl_variant(
         binding += 1;
     }
     let packed_types = |t: Scalar| {
-        k.params.iter().any(|p| p.kind == ParamKind::Array && p.ty == t) || k.outputs.contains(&t)
+        k.params
+            .iter()
+            .any(|p| p.kind == ParamKind::Array && p.ty == t)
+            || k.outputs.contains(&t)
     };
     if packed_types(Scalar::F16) && g.packed(Scalar::F16) {
         g.out.line(HALF_HELPERS_F16);
@@ -1045,6 +1062,8 @@ mod tests {
             group: None,
             cells: 1,
             native_wgsl: None,
+            native_msl: None,
+            native_writes: Vec::new(),
             locals: vec![],
             body: vec![Stmt::Return(vec![read(0), read(1)])],
         }
@@ -1063,8 +1082,14 @@ mod tests {
         assert!(c.contains("gs_out0: array<f16>;"), "{c}");
         assert!(c.contains("gs_out1: array<atomic<u32>>;"), "{c}");
         assert!(c.contains("gs_out0[gs_i] = f16(f32(p0_x[gs_i]));"), "{c}");
-        assert!(c.contains("gs_unpack_bf16(p1_y[(gs_i) >> 1u], gs_i)"), "{c}");
-        assert!(c.contains("atomicOr(&gs_out1[gs_hi >> 1u], gs_hv << gs_hs)"), "{c}");
+        assert!(
+            c.contains("gs_unpack_bf16(p1_y[(gs_i) >> 1u], gs_i)"),
+            "{c}"
+        );
+        assert!(
+            c.contains("atomicOr(&gs_out1[gs_hi >> 1u], gs_hv << gs_hs)"),
+            "{c}"
+        );
         assert!(!c.contains("fn gs_pack_f16"), "{c}");
     }
 
@@ -1076,7 +1101,10 @@ mod tests {
         assert!(c.contains("var<storage, read> p0_x: array<u32>;"), "{c}");
         assert!(c.contains("gs_out0: array<atomic<u32>>;"), "{c}");
         assert!(c.contains("fn gs_pack_f16(v: f32) -> u32"), "{c}");
-        assert!(c.contains("let gs_hv = gs_pack_f16(gs_unpack_f16(p0_x[(gs_i) >> 1u], gs_i));"), "{c}");
+        assert!(
+            c.contains("let gs_hv = gs_pack_f16(gs_unpack_f16(p0_x[(gs_i) >> 1u], gs_i));"),
+            "{c}"
+        );
     }
 
     #[test]

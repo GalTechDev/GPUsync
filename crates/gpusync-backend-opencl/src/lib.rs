@@ -29,9 +29,7 @@ impl Backend for OpenClBackend {
 /// `DeviceInfo` is used to reopen the same device.
 pub(crate) fn enumerate() -> Result<Vec<(cl_device_id, DeviceInfo)>, BackendError> {
     if let Err(e) = cl3::load_library() {
-        return Err(BackendError(format!(
-            "OpenCL library not found ({e})"
-        )));
+        return Err(BackendError(format!("OpenCL library not found ({e})")));
     }
     let platforms =
         get_platforms().map_err(|e| BackendError(format!("no OpenCL platform ({e})")))?;

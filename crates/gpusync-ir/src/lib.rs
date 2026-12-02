@@ -222,6 +222,12 @@ pub struct Kernel {
     /// `gs.matmul`): same bindings and parameters as the generated module; the body above stays the
     /// definition (interpreter, OpenCL, CUDA, other wgpu devices).
     pub native_wgsl: Option<String>,
+    /// Hand-written Metal Shading Language replacing the generated code on Metal devices (same bindings:
+    /// `[[buffer(i)]]` in binding order, entry point `gs_main`); the body stays the definition elsewhere.
+    pub native_msl: Option<String>,
+    /// Array parameters the native code writes in place (`native_writes=`): returned after the outputs, with
+    /// their own shapes (results of different shapes). Only with native code: the body cannot write them.
+    pub native_writes: Vec<usize>,
 }
 
 impl Kernel {
@@ -246,6 +252,12 @@ impl Kernel {
 
     pub fn is_engine_param(&self, i: usize) -> bool {
         self.engine_params().contains(&Some(i))
+    }
+
+    /// Array parameter `i` written by the kernel and returned as an extra result: a `gs.Out` of the explicit
+    /// mode or a `native_writes` array.
+    pub fn writes(&self, i: usize) -> bool {
+        self.writable().contains(&i) || self.native_writes.contains(&i)
     }
 
     /// `gs.Out` arrays of the explicit mode (including `gs_err`, last).
@@ -605,9 +617,7 @@ impl Kernel {
                 f64_math_op = op;
             }
         });
-        let uses = |t: Scalar| {
-            self.outputs.contains(&t) || self.params.iter().any(|p| p.ty == t)
-        };
+        let uses = |t: Scalar| self.outputs.contains(&t) || self.params.iter().any(|p| p.ty == t);
         Requirements {
             f64,
             f64_math: f64_math_op.is_some(),
@@ -718,7 +728,10 @@ pub fn philox4x32(k: [u32; 2], c: [u32; 4]) -> [u32; 4] {
             (p0 >> 32) as u32 ^ c[3] ^ k[1],
             p0 as u32,
         ];
-        k = [k[0].wrapping_add(0x9E37_79B9), k[1].wrapping_add(0xBB67_AE85)];
+        k = [
+            k[0].wrapping_add(0x9E37_79B9),
+            k[1].wrapping_add(0xBB67_AE85),
+        ];
     }
     c
 }

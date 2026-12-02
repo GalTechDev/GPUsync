@@ -15,4 +15,8 @@ winit = { version = "0.30.12", default-features = false, features = ["rwh_06", "
 # Metal zero copy (newBufferWithBytesNoCopy) through wgpu-hal: same versions as wgpu-hal 30.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6"
-objc2-metal = { version = "0.3", default-features = false, features = ["std", "block2", "MTLAllocation", "MTLBuffer", "MTLResource", "MTLDevice"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "block2", "MTLAllocation", "MTLBuffer", "MTLResource", "MTLDevice", "MTLLibrary", "MTLComputePipeline", "MTLComputeCommandEncoder", "MTLCommandBuffer", "MTLCommandEncoder", "MTLTypes"] }
+# Concurrent replay of captured graphs: WGSL → MSL with the naga of wgpu 30.
+naga = { version = "30.0.2", features = ["wgsl-in", "msl-out"] }
+# Metal compiler diagnostics for native MSL kernels (wgpu reports only that the module failed).
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }

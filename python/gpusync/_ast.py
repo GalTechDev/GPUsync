@@ -90,7 +90,8 @@ def return_types(func, ret) -> tuple[list, bool]:
     )
 
 
-def kernel_spec(func, grid=None, group=None, cells=None, dims=None, native_wgsl=None) -> tuple[dict, list]:
+def kernel_spec(func, grid=None, group=None, cells=None, dims=None, native_wgsl=None, native_msl=None,
+                native_writes=None) -> tuple[dict, list]:
     """Returns (JSON spec for the frontend, list of parameters [(name, kind, DType, dims)])."""
     try:
         lines, start = inspect.getsourcelines(func)
@@ -176,6 +177,8 @@ def kernel_spec(func, grid=None, group=None, cells=None, dims=None, native_wgsl=
         "cells": cells,
         "dims": list(dims or ()),
         "native_wgsl": native_wgsl,
+        "native_msl": native_msl,
+        "native_writes": list(native_writes or ()),
         "body": _dump(fdef.body),
         "constants": constants,
         "modules": modules,
@@ -184,13 +187,14 @@ def kernel_spec(func, grid=None, group=None, cells=None, dims=None, native_wgsl=
     return spec, params
 
 
-def kernel_json(func, grid=None, group=None, cells=None, dims=None, native_wgsl=None) -> tuple[str, list, list, bool, dict]:
+def kernel_json(func, grid=None, group=None, cells=None, dims=None, native_wgsl=None, native_msl=None,
+                native_writes=None) -> tuple[str, list, list, bool, dict]:
     """(JSON spec, parameters, outputs [ArrayType], is the output a tuple?, start value
     of each gs.Out).
 
     Explicit mode (`grid=`): the outputs are the gs.Out parameters (a tuple if there are several).
     """
-    spec, params = kernel_spec(func, grid, group, cells, dims, native_wgsl)
+    spec, params = kernel_spec(func, grid, group, cells, dims, native_wgsl, native_msl, native_writes)
     fills = spec.pop("_fills")
     if grid is not None:
         outs = [ArrayType(d, dims) for _, k, d, dims in params if k == "out"]

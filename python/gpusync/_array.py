@@ -20,11 +20,13 @@ import numpy as np
 
 
 class Array(np.lib.mixins.NDArrayOperatorsMixin):
-    __slots__ = ("_handle", "_host", "_shape", "_dtype", "_size", "_ready", "_lock", "_check", "_view", "device")
+    __slots__ = ("_h", "_lazy", "_host", "_shape", "_dtype", "_size", "_ready", "_lock", "_check", "_view", "device",
+                 "__weakref__")
     __array_priority__ = 1000
 
     def __init__(self, handle, host: np.ndarray | None, device: str, *, shape=None, dtype=None) -> None:
-        self._handle = handle  # _core.DeviceArray, or None if already in host memory
+        self._h = handle  # _core.DeviceArray, or None if already in host memory
+        self._lazy = None  # deferred element-wise result (gs.compile(fuse=True)): (expr, args, dtype)
         self._host = host  # final destination (None until a host read is requested)
         if host is not None:
             self._shape = host.shape
@@ -39,6 +41,19 @@ class Array(np.lib.mixins.NDArrayOperatorsMixin):
         self._check = None  # explicit mode: checks that no write was rejected
         self._view = None  # view of another array on the device: (base, offset, strides in elements)
         self.device = device
+
+    @property
+    def _handle(self):
+        """The device result; a deferred element-wise result (fusion) is computed on first access."""
+        if self._lazy is not None:
+            from ._tensor import _force_lazy
+            _force_lazy(self)
+        return self._h
+
+    @_handle.setter
+    def _handle(self, value):
+        self._h = value
+        self._lazy = None
 
     # ── shape and type: known without waiting for the computation ──
     @property
@@ -77,6 +92,9 @@ class Array(np.lib.mixins.NDArrayOperatorsMixin):
     # ── reading ──
     def numpy(self) -> np.ndarray:
         """Waits for the computation and returns the result as a NumPy array."""
+        from ._tensor import _FUSION
+        if _FUSION.tracing:
+            _FUSION.note_use(self, ("read",))
         if self._view is not None:
             return self.contiguous().numpy()  # a copy: the view keeps following its base
         if not self._ready:

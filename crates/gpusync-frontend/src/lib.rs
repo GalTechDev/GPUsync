@@ -91,7 +91,8 @@ pub fn lower(spec: &J) -> R<Kernel> {
     if explicit && !outputs.is_empty() {
         return Err(err(
             ErrorKind::Type,
-            "with grid=, the results are the gs.Out parameters: remove the return type (-> ...)".into(),
+            "with grid=, the results are the gs.Out parameters: remove the return type (-> ...)"
+                .into(),
             None,
         ));
     }
@@ -350,6 +351,7 @@ pub fn lower(spec: &J) -> R<Kernel> {
             .filter(|(p, ds)| {
                 params[*p].kind == ParamKind::Array
                     && !writable.contains(p)
+                    && !native_written(spec, &params[*p].name)
                     && !ds.is_empty()
                     && ds.first() == out_dims.first()
                     && !readers.other.contains(&params[*p].name)
@@ -406,13 +408,16 @@ pub fn lower(spec: &J) -> R<Kernel> {
     let cells: u32 = match &spec["cells"] {
         J::Null => 1,
         c => {
-            let n = c.as_u64().filter(|n| (1..=1024).contains(n)).ok_or_else(|| {
-                err(
-                    ErrorKind::Type,
-                    format!("cells={c}: cells per thread between 1 and 1024 (e.g. cells=8)"),
-                    None,
-                )
-            })?;
+            let n = c
+                .as_u64()
+                .filter(|n| (1..=1024).contains(n))
+                .ok_or_else(|| {
+                    err(
+                        ErrorKind::Type,
+                        format!("cells={c}: cells per thread between 1 and 1024 (e.g. cells=8)"),
+                        None,
+                    )
+                })?;
             if n > 1 && group.is_none() {
                 return Err(err(
                     ErrorKind::Syntax,
@@ -421,11 +426,7 @@ pub fn lower(spec: &J) -> R<Kernel> {
                 ));
             }
             if n > 1 && outputs.len() != 1 {
-                return Err(err(
-                    ErrorKind::Type,
-                    "cells=: a single output".into(),
-                    None,
-                ));
+                return Err(err(ErrorKind::Type, "cells=: a single output".into(), None));
             }
             n as u32
         }
@@ -445,6 +446,52 @@ pub fn lower(spec: &J) -> R<Kernel> {
         ),
         Grid::Elementwise => (None, vec![], None, vec![]),
     };
+
+    // Arrays written in place by the native code (results of their own shapes).
+    let mut native_writes = Vec::new();
+    if let Some(names) = spec["native_writes"].as_array() {
+        if !names.is_empty() {
+            if spec["native_msl"].is_null() && spec["native_wgsl"].is_null() {
+                return Err(err(
+                    ErrorKind::Type,
+                    "native_writes: only with native code (native_msl=…), which writes these arrays".into(),
+                    None,
+                ));
+            }
+            if !matches!(grid, Grid::Indexed { ref writable, .. } if writable.is_empty()) {
+                return Err(err(
+                    ErrorKind::Type,
+                    "native_writes: only in an indexed kernel (gs.index()) without grid=".into(),
+                    None,
+                ));
+            }
+        }
+        for n in names {
+            let n = n.as_str().unwrap_or_default();
+            match params.iter().position(|p| p.name == n) {
+                Some(i) if params[i].kind == ParamKind::Array && !chunked.contains(&i) => {
+                    if !native_writes.contains(&i) {
+                        native_writes.push(i);
+                    }
+                }
+                Some(_) => {
+                    return Err(err(
+                        ErrorKind::Type,
+                        format!("native_writes: '{n}' must be an array parameter"),
+                        None,
+                    ));
+                }
+                None => {
+                    return Err(err(
+                        ErrorKind::Type,
+                        format!("native_writes: no parameter '{n}'"),
+                        None,
+                    ));
+                }
+            }
+        }
+        native_writes.sort_unstable();
+    }
 
     let mut hints: HashMap<String, Scalar> = HashMap::new();
     for _pass in 0..16 {
@@ -498,6 +545,8 @@ pub fn lower(spec: &J) -> R<Kernel> {
             group,
             cells,
             native_wgsl: spec["native_wgsl"].as_str().map(str::to_string),
+            native_msl: spec["native_msl"].as_str().map(str::to_string),
+            native_writes: native_writes.clone(),
         };
         if group.is_some() {
             check_barriers(&k, &barrier_lines)?;
@@ -617,6 +666,13 @@ fn uses_index(node: &J, modules: &HashMap<String, String>) -> bool {
         J::Array(a) => a.iter().any(|v| uses_index(v, modules)),
         _ => false,
     }
+}
+
+/// Is `name` among the arrays written by the native code (`native_writes`)? Read whole, never by rows.
+fn native_written(spec: &J, name: &str) -> bool {
+    spec["native_writes"]
+        .as_array()
+        .is_some_and(|ns| ns.iter().any(|n| n.as_str() == Some(name)))
 }
 
 fn err(kind: ErrorKind, message: String, line: Option<u32>) -> FrontendError {
@@ -742,10 +798,11 @@ impl Lowerer<'_> {
     fn lit_to(&self, l: Lit, ty: Scalar) -> R<Expr> {
         let c = match (l, ty) {
             (Lit::Bool(b), Scalar::Bool) => Const::Bool(b),
-            (Lit::Int(v), Scalar::I32) => Const::I32(
-                i32::try_from(v)
-                    .map_err(|_| self.e(ErrorKind::Type, format!("{v} exceeds the range of i32")))?,
-            ),
+            (Lit::Int(v), Scalar::I32) => {
+                Const::I32(i32::try_from(v).map_err(|_| {
+                    self.e(ErrorKind::Type, format!("{v} exceeds the range of i32"))
+                })?)
+            }
             (Lit::Int(v), Scalar::U32) => Const::U32(u32::try_from(v).map_err(|_| {
                 self.e(
                     ErrorKind::Type,
@@ -766,14 +823,13 @@ impl Lowerer<'_> {
             (Lit::Float(v), t) if t.is_int() => {
                 return Err(self.e(
                     ErrorKind::Type,
-                    format!("float literal {v} in an integer context ({t}): use int(...) or an integer"),
+                    format!(
+                        "float literal {v} in an integer context ({t}): use int(...) or an integer"
+                    ),
                 ));
             }
             (l, t) => {
-                return Err(self.e(
-                    ErrorKind::Type,
-                    format!("{l:?} incompatible with type {t}"),
-                ));
+                return Err(self.e(ErrorKind::Type, format!("{l:?} incompatible with type {t}")));
             }
         };
         Ok(ex(ty, ExprKind::Const(c)))
@@ -791,7 +847,10 @@ impl Lowerer<'_> {
             Val::E(e) if e.ty == Scalar::F32 && ty == Scalar::F64 => Ok(cast(e, ty)),
             Val::E(e) => Err(self.e(
                 ErrorKind::Type,
-                format!("{what}: {} instead of {ty} — explicit conversion needed (e.g. gs.{ty}(...))", e.ty),
+                format!(
+                    "{what}: {} instead of {ty} — explicit conversion needed (e.g. gs.{ty}(...))",
+                    e.ty
+                ),
             )),
         }
     }
@@ -805,10 +864,7 @@ impl Lowerer<'_> {
     fn unify(&self, a: &Val, b: &Val, op: &str) -> R<Scalar> {
         let (ta, tb) = (a.ty(), b.ty());
         if ta == Scalar::Bool || tb == Scalar::Bool {
-            return Err(self.e(
-                ErrorKind::Type,
-                format!("operation \"{op}\" on a boolean"),
-            ));
+            return Err(self.e(ErrorKind::Type, format!("operation \"{op}\" on a boolean")));
         }
         Ok(match (a.is_lit(), b.is_lit()) {
             (true, true) => {
@@ -885,22 +941,33 @@ impl Lowerer<'_> {
                         let v = self.expr(value)?;
                         out.push(self.store(target, v)?);
                     } else if target["_type"] == "Name"
-                        && ["atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and"]
-                            .iter()
-                            .any(|f| self.is_gs_call(value, f))
+                        && [
+                            "atomic_add",
+                            "atomic_min",
+                            "atomic_max",
+                            "atomic_or",
+                            "atomic_and",
+                        ]
+                        .iter()
+                        .any(|f| self.is_gs_call(value, f))
                     {
                         // old = gs.atomic_add(...): the value of the cell before the operation
                         let mut st = self.atomic(value)?;
                         if let Stmt::Atomic { param, result, .. } = &mut st {
                             let ty = self.params[*param].ty;
-                            let zero = ex(ty, ExprKind::Const(match ty {
-                                Scalar::I32 => Const::I32(0),
-                                Scalar::U32 => Const::U32(0),
-                                _ => Const::F32(0.0),
-                            }));
-                            if let Stmt::Assign { local, .. } =
-                                self.assign(target["id"].as_str().unwrap_or(""), Val::E(zero), None)?
-                            {
+                            let zero = ex(
+                                ty,
+                                ExprKind::Const(match ty {
+                                    Scalar::I32 => Const::I32(0),
+                                    Scalar::U32 => Const::U32(0),
+                                    _ => Const::F32(0.0),
+                                }),
+                            );
+                            if let Stmt::Assign { local, .. } = self.assign(
+                                target["id"].as_str().unwrap_or(""),
+                                Val::E(zero),
+                                None,
+                            )? {
                                 *result = Some(local);
                             }
                         }
@@ -1043,9 +1110,16 @@ impl Lowerer<'_> {
                 }
                 "Pass" => {}
                 "Expr"
-                    if ["atomic_add", "atomic_min", "atomic_max", "atomic_or", "atomic_and", "write"]
-                        .iter()
-                        .any(|f| self.is_gs_call(&s["value"], f)) =>
+                    if [
+                        "atomic_add",
+                        "atomic_min",
+                        "atomic_max",
+                        "atomic_or",
+                        "atomic_and",
+                        "write",
+                    ]
+                    .iter()
+                    .any(|f| self.is_gs_call(&s["value"], f)) =>
                 {
                     out.push(self.atomic(&s["value"])?);
                 }
@@ -1063,9 +1137,7 @@ impl Lowerer<'_> {
                     }
                     let args = s["value"]["args"].as_array().cloned().unwrap_or_default();
                     if args.len() != 2 {
-                        return Err(
-                            self.e(ErrorKind::Syntax, "gs.store(k, value): two arguments")
-                        );
+                        return Err(self.e(ErrorKind::Syntax, "gs.store(k, value): two arguments"));
                     }
                     let k = self.index_expr(&args[0])?;
                     let v = self.expr(&args[1])?;
@@ -1080,9 +1152,7 @@ impl Lowerer<'_> {
                         ));
                     }
                     if s["value"]["args"].as_array().is_some_and(|a| !a.is_empty()) {
-                        return Err(
-                            self.e(ErrorKind::Syntax, "gs.barrier() takes no argument")
-                        );
+                        return Err(self.e(ErrorKind::Syntax, "gs.barrier() takes no argument"));
                     }
                     self.barrier_lines.push(self.line);
                     out.push(Stmt::Barrier);
@@ -1540,7 +1610,11 @@ impl Lowerer<'_> {
             }
             return Ok((Some(p), None, flat.unwrap()));
         }
-        Err(self.e(ErrorKind::Syntax, "indexing not supported: only input arrays and local arrays (gs.local) can be indexed".to_string()))
+        Err(self.e(
+            ErrorKind::Syntax,
+            "indexing not supported: only input arrays and local arrays (gs.local) can be indexed"
+                .to_string(),
+        ))
     }
 
     /// `buf[k] = v`: write into a local array (inputs are read-only).
@@ -1604,9 +1678,7 @@ impl Lowerer<'_> {
         if self.params.iter().any(|p| p.name == name) {
             return Err(self.e(
                 ErrorKind::Syntax,
-                format!(
-                    "parameter '{name}' cannot be modified: use a local variable"
-                ),
+                format!("parameter '{name}' cannot be modified: use a local variable"),
             ));
         }
         if self.constants.contains_key(name) || self.modules.contains_key(name) {
@@ -1618,7 +1690,12 @@ impl Lowerer<'_> {
         let idx = match self.local_index.get(name) {
             Some(&i) => {
                 if self.locals[i].len.is_some() {
-                    return Err(self.e(ErrorKind::Syntax, format!("'{name}' is a local array: write into its cells ({name}[k] = ...)")));
+                    return Err(self.e(
+                        ErrorKind::Syntax,
+                        format!(
+                            "'{name}' is a local array: write into its cells ({name}[k] = ...)"
+                        ),
+                    ));
                 }
                 if let Some(d) = declared {
                     if d != self.locals[i].ty {
@@ -1707,10 +1784,7 @@ impl Lowerer<'_> {
         let mut vals = args.iter().map(|a| self.expr(a)).collect::<R<Vec<_>>>()?;
         for v in &vals {
             if !v.ty().is_int() {
-                return Err(self.e(
-                    ErrorKind::Type,
-                    "range(): the bounds must be integers",
-                ));
+                return Err(self.e(ErrorKind::Type, "range(): the bounds must be integers"));
             }
         }
         let ty = vals
@@ -1847,20 +1921,36 @@ impl Lowerer<'_> {
                     "USub" => match a {
                         Val::Lit(Lit::Int(v)) => Ok(Val::Lit(Lit::Int(v.wrapping_neg()))),
                         Val::Lit(Lit::Float(v)) => Ok(Val::Lit(Lit::Float(-v))),
-                        Val::E(e) if e.ty.is_numeric() => Ok(Val::E(ex(e.ty, ExprKind::Unary(UnOp::Neg, Box::new(e))))),
+                        Val::E(e) if e.ty.is_numeric() => {
+                            Ok(Val::E(ex(e.ty, ExprKind::Unary(UnOp::Neg, Box::new(e)))))
+                        }
                         _ => Err(self.e(ErrorKind::Type, "negation of a non-numeric value")),
                     },
                     "Not" => match a {
                         Val::Lit(Lit::Bool(b)) => Ok(Val::Lit(Lit::Bool(!b))),
-                        Val::E(e) if e.ty == Scalar::Bool => Ok(Val::E(ex(Scalar::Bool, ExprKind::Unary(UnOp::Not, Box::new(e))))),
-                        _ => Err(self.e(ErrorKind::Type, "`not` expects a boolean: write an explicit comparison (e.g. x == 0)")),
+                        Val::E(e) if e.ty == Scalar::Bool => Ok(Val::E(ex(
+                            Scalar::Bool,
+                            ExprKind::Unary(UnOp::Not, Box::new(e)),
+                        ))),
+                        _ => Err(self.e(
+                            ErrorKind::Type,
+                            "`not` expects a boolean: write an explicit comparison (e.g. x == 0)",
+                        )),
                     },
                     "Invert" => match a {
                         Val::Lit(Lit::Int(v)) => Ok(Val::Lit(Lit::Int(!v))),
-                        Val::E(e) if e.ty.is_int() => Ok(Val::E(ex(e.ty, ExprKind::Unary(UnOp::BitNot, Box::new(e))))),
-                        _ => Err(self.e(ErrorKind::Type, "~ expects an integer (use `not` for a boolean)")),
+                        Val::E(e) if e.ty.is_int() => {
+                            Ok(Val::E(ex(e.ty, ExprKind::Unary(UnOp::BitNot, Box::new(e)))))
+                        }
+                        _ => Err(self.e(
+                            ErrorKind::Type,
+                            "~ expects an integer (use `not` for a boolean)",
+                        )),
                     },
-                    o => Err(self.e(ErrorKind::Syntax, format!("unary operator \"{o}\" not supported"))),
+                    o => Err(self.e(
+                        ErrorKind::Syntax,
+                        format!("unary operator \"{o}\" not supported"),
+                    )),
                 }
             }
             "BoolOp" => {
@@ -2010,9 +2100,10 @@ impl Lowerer<'_> {
                 }
                 let (param, local, index) = self.subscript(node)?;
                 Ok(Val::E(match (param, local) {
-                    (Some(p), _) => {
-                        ex(self.params[p].ty.compute(), ExprKind::Load(p, Box::new(index)))
-                    }
+                    (Some(p), _) => ex(
+                        self.params[p].ty.compute(),
+                        ExprKind::Load(p, Box::new(index)),
+                    ),
                     (_, Some(l)) => ex(self.locals[l].ty, ExprKind::LocalLoad(l, Box::new(index))),
                     _ => unreachable!(),
                 }))
@@ -2175,10 +2266,16 @@ impl Lowerer<'_> {
                 ));
             }
             (Some("gpusync"), "local") => {
-                return Err(self.e(ErrorKind::Syntax, "gs.local(...) is used alone in an assignment: buf = gs.local(gs.f32, 16)"));
+                return Err(self.e(
+                    ErrorKind::Syntax,
+                    "gs.local(...) is used alone in an assignment: buf = gs.local(gs.f32, 16)",
+                ));
             }
             (Some("gpusync"), "shared") => {
-                return Err(self.e(ErrorKind::Syntax, "gs.shared(...) is used alone in an assignment: t = gs.shared(gs.f32, 256)"));
+                return Err(self.e(
+                    ErrorKind::Syntax,
+                    "gs.shared(...) is used alone in an assignment: t = gs.shared(gs.f32, 256)",
+                ));
             }
             (Some("gpusync"), "store") => {
                 return Err(self.e(
@@ -2363,12 +2460,18 @@ impl Lowerer<'_> {
                 v if v.ty().is_int() => {
                     let e = self.materialize(v)?;
                     if e.ty.is_int64() {
-                        let n32 = ex(e.ty, ExprKind::Const(if e.ty == Scalar::I64 {
-                            Const::I64(32)
-                        } else {
-                            Const::U64(32)
-                        }));
-                        let hi = ex(e.ty, ExprKind::Binary(BinOp::Shr, Box::new(e.clone()), Box::new(n32)));
+                        let n32 = ex(
+                            e.ty,
+                            ExprKind::Const(if e.ty == Scalar::I64 {
+                                Const::I64(32)
+                            } else {
+                                Const::U64(32)
+                            }),
+                        );
+                        let hi = ex(
+                            e.ty,
+                            ExprKind::Binary(BinOp::Shr, Box::new(e.clone()), Box::new(n32)),
+                        );
                         (cast(e, Scalar::U32), cast(hi, Scalar::U32))
                     } else {
                         (cast(e, Scalar::U32), u32c(0))
@@ -2377,7 +2480,10 @@ impl Lowerer<'_> {
                 v => {
                     return Err(self.e(
                         ErrorKind::Type,
-                        format!("gs.{fname}: '{what}' must be an integer ({} received)", v.ty()),
+                        format!(
+                            "gs.{fname}: '{what}' must be an integer ({} received)",
+                            v.ty()
+                        ),
                     ));
                 }
             };
@@ -2393,7 +2499,10 @@ impl Lowerer<'_> {
             "randn" => (Intrinsic::RandN, Scalar::F32),
             _ => (Intrinsic::RandU32, Scalar::U32),
         };
-        Ok(Val::E(ex(ty, ExprKind::Call(f, vec![s0, s1, i0, j0, i1, j1]))))
+        Ok(Val::E(ex(
+            ty,
+            ExprKind::Call(f, vec![s0, s1, i0, j0, i1, j1]),
+        )))
     }
 
     fn intrinsic(&mut self, f: Intrinsic, vals: Vec<Val>, fname: &str) -> R<Val> {

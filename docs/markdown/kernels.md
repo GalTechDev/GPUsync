@@ -124,7 +124,8 @@ mean, std = stats(series)
 assert np.allclose(std, series.std(axis=1), atol=1e-5)
 ```
 
-All outputs have the same shape.
+All outputs have the same shape. A native kernel can write results of other shapes into arrays passed to it:
+see [`native_writes=`](#results-of-other-shapes-native_writes).
 
 ### Local arrays
 
@@ -356,3 +357,87 @@ the generated code (`"cuda"`, `"opencl"`, `"wgsl"` or `"ir"`):
 ```python
 print(blend.source("opencl"))
 ```
+
+## Native Metal kernels: `native_msl=`
+
+On Metal, a kernel can carry a hand-written Metal Shading Language version that replaces the generated code;
+the Python body stays the definition everywhere else (Vulkan, DX12, OpenCL, CUDA, `cpu:0`). The MSL source is
+compiled by Metal as is (no translation, no bounds checks added), and runs like any kernel: `gs.batch`,
+`gs.compile`, zero-copy inputs.
+
+```python
+SCALE_MSL = """#include <metal_stdlib>
+using namespace metal;
+kernel void gs_main(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                    device const uint* P [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < P[0]) { out[i] = x[i] * 3.0f; }
+}
+"""
+
+@gs.kernel(native_msl=SCALE_MSL)
+def triple(x: gs.f32[:]) -> gs.f32[:]:
+    return x * 3.0
+
+assert np.asarray(triple(np.ones(10, np.float32)))[0] == 3.0
+```
+
+- The source starts with `#include <metal_stdlib>`; the entry point is `gs_main` (`main` is reserved in MSL).
+- Buffers are `[[buffer(i)]]` in order: the input arrays, the outputs, then `gs_params` (one 32-bit word per
+  scalar argument, then the hidden sizes: `n` for an element-wise kernel), then the f64 scalars if any.
+- Threadgroups have `group=` threads (256 by default); the grid covers the output, as for the generated code
+  (beyond 65,535 groups it is 2-D: group number `wid.x + wid.y * nwg.x`).
+- This gives access to what WGSL lacks: simdgroup matrices in half and bfloat, and Metal 4 tensor operations
+  (`MetalPerformancePrimitives`, `mpp::tensor_ops::matmul2d`), which use the matrix accelerators of recent
+  Apple GPUs.
+- `gs.matmul` uses them on Metal: Metal 4 `matmul2d` when the device compiles it (macOS 26) and the operands
+  have a unit stride on one axis (f32 and bf16 operands, f32 result, or bf16 × bf16 → bf16); otherwise a
+  simdgroup-matrix MSL kernel. `GPUSYNC_MPP=0` skips `matmul2d`, `GPUSYNC_MSL=0` goes back to the WGSL kernel,
+  `GPUSYNC_MATMUL_RELAXED=1` lets `matmul2d` trade precision for speed (f32 products lose bits).
+
+### Results of other shapes: `native_writes=`
+
+All outputs of a kernel have the shape of its grid. Native code can also write, in place, array parameters
+named in `native_writes=`: the caller passes arrays kept on the device (`gs.empty(shape, dtype)` allocates one
+without filling it), and the call returns them after the outputs, with their own shapes. A fused kernel can so
+produce a large result and a small one together (a row of attention probabilities and its product with the
+values, a row of normalized values and the partial sums of a weight gradient) without a second pass over its
+inputs.
+
+```python
+ROWSUM_T_MSL = """#include <metal_stdlib>
+using namespace metal;
+// bindings: x, t (written), y (output), gs_params = [n, m, row0, inrow, obase, threads]
+kernel void gs_main(device const float* x [[buffer(0)]], device float* t [[buffer(1)]],
+                    device float* y [[buffer(2)]], device const uint* P [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i >= P[5]) { return; }
+    const int n = int(P[0]), m = int(P[1]), r = int(i) + int(P[2]);
+    device const float* row = x + (r - int(P[3])) * m;
+    float s = 0.0f;
+    for (int j = 0; j < m; j++) { s += row[j]; t[j * n + r] = row[j]; }
+    y[i + P[4]] = s;
+}
+"""
+
+@gs.kernel(group=32, native_msl=ROWSUM_T_MSL, native_writes=("t",))
+def rowsum_t(x: gs.f32["n", "m"], t: gs.f32["m", "n"]) -> gs.f32["n"]:
+    i = gs.index()            # the definition of the output; t is written by the native code only
+    s = 0.0
+    for j in range(x.shape[1]):
+        s += x[i, j]
+    return s
+
+if gs.default_device().backend == "metal":
+    x = np.random.rand(64, 5).astype(np.float32)
+    y, t = rowsum_t(gs.nn.to_device(x), gs.empty((5, 64)))
+    assert t.shape == (5, 64) and np.allclose(t, x.T) and np.allclose(y, x.sum(1), atol=1e-5)
+```
+
+- Only an indexed kernel (`gs.index()`, no `grid=`) with native code; elsewhere the call is refused, since the
+  Python body cannot write these arrays. Their bindings take their place among the inputs, writable.
+- The array passed is written in place when no other argument shares its memory (otherwise a copy is
+  written); the result shares that memory.
+- The native code indexes them whole: the engine may launch the grid in blocks of rows (`row0`), and the
+  writes of each block go to their final place.
+- In `gs.compile`, `gs.empty` takes its memory from the graph like any intermediate result, and the
+  concurrent replay orders the kernels that read the written arrays after the one that writes them.

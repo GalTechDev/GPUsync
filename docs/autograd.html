@@ -60,6 +60,7 @@ loss.backward()
 <h2 id="operations"><a class="anchor" href="#operations" aria-hidden="true">#</a>Operations</h2>
 <div class="table-wrap"><table><tbody><tr><td><code>a + b</code>, <code>a - b</code>, <code>a * b</code>, <code>a / b</code>, <code>-a</code>, <code>a ** p</code>, <code>A.maximum</code>, <code>A.minimum</code></td><td>NumPy broadcasting (a Python number allowed); the gradient is summed back over broadcast axes</td></tr><tr><td><code>A.exp</code>, <code>log</code>, <code>sqrt</code>, <code>rsqrt</code>, <code>tanh</code>, <code>sigmoid</code>, <code>abs</code>, <code>square</code>, <code>log1p</code>, <code>expm1</code>, <code>softplus</code></td><td>element-wise functions</td></tr><tr><td><code>a @ b</code>, <code>A.matmul(a, b, transpose_a=, transpose_b=, out_dtype=)</code></td><td><code>gs.matmul</code>: batches, transposes, weights shared by the batch (their gradient sums over it)</td></tr><tr><td><code>A.conv2d(x, w, bias, stride=, padding=)</code></td><td><code>gs.conv2d</code> (NCHW)</td></tr><tr><td><code>A.gelu</code>, <code>A.silu</code>, <code>A.relu</code></td><td>activations (exact GELU, with erf)</td></tr><tr><td><code>A.sum</code>, <code>A.mean</code>, <code>A.max</code>, <code>A.min</code>, <code>A.var</code> (<code>axis=</code>, <code>keepdims=</code>)</td><td>reductions (all axes by default: an f32 scalar)</td></tr><tr><td><code>A.softmax(x, axis)</code>, <code>A.log_softmax(x, axis)</code></td><td>stable (max subtracted)</td></tr><tr><td><code>x[1:, ::2]</code>, <code>x.T</code>, <code>A.transpose</code>, <code>A.broadcast_to</code>, <code>A.cat</code>, <code>A.stack</code>, <code>A.where(cond, a, b)</code></td><td>views and assembly of <a href="tensors.html">the tensor layer</a></td></tr><tr><td><code>A.cross_entropy(logits, target)</code></td><td>mean over the rows of (N, C) logits; integer labels (N,) or soft targets (N, C) (MixUp, CutMix); stable log-softmax inside</td></tr><tr><td><code>A.reshape(x, shape)</code>, <code>x.reshape(...)</code></td><td>another shape, no copy</td></tr></tbody></table></div>
 <p><code>with A.no_grad():</code> records nothing (evaluation, parameter updates). Gradients accumulate over several <code>backward()</code> calls: reset them with <code>p.grad = None</code>.</p>
+<p>The gradients of several slices of one tensor (<code>z[:, :P]</code> and <code>z[:, P:]</code>, the halves of a weight…) are kept pending and assembled once: a single concatenation when the slices tile the tensor along one axis, instead of a zero-filled tensor per slice and their sums.</p>
 <h2 id="your-own-kernels-a-function"><a class="anchor" href="#your-own-kernels-a-function" aria-hidden="true">#</a>Your own kernels: <code>A.Function</code></h2>
 <p>The fastest models are written as a few large fused kernels, forward and backward. <code>A.Function</code> makes such a kernel a differentiable operation: <code>forward</code> receives the data (NumPy arrays or <code>gs.Array</code>) and returns the result, <code>backward</code> receives the f32 gradient of the result and returns one gradient per input (<code>None</code> for an input without gradient).</p>
 <div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>
@@ -86,6 +87,30 @@ loss.backward()
 h = A.Tensor(np.linspace(-<span class="tk-num">3</span>, <span class="tk-num">3</span>, <span class="tk-num">7</span>, dtype=np.float32), requires_grad=<span class="tk-kw">True</span>)
 A.sum(SwishBeta.apply(h, <span class="tk-num">1.5</span>)).backward()
 <span class="tk-kw">assert</span> np.all(np.isfinite(np.asarray(h.grad)))</code></pre></div>
+<p><code>forward</code> may return a tuple of arrays (a kernel with several outputs): <code>apply</code> then returns a tuple of tensors, and <code>backward(ctx, g_0, g_1, …)</code> is called once with the gradient of each output, <code>None</code> for an output that received none. Two normalizations of the same input, for example, share one backward pass:</p>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>
+<span class="tk-kw">def</span> two_scales(x: <span class="tk-gs">gs.f32</span>[:], a: <span class="tk-gs">gs.f32</span>, b: <span class="tk-gs">gs.f32</span>) -&gt; (<span class="tk-gs">gs.f32</span>[:], <span class="tk-gs">gs.f32</span>[:]):
+    <span class="tk-kw">return</span> x * a, x * b
+
+<span class="tk-kw">class</span> TwoScales(A.Function):
+<span class="tk-dec">    @staticmethod</span>
+    <span class="tk-kw">def</span> forward(ctx, x, a, b):
+        ctx.ab = (a, b)
+        <span class="tk-kw">return</span> two_scales(x, a, b)
+
+<span class="tk-dec">    @staticmethod</span>
+    <span class="tk-kw">def</span> backward(ctx, ga, gb):                    <span class="tk-com"># one call for both outputs</span>
+        a, b = ctx.ab
+        dx = <span class="tk-kw">None</span>
+        <span class="tk-kw">for</span> g, s <span class="tk-kw">in</span> ((ga, a), (gb, b)):
+            <span class="tk-kw">if</span> g <span class="tk-kw">is</span> <span class="tk-kw">not</span> <span class="tk-kw">None</span>:
+                dx = g * s <span class="tk-kw">if</span> dx <span class="tk-kw">is</span> <span class="tk-kw">None</span> <span class="tk-kw">else</span> dx + g * s
+        <span class="tk-kw">return</span> dx, <span class="tk-kw">None</span>, <span class="tk-kw">None</span>
+
+h = A.Tensor(np.ones(<span class="tk-num">4</span>, np.float32), requires_grad=<span class="tk-kw">True</span>)
+u, v = TwoScales.apply(h, <span class="tk-num">2.0</span>, <span class="tk-num">3.0</span>)
+A.sum(u + v).backward()
+<span class="tk-kw">assert</span> np.allclose(np.asarray(h.grad), <span class="tk-num">5.0</span>)</code></pre></div>
 <h2 id="a-training-step"><a class="anchor" href="#a-training-step" aria-hidden="true">#</a>A training step</h2>
 <p>Parameters are tensors whose <code>data</code> is replaced by the update, computed by a kernel without recording:</p>
 <div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>

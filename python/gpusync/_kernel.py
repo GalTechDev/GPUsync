@@ -72,7 +72,7 @@ class Kernel:
     """Kernel compiled on demand for each device."""
 
     def __init__(self, func, *, cast: str | None = None, compat: str = "auto", grid=None, group=None,
-                 cells=None, dims=None, native_wgsl=None) -> None:
+                 cells=None, dims=None, native_wgsl=None, native_msl=None, native_writes=None) -> None:
         if cast not in (None, "auto"):
             raise ValueError("cast: None or 'auto'")
         if compat not in ("auto", "strict"):
@@ -91,8 +91,11 @@ class Kernel:
             if dims is not None and not all(isinstance(d, str) and d.isidentifier() for d in dims):
                 raise KernelDeclarationError("dims: names of dimensions, e.g. dims=(\"n\", \"m\")")
             self._free_dims = tuple(dims or ())
-            spec, self._params, self._outs, self._tuple, self._fills = kernel_json(func, grid, group, cells, dims,
-                                                                                   native_wgsl)
+            if isinstance(native_writes, str):
+                native_writes = (native_writes,)
+            self._writes = tuple(native_writes or ())
+            spec, self._params, self._outs, self._tuple, self._fills = kernel_json(
+                func, grid, group, cells, dims, native_wgsl, native_msl, self._writes)
         except KernelDeclarationError as e:
             raise _core.KernelSyntaxError(f"kernel '{func.__name__}': {e}") from None
         try:
@@ -184,6 +187,10 @@ class Kernel:
         With grid=: the arguments are the inputs (not the gs.Out), and the results are the gs.Out,
         zero-filled, or starting from the contents of `out=` (accumulation over several calls).
         """
+        from ._tensor import _FUSION
+        if _FUSION.tracing and not _FUSION.in_ew:     # gs.compile(fuse=True), first pass: uses of the results
+            for a in args:
+                _FUSION.note_use(a, ("k",))
         n_args = sum(k != "out" for _, k, _, _ in self._params)
         if len(args) != n_args:
             raise TypeError(f"{self.__name__}() expects {n_args} argument(s), {len(args)} given")
@@ -195,6 +202,7 @@ class Kernel:
         arrays, keepalive, shapes = [], [], []
         scalars = []
         has_dev_input = False
+        written = []  # (shape, dtype) of the arrays written by the native code, in parameter order
         it = iter(args)
         for name, kind, dtype, _ in self._params:
             if kind == "out":
@@ -206,6 +214,13 @@ class Kernel:
                     raise _core.TypeMismatch(f"parameter '{name}': scalar expected (gs.{dtype.name}), got an array")
                 scalars.append(value.item() if isinstance(value, np.generic) else value)
                 continue
+            if name in self._writes:
+                if not (isinstance(value, Array) and not value._ready and value.device == dev_id
+                        and value.mode == "resident"):
+                    raise _core.TypeMismatch(
+                        f"argument '{name}' (native_writes): a gs.Array kept on {dev_id} is expected, written in "
+                        f"place, e.g. gs.empty(shape, gs.{dtype.name})")
+                written.append((value.shape, dtype.np))
             if isinstance(value, Array) and value._view is not None:
                 value = value.contiguous()  # a view (slice, transposition…): its own memory first
             if isinstance(value, Array):
@@ -260,6 +275,8 @@ class Kernel:
         if out is None and dev_id != "cpu:0" and has_dev_input and total_elems > 0:
             handles = self._ir.launch(dev_id, arrays, scalars, total_elems, [0] * len(self._outs), keepalive)
             results = Results(Array(h, None, dev_id, shape=shape, dtype=o.dtype.np) for h, o in zip(handles, self._outs))
+            if written:
+                return Results((*results, *self._written(handles, written, dev_id)))
             return results if self._tuple else results[0]
 
         outs = self._outputs(out, shape)
@@ -269,7 +286,13 @@ class Kernel:
             keepalive.extend(outs)
             handles = self._ir.launch(dev_id, arrays, scalars, outs[0].size, [o.ctypes.data for o in outs], keepalive)
             results = Results(Array(h, o, dev_id) for h, o in zip(handles, outs))
+            if written:
+                return Results((*results, *self._written(handles, written, dev_id)))
         return results if self._tuple else results[0]
+
+    def _written(self, handles, written, dev_id):
+        """Results of the arrays written by the native code (after the outputs), with their own shapes."""
+        return [Array(h, None, dev_id, shape=s, dtype=d) for h, (s, d) in zip(handles[len(self._outs):], written)]
 
     def _call_explicit(self, dev_id, arrays, keepalive, shapes, scalars, out, dims=None):
         """Explicit mode: grid given by grid=, whole gs.Out outputs written by atomics."""
@@ -462,16 +485,23 @@ def _check_group(group):
 
 
 def kernel(func=None, *, cast: str | None = None, compat: str = "auto", grid=None, group=None, cells=None,
-           dims=None, native_wgsl=None):
+           dims=None, native_wgsl=None, native_msl=None, native_writes=None):
     """Decorator: `@gs.kernel`, `@gs.kernel(cast="auto")`, `@gs.kernel(compat="strict")`,
     `@gs.kernel(grid="data")` (explicit mode: gs.Out outputs written by gs.atomic_*),
     `@gs.kernel(group=256)` (thread groups: gs.shared, gs.lane, gs.barrier),
     `@gs.kernel(group=1024, cells=8)` (8 output cells per thread, written by gs.store),
     `@gs.kernel(dims=("n", "m"))` (named dimensions without an input array, given at the call:
-    `k(x, dims={"n": 10, "m": 4})`)."""
+    `k(x, dims={"n": 10, "m": 4})`),
+    `@gs.kernel(group=128, native_msl=src)` (on Metal, the Metal Shading Language `src` replaces the generated
+    code: same bindings, `[[buffer(i)]]` for the inputs, the outputs, then `gs_params`; entry point `gs_main`;
+    the Python body stays the definition on the other devices),
+    `@gs.kernel(group=128, native_msl=src, native_writes=("o",))` (the native code also writes the array
+    parameter `o` in place, a gs.Array on the device such as `gs.empty(shape)`: results of their own shapes,
+    returned after the outputs; Metal only)."""
     _check_group(group)
     # native_wgsl (internal): hand-written WGSL for devices with matrix units (built-in kernels).
-    kw = dict(cast=cast, compat=compat, grid=grid, group=group, cells=cells, dims=dims, native_wgsl=native_wgsl)
+    kw = dict(cast=cast, compat=compat, grid=grid, group=group, cells=cells, dims=dims, native_wgsl=native_wgsl,
+              native_msl=native_msl, native_writes=native_writes)
     if func is None:
         return lambda f: Kernel(f, **kw)
     return Kernel(func, **kw)

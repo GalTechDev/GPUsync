@@ -228,6 +228,8 @@ class Tensor:
             g = grads.pop(id(t), None)
             if g is None:
                 continue
+            if isinstance(g, _SliceGrads):
+                g = g.materialize()
             if t._node is None:
                 if t.requires_grad:
                     t.grad = g if t.grad is None else _add_grads(t.grad, g)
@@ -235,16 +237,23 @@ class Tensor:
             ctx, inputs = t._node
             if t.requires_grad and ctx.retain:
                 t.grad = g if t.grad is None else _add_grads(t.grad, g)
-            outs = ctx.backward(ctx, g)
+            # several outputs: backward(ctx, g_0, g_1, …), None for an output that received no gradient
+            outs = ctx.backward(ctx, *g.grads) if isinstance(g, _OutGrads) else ctx.backward(ctx, g)
             outs = outs if isinstance(outs, tuple) else (outs,)
             for p, gp in zip(inputs, outs):
                 if gp is None or not isinstance(p, Tensor) or not p.requires_grad:
                     continue
-                gp = _as_f32(gp)
+                if isinstance(gp, _OutGrads):
+                    grads[id(p)] = gp if id(p) not in grads else grads[id(p)].merge(gp)
+                    continue
+                if isinstance(gp, _SliceGrads):
+                    gp.pieces = [(k, _as_f32(v)) for k, v in gp.pieces]
+                else:
+                    gp = _as_f32(gp)
                 if tuple(gp.shape) != p.shape:
                     raise ValueError(f"gs.autograd: {type(ctx).__name__}.backward gave a gradient of shape "
                                      f"{tuple(gp.shape)} for an input of shape {p.shape}")
-                grads[id(p)] = gp if id(p) not in grads else _add_grads(grads[id(p)], gp)
+                grads[id(p)] = gp if id(p) not in grads else _accumulate(grads[id(p)], gp)
 
 
 def tensor(data, requires_grad: bool = False) -> Tensor:
@@ -269,7 +278,10 @@ class Function:
 
     `forward` receives the raw data (NumPy arrays or `gs.Array`) of the `Tensor` inputs (other arguments as
     given) and returns one array; `backward` receives the f32 gradient of that output and returns one gradient
-    per positional input (None for the non-differentiable ones). Call it with `MyOp.apply(...)`."""
+    per positional input (None for the non-differentiable ones). Call it with `MyOp.apply(...)`.
+
+    `forward` may return a tuple of arrays: `apply` then returns a tuple of tensors, and `backward(ctx, g_0, g_1,
+    …)` receives one gradient per output (None for an output that received none), once."""
 
     @staticmethod
     def forward(ctx, *args, **kwargs):
@@ -284,11 +296,53 @@ class Function:
         needs = tuple(isinstance(a, Tensor) and (a.requires_grad or a._node is not None) for a in args)
         raw = [a.data if isinstance(a, Tensor) else a for a in args]
         ctx = _Ctx(cls, needs)
-        out = Tensor(cls.forward(ctx, *raw, **kwargs))
+        res = cls.forward(ctx, *raw, **kwargs)
+        if isinstance(res, tuple):
+            outs = tuple(Tensor(r) for r in res)
+            if _grad_enabled() and any(needs):
+                # a hidden node runs backward once with the gradients of all the outputs (each output passes
+                # its own to it, at its position)
+                hub = Tensor(res[0], requires_grad=True)
+                hub._node = (ctx, args)
+                for k, o in enumerate(outs):
+                    o.requires_grad = True
+                    o._node = (_PickCtx(k, len(outs)), (hub,))
+            return outs
+        out = Tensor(res)
         if _grad_enabled() and any(needs):
             out.requires_grad = True
             out._node = (ctx, args)
         return out
+
+
+class _OutGrads:
+    """Gradients of the outputs of a Function with several outputs, by position (None: none received)."""
+
+    __slots__ = ("grads",)
+
+    def __init__(self, n, k=None, g=None):
+        self.grads = [None] * n
+        if k is not None:
+            self.grads[k] = g
+
+    def merge(self, other):
+        for i, g in enumerate(other.grads):
+            if g is not None:
+                self.grads[i] = g if self.grads[i] is None else _accumulate(self.grads[i], g)
+        return self
+
+
+class _PickCtx:
+    """Output k of a Function with several outputs: hands its gradient to the shared node."""
+
+    retain = False
+
+    def __init__(self, k, n):
+        self.k, self.n = k, n
+
+    @staticmethod
+    def backward(ctx, g):
+        return _OutGrads(ctx.n, ctx.k, g)
 
 
 # ───────────────────────────── kernels ─────────────────────────────
@@ -491,7 +545,71 @@ def _as_f32(g):
     return g
 
 
+class _SliceGrads:
+    """Gradient of a tensor made of slices (`x[key]` backward), kept pending: several slices of the same tensor
+    are assembled at once when it is needed (a single concatenation when they tile it along one axis), instead of
+    a zero-filled tensor per slice and their sums."""
+
+    def __init__(self, shape, key, g):
+        self.shape = tuple(shape)
+        self.pieces = [(key, g)]
+
+    def materialize(self):
+        T = _tensor_ops()
+        cat = self._tiling()
+        if cat is not None:
+            axis, ordered = cat
+            return T.cat([T.contiguous(g) if isinstance(g, Array) else g for g in ordered], axis)
+        dev = _device_of(self.pieces[0][1])
+        (k0, g0), rest = self.pieces[0], self.pieces[1:]
+        out = T.slice_into_zeros(self.shape, k0, g0, dev)
+        for k, g in rest:                     # overlapping or scattered slices: add each in place
+            cur = out[k]
+            out[k] = T.elementwise("a0 + a1", [cur, g], f32)
+        return out
+
+    def _tiling(self):
+        """(axis, gradients in order) if the slices are basic, step 1, and tile the tensor along one axis."""
+        nd = len(self.shape)
+        spans = []
+        for key, g in self.pieces:
+            keyt = key if isinstance(key, tuple) else (key,)
+            if any(k is Ellipsis or k is None or not isinstance(k, slice) for k in keyt) or len(keyt) > nd:
+                return None
+            keyt = keyt + (slice(None),) * (nd - len(keyt))
+            ranges = [k.indices(n) for k, n in zip(keyt, self.shape)]
+            if any(r[2] != 1 for r in ranges):
+                return None
+            spans.append((ranges, g))
+        partial = [d for d in range(nd) if any(r[d][:2] != (0, self.shape[d]) for r, _ in spans)]
+        if len(partial) != 1:
+            return None
+        axis = partial[0]
+        spans.sort(key=lambda t: t[0][axis][0])
+        pos = 0
+        for r, _ in spans:
+            if r[axis][0] != pos:
+                return None
+            pos = r[axis][1]
+        return (axis, [g for _, g in spans]) if pos == self.shape[axis] else None
+
+
+def _accumulate(a, b):
+    """Sum of two gradients (pending slice gradients are merged without computing)."""
+    if isinstance(a, _SliceGrads) and isinstance(b, _SliceGrads):
+        a.pieces.extend(b.pieces)
+        return a
+    if isinstance(a, _SliceGrads):
+        a = a.materialize()
+    if isinstance(b, _SliceGrads):
+        b = b.materialize()
+    return _add_grads(a, b)
+
+
 def _add_grads(a, b):
+    T = _tensor_ops()
+    if T._FUSION.active or T._FUSION.tracing:   # gs.compile(fuse=True): the sum joins neighbouring kernels
+        return T.elementwise("a0 + a1", [a, b], f32)
     return _k_add(f32, f32, f32, 1)(a, b)
 
 
@@ -882,7 +1000,7 @@ class _Softmax(Function):
     def backward(ctx, g):
         T = _tensor_ops()
         (y,) = ctx.saved
-        y = _as_f32(y)
+        y = y if isinstance(y, Array) else _as_f32(y)  # f32 or bf16: softmax_grad reads both
         nd = len(y.shape)
         if ctx.axis != nd - 1:
             perm = [d for d in range(nd) if d != ctx.axis] + [ctx.axis]
@@ -913,9 +1031,17 @@ class _GetItem(Function):
 
     @staticmethod
     def backward(ctx, g):
-        z = _zeros_like_f32(ctx.shape, _device_of(g))
+        dev = _device_of(g)
+        if dev != "cpu:0" and isinstance(g, Array) and not _has_advanced(ctx.key):
+            return _SliceGrads(ctx.shape, ctx.key, g), None     # assembled when needed (one pass)
+        z = _zeros_like_f32(ctx.shape, dev)
         z[ctx.key] = g
         return z, None
+
+
+def _has_advanced(key) -> bool:
+    keyt = key if isinstance(key, tuple) else (key,)
+    return any(isinstance(k, (list, np.ndarray, Array, bool)) for k in keyt)
 
 
 class _Transpose(Function):

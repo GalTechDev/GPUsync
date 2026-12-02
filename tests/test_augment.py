@@ -11,6 +11,7 @@ import gpusync as gs
 AUG = gs.augment
 GPUS = [d.id for d in gs.devices() if d.id != "cpu:0"]
 DEVICES = GPUS + ["cpu:0"]
+WG = [d.id for d in gs.devices() if d.backend in ("metal", "vulkan", "dx12")]
 
 
 def images(n=6, h=8, w=10, seed=0):
@@ -159,3 +160,69 @@ def test_cutmix_and_smoothing(dev):
         diff = np.any(y[i] != x[i], axis=0)
         others = [k for k in range(8) if k != i]
         assert diff.sum() == 0 or any(np.array_equal(y[i][:, diff], x[k][:, diff]) for k in others)
+
+
+def eager_recipe(data, idx, labels, gen, mix_gen, mean, std):
+    x = gs.take(data, idx.astype(np.int32), axis=0)
+    x = AUG.autoaugment(AUG.random_crop_flip(x, gen, padding=4), gen)
+    x, y = AUG.mixup_cutmix(x, labels, 10, mix_gen)
+    return (x - mean) / std, y
+
+
+@pytest.mark.parametrize("dev", GPUS)
+def test_pipeline_matches_the_three_functions(dev):
+    """Same draws, same images as random_crop_flip → autoaugment → mixup_cutmix; also inside gs.compile,
+    replayed with new draws passed as NumPy arrays."""
+    rng = np.random.default_rng(0)
+    mean = np.array([0.5, 0.4, 0.3], np.float32).reshape(1, 3, 1, 1)
+    std = np.array([0.2, 0.25, 0.3], np.float32).reshape(1, 3, 1, 1)
+    with gs.device(dev):
+        data = gs.nn.to_device(rng.random((40, 3, 16, 16), dtype=np.float32))
+        labels = rng.integers(0, 10, 40)
+        g1, g2 = gs.Generator(7), gs.Generator(8)
+        pipe = AUG.Pipeline(10, clone(g1), clone(g2), size=(16, 16), mean=mean, std=std)
+        step = gs.compile(lambda p, f: pipe.apply(data, p, f)) if dev in WG else None
+        for k in range(6):
+            idx = rng.integers(0, 40, 12)
+            ref, yref = eager_recipe(data, idx, labels[idx], g1, g2, mean, std)
+            p, f, y = pipe.draw(idx, labels[idx])
+            np.testing.assert_array_equal(y, yref)
+            np.testing.assert_allclose(np.asarray(pipe.apply(data, p, f)), np.asarray(ref), rtol=1e-6, atol=1e-6)
+            if step is not None:
+                np.testing.assert_allclose(np.asarray(step(p, f)), np.asarray(ref), rtol=1e-6, atol=1e-6)
+        assert (g1.offset, g2.offset) == (pipe.gen.offset, pipe.mix_gen.offset)
+
+
+@pytest.mark.parametrize("dev", WG)
+def test_compile_writes_numpy_inputs(dev):
+    with gs.device(dev):
+        f = gs.compile(lambda a, b: a * 2.0 + b)
+        b = gs.nn.to_device(np.ones(5, np.float32))
+        for k in range(3):
+            a = np.arange(5, dtype=np.float64) + k          # f64 → f32, as gs.nn.to_device
+            np.testing.assert_array_equal(np.asarray(f(a, b)), 2 * a + 1)
+        assert len(f.graphs) == 1
+
+
+@pytest.mark.parametrize("dev", GPUS)
+def test_pipeline_per_batch_as_torchvision_on_a_batch_tensor(dev):
+    """per_batch=True: the same sub-policy, crop and mirror for every image, AutoAugment before the crop."""
+    rng = np.random.default_rng(1)
+    with gs.device(dev):
+        data = gs.nn.to_device(rng.random((30, 3, 16, 16), dtype=np.float32))
+        pipe = AUG.Pipeline(10, gs.Generator(3), size=(16, 16), per_batch=True, prob=0.0)
+        idx = rng.integers(0, 30, 8)
+        p, f, y = pipe.draw(idx, rng.integers(0, 10, 30)[idx])
+        assert (p[1:4] == p[1:4, :1]).all()
+        aa = f[:16 * 8].reshape(2, 8, 8)
+        assert (aa == aa[:, :1]).all()
+        x = np.asarray(pipe.apply(data, p, f))
+        # reference: the same operations on each image, in torchvision's order
+        g = np.asarray(data)[idx]
+        ref = g
+        fd = gs.nn.to_device(f)
+        for stage in range(2):
+            ref = np.asarray(AUG._aa_stage(gs.nn.to_device(ref), fd, stage * 8 * 8))
+        dy, dx, fl = p[1:4, 0]
+        padded = np.pad(ref, ((0, 0), (0, 0), (4, 4), (4, 4)), "reflect")[:, :, dy:dy + 16, dx:dx + 16]
+        np.testing.assert_allclose(x, padded[..., ::-1] if fl else padded, rtol=1e-6, atol=1e-6)

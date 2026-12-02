@@ -113,10 +113,7 @@ pub fn run(kernel: &Kernel, n: usize, args: &[Arg], outs: &mut [&mut [u8]]) -> R
             Flow::Return(v) => v,
             _ if kernel.outputs.is_empty() => vec![], // explicit mode: no return required
             _ => {
-                return Err(format!(
-                    "kernel '{}' ended without a return",
-                    kernel.name
-                ));
+                return Err(format!("kernel '{}' ended without a return", kernel.name));
             }
         };
         for ((v, o), t) in values.into_iter().zip(outs.iter_mut()).zip(&kernel.outputs) {
@@ -427,10 +424,7 @@ fn run_groups(
                         Ok(Flow::Return(v)) => v,
                         Ok(_) if kernel.outputs.is_empty() || c > 1 => vec![],
                         Ok(_) => {
-                            group.fail(format!(
-                                "kernel '{}' ended without a return",
-                                kernel.name
-                            ));
+                            group.fail(format!("kernel '{}' ended without a return", kernel.name));
                             return;
                         }
                         Err(e) => {
@@ -1115,8 +1109,12 @@ pub fn load(ty: Scalar, b: &[u8]) -> Const {
         Scalar::F64 => Const::F64(f64::from_ne_bytes(b[..8].try_into().unwrap())),
         Scalar::I64 => Const::I64(i64::from_ne_bytes(b[..8].try_into().unwrap())),
         Scalar::U64 => Const::U64(u64::from_ne_bytes(b[..8].try_into().unwrap())),
-        Scalar::F16 => Const::F32(crate::f16_to_f32(u16::from_ne_bytes(b[..2].try_into().unwrap()))),
-        Scalar::BF16 => Const::F32(crate::bf16_to_f32(u16::from_ne_bytes(b[..2].try_into().unwrap()))),
+        Scalar::F16 => Const::F32(crate::f16_to_f32(u16::from_ne_bytes(
+            b[..2].try_into().unwrap(),
+        ))),
+        Scalar::BF16 => Const::F32(crate::bf16_to_f32(u16::from_ne_bytes(
+            b[..2].try_into().unwrap(),
+        ))),
     }
 }
 
@@ -1181,6 +1179,8 @@ mod tests {
             group: None,
             cells: 1,
             native_wgsl: None,
+            native_msl: None,
+            native_writes: Vec::new(),
             locals: vec![
                 Local {
                     name: "acc".into(),
@@ -1281,6 +1281,8 @@ mod tests {
                 group: None,
                 cells: 1,
                 native_wgsl: None,
+                native_msl: None,
+                native_writes: Vec::new(),
                 locals: vec![
                     Local {
                         name: "n".into(),

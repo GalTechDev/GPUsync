@@ -66,6 +66,7 @@ assert np.array_equal(np.asarray(top5)[:, 0], np.asarray(pred))
 | `gs.scatter_add(y, axis, index, src)`, `gs.scatter(...)` | a copy of `y` with `src` added (atomically) / written at the indices |
 | `gs.one_hot(labels, n)` | (…, n) array of 0 and 1 |
 | `gs.broadcast_to(y, shape)`, `gs.where`, `gs.norm` | |
+| `gs.empty(shape, dtype=gs.f32)` | an array on the device, not filled: the destination of a kernel's [`native_writes=`](kernels.md#results-of-other-shapes-native_writes) |
 
 ```python
 img = scale(np.random.rand(4, 3, 32, 32).astype(np.float32), 1.0)

@@ -178,7 +178,8 @@ pub(crate) fn helpers(k: &Kernel) -> BTreeSet<Helper> {
                 set.insert(Helper::PowF32);
             }
         }
-        if let ExprKind::Call(Intrinsic::RandU32 | Intrinsic::Rand | Intrinsic::RandN, _) = &e.kind {
+        if let ExprKind::Call(Intrinsic::RandU32 | Intrinsic::Rand | Intrinsic::RandN, _) = &e.kind
+        {
             set.insert(Helper::Philox);
         }
         if let ExprKind::Call(f @ (Intrinsic::Erf | Intrinsic::Log1p | Intrinsic::Expm1), args) =
@@ -202,7 +203,9 @@ pub(crate) fn atomics(k: &Kernel) -> Vec<(u8, Scalar)> {
         for s in b {
             match s {
                 // Only add / min / max need helpers (float compare-and-swap loops)
-                Stmt::Atomic { op, param, .. } if matches!(op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max) => {
+                Stmt::Atomic { op, param, .. }
+                    if matches!(op, AtomicOp::Add | AtomicOp::Min | AtomicOp::Max) =>
+                {
                     let a = (*op as u8, k.params[*param].ty);
                     if !out.contains(&a) {
                         out.push(a);
@@ -287,6 +290,8 @@ mod tests {
             group: None,
             cells: 1,
             native_wgsl: None,
+            native_msl: None,
+            native_writes: Vec::new(),
             locals: vec![
                 Local {
                     name: "acc".into(),

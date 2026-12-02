@@ -8,20 +8,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use gpusync_core::{
-    Compiled, CoreError, Device, DeviceArray, Input, Mode, Storage, TransferLimits, compile, launch,
-    parse, set_transfer_limits, source, transfer_limits,
+    Compiled, CoreError, Device, DeviceArray, Input, Mode, Storage, TransferLimits, compile,
+    launch, parse, set_transfer_limits, source, transfer_limits,
 };
 use gpusync_ir::{Const, Grid, Kernel, ParamKind, Scalar};
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::{create_exception, types::PyList};
 
-create_exception!(
-    gpusync,
-    GpusyncError,
-    PyException,
-    "Base error of GPUsync."
-);
+create_exception!(gpusync, GpusyncError, PyException, "Base error of GPUsync.");
 create_exception!(
     gpusync,
     KernelSyntaxError,
@@ -193,16 +188,18 @@ impl KernelIR {
         let mut consts = Vec::with_capacity(scalars.len());
         for (v, p) in scalars.iter().zip(&scalar_params) {
             consts.push(match p.ty {
-                Scalar::F32 | Scalar::F64 | Scalar::F16 | Scalar::BF16 => Const::F64(v.extract::<f64>().map_err(|_| {
-                    TypeMismatch::new_err(format!(
-                        "parameter '{}': number expected, got {}",
-                        p.name,
-                        v.get_type()
-                            .name()
-                            .map(|n| n.to_string())
-                            .unwrap_or_default()
-                    ))
-                })?),
+                Scalar::F32 | Scalar::F64 | Scalar::F16 | Scalar::BF16 => {
+                    Const::F64(v.extract::<f64>().map_err(|_| {
+                        TypeMismatch::new_err(format!(
+                            "parameter '{}': number expected, got {}",
+                            p.name,
+                            v.get_type()
+                                .name()
+                                .map(|n| n.to_string())
+                                .unwrap_or_default()
+                        ))
+                    })?)
+                }
                 Scalar::I32 | Scalar::U32 | Scalar::I64 | Scalar::U64 => {
                     let i: i128 = v.extract().map_err(|_| {
                         TypeMismatch::new_err(format!(
@@ -430,6 +427,90 @@ fn end_batch(py: Python<'_>, device_id: &str) -> PyResult<()> {
         .map_err(to_py)
 }
 
+/// Graph captured by `begin_capture` / `end_capture` (`gs.compile`).
+#[pyclass(name = "Graph", module = "gpusync._core", frozen)]
+pub struct GraphPy {
+    graph: gpusync_core::Graph,
+}
+
+#[pymethods]
+impl GraphPy {
+    /// Copies each `src` into its `dst` (captured inputs), then replays the graph in one submission.
+    fn replay(
+        &self,
+        py: Python<'_>,
+        copies: Vec<(PyRef<'_, DeviceArrayPy>, PyRef<'_, DeviceArrayPy>)>,
+    ) -> PyResult<()> {
+        let pairs: Vec<(&DeviceArray, &DeviceArray)> =
+            copies.iter().map(|(s, d)| (&s.array, &d.array)).collect();
+        py.detach(|| self.graph.replay(&pairs)).map_err(to_py)
+    }
+
+    #[getter]
+    fn dispatches(&self) -> usize {
+        self.graph.dispatches()
+    }
+
+    #[getter]
+    fn copies(&self) -> usize {
+        self.graph.copies()
+    }
+
+    /// Dependency levels of the launches: launches of one level are independent of each other.
+    #[getter]
+    fn levels(&self) -> usize {
+        self.graph.levels()
+    }
+
+    #[getter]
+    fn host_reads(&self) -> usize {
+        self.graph.host_reads()
+    }
+
+    #[getter]
+    fn owned_bytes(&self) -> u64 {
+        self.graph.owned_bytes()
+    }
+}
+
+/// Starts recording a graph on `device_id` (wgpu).
+#[pyfunction]
+fn begin_capture(py: Python<'_>, device_id: &str) -> PyResult<()> {
+    py.detach(|| Device::open(device_id)?.begin_capture())
+        .map_err(to_py)
+}
+
+/// Ends the capture on `device_id` and returns the graph.
+#[pyfunction]
+fn end_capture(py: Python<'_>, device_id: &str) -> PyResult<GraphPy> {
+    py.detach(|| Device::open(device_id)?.end_capture())
+        .map(|graph| GraphPy { graph })
+        .map_err(to_py)
+}
+
+/// An array of `n` elements of type `dtype` on `device_id`, contents undefined (`gs.empty`).
+#[pyfunction]
+fn empty(py: Python<'_>, device_id: &str, dtype: &str, n: usize) -> PyResult<DeviceArrayPy> {
+    let ty = Scalar::parse(dtype)
+        .ok_or_else(|| TypeMismatch::new_err(format!("unknown type {dtype}")))?;
+    let array = py
+        .detach(|| gpusync_core::empty(&Device::open(device_id)?, ty, n))
+        .map_err(to_py)?;
+    Ok(DeviceArrayPy {
+        array,
+        keepalive: Mutex::new(Vec::new()),
+        owner: None,
+    })
+}
+
+/// Writes `nbytes` bytes at host address `ptr` into the resident array `dst`, in order with the queued work.
+#[pyfunction]
+fn write(py: Python<'_>, dst: PyRef<'_, DeviceArrayPy>, ptr: usize, nbytes: usize) -> PyResult<()> {
+    let array = &dst.array;
+    py.detach(|| unsafe { gpusync_core::write(array, ptr as *const u8, nbytes) })
+        .map_err(to_py)
+}
+
 /// Waits for all work submitted on `device_id` (without copying data back to RAM).
 #[pyfunction]
 fn sync(py: Python<'_>, device_id: &str) -> PyResult<()> {
@@ -452,6 +533,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(begin_batch, m)?)?;
     m.add_function(wrap_pyfunction!(end_batch, m)?)?;
     m.add_function(wrap_pyfunction!(sync, m)?)?;
+    m.add_function(wrap_pyfunction!(empty, m)?)?;
+    m.add_function(wrap_pyfunction!(write, m)?)?;
+    m.add_class::<GraphPy>()?;
+    m.add_function(wrap_pyfunction!(begin_capture, m)?)?;
+    m.add_function(wrap_pyfunction!(end_capture, m)?)?;
     m.add_function(wrap_pyfunction!(get_transfer_limits, m)?)?;
     m.add_function(wrap_pyfunction!(set_transfer_limits_py, m)?)?;
     Ok(())

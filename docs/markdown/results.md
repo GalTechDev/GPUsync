@@ -188,3 +188,43 @@ assert np.asarray(y)[0] == 20.0
 - `gs.sync(device)` waits for everything submitted to a device. In a long loop that never reads its results, call
   it now and then (every few iterations): otherwise pending work, and the buffers it holds, pile up in GPU
   memory.
+
+## Capture once, replay: `gs.compile`
+
+A training step launches thousands of kernels, and each launch costs tens of microseconds of Python and Rust.
+`gs.compile(fn)` runs `fn` normally on its first call while the device records every launch and copy; later
+calls with the same input shapes skip the Python code entirely: the new inputs are copied into the captured
+ones, and the recorded commands are replayed in one submission (consecutive launches share a compute pass).
+
+```python
+@gs.compile
+def step(x, w):                                # e.g. forward, loss and backward of a network
+    return gs.matmul(x, w) * 2.0
+
+w = gs.nn.to_device(np.ones((8, 4), np.float32))
+y = step(gs.nn.to_device(np.ones((2, 8), np.float32)), w)          # capture (runs normally)
+y = step(gs.nn.to_device(np.full((2, 8), 3.0, np.float32)), w)     # replay, without running the Python
+assert np.asarray(y)[0, 0] == 48.0
+```
+
+On a training step of 6,000 kernels, a replay costs about 10 ms of CPU.
+
+- Results are bit-for-bit those of the normal run.
+- Only array arguments change between calls. Python scalars, closure arrays and module attributes are read at
+  capture time, so pass what changes as arrays (weights replaced by the optimizer, dropout masks, random
+  draws). A NumPy argument is written straight into the graph's input on a replay (no kernel, no buffer of its
+  own): the cheapest way to pass a learning rate, a random counter or augmentation draws. Python branches are frozen too: a value read back from the device during the capture
+  (`float(x)`, `x.numpy()`) is counted in `graph.host_reads` and triggers a warning (`strict=True`: an error).
+- The same output arrays are returned at each call, rewritten by the replay: copy one to keep it.
+- A new shape, dtype or scalar argument captures a new graph (`step.graphs`, `step.reset()`).
+- The graph keeps the device memory of its intermediate results; buffers it uses are never handed to other
+  arrays while it lives.
+- `gs.compile(fn, fuse=True)`: chains of element-wise operations with an f32 result become single kernels. The
+  first call runs `fn` twice: a normal run records which results have a single element-wise use, then the capture
+  fuses only those (nothing is computed twice). Results may differ from the normal run in the last bits (a·b + c
+  can become a fused multiply-add).
+- On Metal, the replay is concurrent: the launches are sorted by dependency level (from the buffers each one reads
+  and writes) and encoded in a Metal compute encoder in concurrent mode, with a memory barrier between levels only.
+  Independent small kernels then overlap (200 of them: 5 times faster); a chain of dependent kernels runs as
+  before. `GPUSYNC_NATIVE_REPLAY=0` replays serially through wgpu. `graph.levels` gives the number of levels.
+- Metal, Vulkan and DX12 only.

@@ -56,7 +56,8 @@ inline ushort gs_pack_f16(float v) {
 
 /// Philox4x32-10 and the random functions built on it (same algorithm as `gpusync_ir::philox4x32`).
 /// `GS_MULHI`, `GS_LOGF`, `GS_COSF`, `GS_SQRTF`: functions of the dialect.
-const PHILOX_HELPERS: &str = "inline void gs_philox(uint k0, uint k1, uint c0, uint c1, uint c2, uint c3, uint* o) {
+const PHILOX_HELPERS: &str =
+    "inline void gs_philox(uint k0, uint k1, uint c0, uint c1, uint c2, uint c3, uint* o) {
     for (int r = 0; r < 10; r++) {
         uint h0 = GS_MULHI(0xD2511F53u, c0), l0 = 0xD2511F53u * c0;
         uint h1 = GS_MULHI(0xCD9E8D57u, c2), l1 = 0xCD9E8D57u * c2;
@@ -78,7 +79,8 @@ inline float gs_randn(uint k0, uint k1, uint c0, uint c1, uint c2, uint c3) {
     return GS_SQRTF(-2.0f * GS_LOGF(u1)) * GS_COSF(6.2831855f * u2);
 }";
 
-const HALF_HELPERS_BF16: &str = "inline float gs_unpack_bf16(uint h) { return GS_AS_FLOAT(h << 16); }
+const HALF_HELPERS_BF16: &str =
+    "inline float gs_unpack_bf16(uint h) { return GS_AS_FLOAT(h << 16); }
 inline ushort gs_pack_bf16(float v) {
     uint x = GS_AS_UINT(v);
     if ((x & 0x7fffffffu) > 0x7f800000u) return (ushort)((x >> 16) | 0x40u);
@@ -268,8 +270,12 @@ impl Gen<'_> {
                         let width = if t.is_int64() { 64 } else { 32 };
                         let x = &a[0];
                         let body = match (f, self.cuda, t.is_int64()) {
-                            (Intrinsic::PopCount, true, false) => format!("__popc((unsigned int)({x}))"),
-                            (Intrinsic::PopCount, true, true) => format!("__popcll((unsigned long long)({x}))"),
+                            (Intrinsic::PopCount, true, false) => {
+                                format!("__popc((unsigned int)({x}))")
+                            }
+                            (Intrinsic::PopCount, true, true) => {
+                                format!("__popcll((unsigned long long)({x}))")
+                            }
                             (Intrinsic::Clz, true, false) => format!("__clz((int)({x}))"),
                             (Intrinsic::Clz, true, true) => format!("__clzll((long long)({x}))"),
                             (Intrinsic::Ctz, true, false) => {
@@ -549,7 +555,14 @@ impl Gen<'_> {
                     self.out.line(format!("{r} = ({})0;", c_type(ty)));
                 }
                 self.out.line(format!("if ({ok}) {{"));
-                let cu = ["atomicAdd", "atomicMin", "atomicMax", "", "atomicOr", "atomicAnd"][*op as usize];
+                let cu = [
+                    "atomicAdd",
+                    "atomicMin",
+                    "atomicMax",
+                    "",
+                    "atomicOr",
+                    "atomicAnd",
+                ][*op as usize];
                 let call = match ty {
                     _ if *op == AtomicOp::Write => format!("{p}[gs_ai] = {v};"),
                     // CUDA: native atomic float addition; min and max emulated.

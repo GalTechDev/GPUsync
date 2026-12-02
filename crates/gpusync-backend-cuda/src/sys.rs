@@ -134,8 +134,7 @@ pub fn driver() -> Result<&'static Driver, BackendError> {
             .iter()
             .find_map(|n| unsafe { Library::new(n) }.ok())
             .ok_or_else(|| "NVIDIA driver not found (nvcuda / libcuda)".to_string())?;
-        let d =
-            unsafe { Driver::load(lib) }.map_err(|e| format!("CUDA driver too old: {e}"))?;
+        let d = unsafe { Driver::load(lib) }.map_err(|e| format!("CUDA driver too old: {e}"))?;
         let r = unsafe { (d.cuInit)(0) };
         if r != 0 {
             return Err(d.check(r, "initialization").unwrap_err().0);

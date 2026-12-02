@@ -74,6 +74,8 @@ assert 0.0 <= top1 <= top5 <= 1.0
 - `clip_grad_norm(params, max)`, `global_norm(arrays)`: the norm is reduced on the GPU, never read back unless asked.
 - `EMA(model, decay)`: `update()` after each step, `with ema.applied():` to evaluate with the averages.
 - `cosine(step, total, base, warmup, min_lr)`.
+- `gs.compile(fn)` on forward + loss + backward (weights and masks as arguments, the optimizer outside) replays
+  the step without its Python cost: see [Results](results.md#capture-once-replay-gs-compile).
 - `save_checkpoint(path, step=, model=, ema=, optimizer=, generators=, extra=)` / `load_checkpoint(...)`: everything
   to resume a training — resuming gives bit-for-bit the same weights as an uninterrupted run.
 
@@ -87,3 +89,22 @@ On batches (N, C, H, W) in [0, 1], every draw from a `gs.Generator`:
   same distribution as torchvision, not bit for bit;
 - `mixup_cutmix(x, labels, classes, gen, mixup_alpha=0.8, cutmix_alpha=1.0, switch_prob=0.5, label_smoothing=0)`:
   timm's batch mode, soft targets for `cross_entropy`.
+- `Pipeline(classes, gen, mix_gen, size=(H, W), mean=…, std=…)`: the three above in a captured training step.
+  `draw(idx, labels[idx])` makes every random choice on the host (two small arrays and the soft targets),
+  `apply(images, p, f)` runs a fixed sequence of kernels on the device (gather of `images[idx]`, crop and mirror,
+  both AutoAugment stages, MixUp / CutMix, normalization). Inside `gs.compile`, pass `p` and `f` as arguments:
+  each replay augments with new draws. Same draws, same images as the three functions with the same generators.
+  `per_batch=True`: one crop, mirror and AutoAugment sub-policy for the whole batch, AutoAugment first, as
+  torchvision.transforms.v2 applied to a batch tensor.
+
+```python
+pipe = aug.Pipeline(10, gs.Generator(1), gs.Generator(2), size=(32, 32))
+dataset = gs.nn.to_device(images)                              # the training set, kept on the device
+if gs.default_device().backend in ("metal", "vulkan", "dx12"):
+    batch = gs.compile(lambda p, f: pipe.apply(dataset, p, f))
+    for _ in range(3):
+        idx = np.random.default_rng().integers(0, len(images), 16)
+        p, f, target = pipe.draw(idx, labels[idx])             # host: draws and soft targets
+        x = batch(p, f)                                        # device: replay with these draws
+    assert x.shape == (16, 3, 32, 32) and target.shape == (16, 10)
+```

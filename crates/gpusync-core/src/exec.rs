@@ -523,10 +523,11 @@ pub unsafe fn launch(
         dev.finish()?;
         host_backed_io = false;
     }
-    // Results: the outputs (n cells each), then the gs.Out arrays of the explicit mode.
+    // Results: the outputs (n cells each), then the arrays written whole (gs.Out of the explicit mode,
+    // native_writes), in parameter order.
     let mut shapes: Vec<(Scalar, usize)> = k.outputs.iter().map(|t| (*t, n)).collect();
     for (pos, (i, p)) in k.array_params().enumerate() {
-        if k.writable().contains(&i) {
+        if k.writes(i) {
             shapes.push((p.ty, ins[pos].bytes() / p.ty.size()));
         }
     }
@@ -545,6 +546,52 @@ pub unsafe fn launch(
         .collect())
 }
 
+/// An array of `len` elements of `dtype` on `dev`, contents undefined (`gs.empty`): resident on a wgpu device
+/// (taken from the graph's memory during a capture), zeros in host memory elsewhere. Meant to be written whole
+/// by a kernel (`native_writes`).
+pub fn empty(dev: &Device, dtype: Scalar, len: usize) -> R<DeviceArray> {
+    let bytes = len * dtype.size();
+    let (storage, mode) = match dev {
+        Device::Wg(d) if bytes > 0 => (
+            Storage::Wg(d.alloc(bytes).map_err(dev_err)?),
+            Mode::Resident,
+        ),
+        _ => (Storage::HostOwned(vec![0u8; bytes]), Mode::Cpu),
+    };
+    Ok(DeviceArray {
+        device: dev.clone(),
+        storage,
+        dtype,
+        len,
+        mode,
+        host_backed_io: AtomicBool::new(false),
+        read_in_place: AtomicBool::new(false),
+    })
+}
+
+/// Writes `bytes` bytes from host memory into the device array `a` (resident on a wgpu device), in order with the
+/// work already queued: the new inputs of a replayed graph (`gs.compile`), without a kernel or a buffer of their own.
+///
+/// # Safety
+/// `src` must point to `bytes` readable bytes; they are copied before the return.
+pub unsafe fn write(a: &DeviceArray, src: *const u8, bytes: usize) -> R<()> {
+    if bytes > a.bytes() {
+        return Err(CoreError::Shape(format!(
+            "write: {bytes} bytes into an array of {}",
+            a.bytes()
+        )));
+    }
+    match (&a.device, a.storage.resolved()) {
+        (Device::Wg(d), Storage::Wg(b)) => unsafe {
+            d.upload(b, 0, src, bytes, transfer_limits().chunk_bytes)
+                .map_err(dev_err)
+        },
+        _ => Err(CoreError::Unsupported(
+            "write: an array kept on a wgpu device (resident) only".into(),
+        )),
+    }
+}
+
 fn host_ptr(i: &In) -> *mut u8 {
     match i {
         In::Host(p, _) => *p as *mut u8,
@@ -556,7 +603,7 @@ fn host_ptr(i: &In) -> *mut u8 {
 fn writable_host(k: &Kernel, ins: &[In]) -> Vec<Storage> {
     k.array_params()
         .zip(ins)
-        .filter(|((i, _), _)| k.writable().contains(i))
+        .filter(|((i, _), _)| k.writes(*i))
         .map(|(_, input)| match input {
             In::Host(p, _) => Storage::Host { ptr: *p as *mut u8 },
             In::Dev(_) => unreachable!("gs.Out: always in host memory"),
@@ -621,12 +668,23 @@ fn wg_buf(s: &Storage) -> Option<&WgBuffer> {
     }
 }
 
+/// wgpu buffer of a Resident result (captured graph input, `gs.compile`), or with `src` also of a Direct
+/// result in a single chunk (a new input copied on the GPU into the captured one).
+pub(crate) fn graph_buf(a: &DeviceArray, src: bool) -> Option<&WgBuffer> {
+    match a.storage.resolved() {
+        Storage::Wg(b) => Some(b),
+        Storage::WgDirect { bufs, .. } if src => bufs.first().filter(|b| b.bytes >= a.bytes()),
+        _ => None,
+    }
+}
+
 /// gs.Out at position `i` that can be written in place: a Resident wgpu result, not passed as another parameter.
 fn in_place_wg(a: &DeviceArray, ins: &[In], i: usize) -> bool {
     matches!(a.storage.resolved(), Storage::Wg(_))
-        && ins.iter().enumerate().all(|(j, x)| {
-            j == i || !matches!(x, In::Dev(b) if std::ptr::eq(owner(b), owner(a)))
-        })
+        && ins
+            .iter()
+            .enumerate()
+            .all(|(j, x)| j == i || !matches!(x, In::Dev(b) if std::ptr::eq(owner(b), owner(a))))
 }
 
 /// The result that owns the memory of `a` (itself, or the target of its alias).
@@ -822,9 +880,7 @@ unsafe fn run_cpu(
         .iter()
         .map(|i| match i {
             In::Host(p, b) => Ok(unsafe { std::slice::from_raw_parts(*p, *b) }),
-            In::Dev(_) => Err(CoreError::Device(
-                "cpu:0: input left on a device".into(),
-            )),
+            In::Dev(_) => Err(CoreError::Device("cpu:0: input left on a device".into())),
         })
         .collect::<R<_>>()?;
     let mut sl = slices.into_iter();
@@ -1432,7 +1488,7 @@ impl Rows {
             row0,
             inrow,
             obase,
-            writable,
+            ..
         } = &k.grid
         else {
             unreachable!()
@@ -1461,7 +1517,7 @@ impl Rows {
                 .collect(),
             out_row: out_elems.iter().map(|e| rest * e).collect(),
             chunked: is_chunked,
-            writable: arrays.iter().map(|(i, _)| writable.contains(i)).collect(),
+            writable: arrays.iter().map(|(i, _)| k.writes(*i)).collect(),
             slots: [pos(*row0), pos(*inrow), pos(*obase)],
             names: arrays.into_iter().map(|(_, n)| n).collect(),
             granule: granule(k, rest),
@@ -1593,12 +1649,16 @@ impl Pacer {
         }
     }
 
-    /// Computes rows `[a, b)`; `step(first row, rows, wait for the end)`.
+    /// Computes rows `[a, b)`; `step(first row, rows, wait for the end)`. `drain` waits for the work already
+    /// queued on the device: a timed launch starts on an idle GPU, otherwise its time would include that
+    /// backlog and the throughput (kept for the next calls) would be underestimated, splitting every later
+    /// call into many small launches.
     fn run(
         &mut self,
         a: usize,
         b: usize,
         rest: usize,
+        drain: &dyn Fn() -> R<()>,
         step: &mut dyn FnMut(usize, usize, bool) -> R<()>,
     ) -> R<()> {
         let rest = rest.max(1);
@@ -1616,6 +1676,9 @@ impl Pacer {
             let g = self.granule.max(1);
             let len = (want.min(max_rows) / g * g).max(g).min(b - s);
             let timed = !self.calibrated && s + len < b;
+            if timed {
+                drain()?;
+            }
             let t0 = std::time::Instant::now();
             step(s, len, timed)?;
             if timed {
@@ -1707,23 +1770,29 @@ unsafe fn rows_cl_direct(
             .map(|(a, b)| a.as_ref().or(b.as_ref()).unwrap())
             .collect();
         let orefs: Vec<&ClBuffer> = obs.iter().collect();
-        pacer.run(r0, r0 + len, rows.rest, &mut |s, l, sync| {
-            let sc = rows.with(scalars, s, r0, (s - r0) * rows.rest);
-            let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
-            let e = Gpu::launch(
-                d,
-                ck,
-                &gargs(k, &refs, &sc, &orefs, cells as u32),
-                cells,
-                &[],
-            )
-            .map_err(dev_err)?;
-            if sync {
-                wait(&e).map_err(dev_err)?;
-            }
-            last = Some(e);
-            Ok(())
-        })?;
+        pacer.run(
+            r0,
+            r0 + len,
+            rows.rest,
+            &|| d.finish().map_err(dev_err),
+            &mut |s, l, sync| {
+                let sc = rows.with(scalars, s, r0, (s - r0) * rows.rest);
+                let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
+                let e = Gpu::launch(
+                    d,
+                    ck,
+                    &gargs(k, &refs, &sc, &orefs, cells as u32),
+                    cells,
+                    &[],
+                )
+                .map_err(dev_err)?;
+                if sync {
+                    wait(&e).map_err(dev_err)?;
+                }
+                last = Some(e);
+                Ok(())
+            },
+        )?;
         for (dst, ob) in out_bufs.iter_mut().zip(obs) {
             dst.push(ob);
         }
@@ -1845,19 +1914,25 @@ unsafe fn rows_q<G: Gpu>(
             .collect::<R<_>>()?;
         let orefs: Vec<&G::Buf> = obufs.iter().collect();
         let mut last: Option<G::Ev> = None;
-        pacer.run(0, rows.total, rows.rest, &mut |s, l, sync| {
-            let sc = rows.with(scalars, s, 0, s * rows.rest);
-            let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
-            let w: &[&G::Ev] = if last.is_none() { &waits } else { &[] };
-            let e = d
-                .launch(ck, &gargs(k, &refs, &sc, &orefs, cells as u32), cells, w)
-                .map_err(dev_err)?;
-            if sync {
-                G::wait(&e).map_err(dev_err)?;
-            }
-            last = Some(e);
-            Ok(())
-        })?;
+        pacer.run(
+            0,
+            rows.total,
+            rows.rest,
+            &|| d.finish().map_err(dev_err),
+            &mut |s, l, sync| {
+                let sc = rows.with(scalars, s, 0, s * rows.rest);
+                let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
+                let w: &[&G::Ev] = if last.is_none() { &waits } else { &[] };
+                let e = d
+                    .launch(ck, &gargs(k, &refs, &sc, &orefs, cells as u32), cells, w)
+                    .map_err(dev_err)?;
+                if sync {
+                    G::wait(&e).map_err(dev_err)?;
+                }
+                last = Some(e);
+                Ok(())
+            },
+        )?;
         drop(refs);
         drop(orefs);
         let done = Arc::new(last.unwrap());
@@ -1970,20 +2045,26 @@ unsafe fn rows_q<G: Gpu>(
             .collect::<R<_>>()?;
         let orefs: Vec<&G::Buf> = slots[cur].outs.iter().collect();
         let mut last: Option<G::Ev> = None;
-        pacer.run(r0, r0 + len, rows.rest, &mut |s, l, sync| {
-            let sc = rows.with(scalars, s, r0, (s - r0) * rows.rest);
-            let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
-            let w: &[&G::Ev] = if last.is_none() { &waits } else { &[] };
-            let e = d
-                .launch(ck, &gargs(k, &refs, &sc, &orefs, cells as u32), cells, w)
-                .map_err(dev_err)?;
-            d.flush().map_err(dev_err)?;
-            if sync {
-                G::wait(&e).map_err(dev_err)?;
-            }
-            last = Some(e);
-            Ok(())
-        })?;
+        pacer.run(
+            r0,
+            r0 + len,
+            rows.rest,
+            &|| d.finish().map_err(dev_err),
+            &mut |s, l, sync| {
+                let sc = rows.with(scalars, s, r0, (s - r0) * rows.rest);
+                let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
+                let w: &[&G::Ev] = if last.is_none() { &waits } else { &[] };
+                let e = d
+                    .launch(ck, &gargs(k, &refs, &sc, &orefs, cells as u32), cells, w)
+                    .map_err(dev_err)?;
+                d.flush().map_err(dev_err)?;
+                if sync {
+                    G::wait(&e).map_err(dev_err)?;
+                }
+                last = Some(e);
+                Ok(())
+            },
+        )?;
         drop(refs);
         drop(orefs);
         // During this computation, the previous block comes back to its destination.
@@ -2043,7 +2124,11 @@ unsafe fn rows_wg_direct(
     {
         return Ok(None);
     }
-    if too_small_for_direct(ins, rows.out_row.iter().map(|b| b * rows.total).sum(), limits) {
+    if too_small_for_direct(
+        ins,
+        rows.out_row.iter().map(|b| b * rows.total).sum(),
+        limits,
+    ) {
         return Ok(None);
     }
     let max_buf = max_buffer(d.info.max_buffer_bytes);
@@ -2122,18 +2207,24 @@ unsafe fn rows_wg_direct(
                 .map(|(a, b)| a.as_ref().or(b.as_ref()).unwrap())
                 .collect();
             let orefs: Vec<&WgBuffer> = obs.iter().collect();
-            pacer.run(r0, r0 + len, rows.rest, &mut |s, l, sync| {
-                let sc = rows.with(scalars, s, r0, (s - r0) * rows.rest);
-                let (mut w, f) = wg_params(k, &sc)?;
-                let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
-                w.push(cells as u32);
-                d.launch(wk, &refs, &orefs, &w, &f, cells)
-                    .map_err(dev_err)?;
-                if sync {
-                    d.finish().map_err(dev_err)?;
-                }
-                Ok(())
-            })?;
+            pacer.run(
+                r0,
+                r0 + len,
+                rows.rest,
+                &|| d.finish().map_err(dev_err),
+                &mut |s, l, sync| {
+                    let sc = rows.with(scalars, s, r0, (s - r0) * rows.rest);
+                    let (mut w, f) = wg_params(k, &sc)?;
+                    let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
+                    w.push(cells as u32);
+                    d.launch(wk, &refs, &orefs, &w, &f, cells)
+                        .map_err(dev_err)?;
+                    if sync {
+                        d.finish().map_err(dev_err)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         keep.extend(parts.into_iter().flatten());
         for (dst, ob) in out_bufs.iter_mut().zip(obs) {
@@ -2236,22 +2327,28 @@ unsafe fn rows_wg(
                       a: usize,
                       b: usize,
                       whole_out: bool| {
-        pacer.run(a, b, rows.rest, &mut |s, l, sync| {
-            let obase = if whole_out {
-                s * rows.rest
-            } else {
-                (s - r0) * rows.rest
-            };
-            let sc = rows.with(scalars, s, r0, obase);
-            let (mut w, f) = wg_params(k, &sc)?;
-            let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
-            w.push(cells as u32);
-            d.launch(wk, refs, orefs, &w, &f, cells).map_err(dev_err)?;
-            if sync {
-                d.finish().map_err(dev_err)?;
-            }
-            Ok(())
-        })
+        pacer.run(
+            a,
+            b,
+            rows.rest,
+            &|| d.finish().map_err(dev_err),
+            &mut |s, l, sync| {
+                let obase = if whole_out {
+                    s * rows.rest
+                } else {
+                    (s - r0) * rows.rest
+                };
+                let sc = rows.with(scalars, s, r0, obase);
+                let (mut w, f) = wg_params(k, &sc)?;
+                let cells = l * rows.rest / k.cells.max(1) as usize; // threads (cells / cells per thread)
+                w.push(cells as u32);
+                d.launch(wk, refs, orefs, &w, &f, cells).map_err(dev_err)?;
+                if sync {
+                    d.finish().map_err(dev_err)?;
+                }
+                Ok(())
+            },
+        )
     };
 
     if fits {

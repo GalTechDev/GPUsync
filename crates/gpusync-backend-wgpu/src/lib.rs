@@ -11,7 +11,9 @@
 mod exec;
 mod window;
 
-pub use exec::{FluxIn, WgBuffer, WgDevice, WgKernel};
+#[cfg(target_vendor = "apple")]
+mod native;
+pub use exec::{FluxIn, WgBuffer, WgDevice, WgGraph, WgKernel, is_msl};
 pub use window::{WgWindow, WindowEvent};
 
 use std::sync::OnceLock;
@@ -126,7 +128,8 @@ fn candidate(i: usize, a: &wgpu::Adapter) -> Option<Candidate> {
         // them off.
         // Metal only: the built-in kernels assume 32-thread simdgroups.
         matrix_units: info.backend == wgpu::Backend::Metal
-            && a.features().contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+            && a.features()
+                .contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
             && std::env::var("GPUSYNC_MATRIX_UNITS").map_or(true, |v| v != "0"),
         max_buffer_bytes: a
             .limits()

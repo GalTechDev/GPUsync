@@ -120,7 +120,7 @@ m = np.arange(<span class="tk-num">12</span>, dtype=np.float32).reshape(<span cl
 series = np.random.rand(<span class="tk-num">100</span>, <span class="tk-num">365</span>).astype(np.float32)
 mean, std = stats(series)
 <span class="tk-kw">assert</span> np.allclose(std, series.std(axis=<span class="tk-num">1</span>), atol=<span class="tk-num">1e-5</span>)</code></pre></div>
-<p>All outputs have the same shape.</p>
+<p>All outputs have the same shape. A native kernel can write results of other shapes into arrays passed to it: see <a href="#results-of-other-shapes-native_writes"><code>native_writes=</code></a>.</p>
 <h3 id="local-arrays"><a class="anchor" href="#local-arrays" aria-hidden="true">#</a>Local arrays</h3>
 <p><code>gs.local(type, size)</code> creates an array private to each cell, zero-filled, of constant size:</p>
 <div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code><span class="tk-dec">@gs.kernel</span>
@@ -227,8 +227,54 @@ y = <span class="tk-gs">gs.conv2d</span>(x, w, stride=<span class="tk-num">2</sp
 <p>This does not hold with <code>math.*</code> (which does not accept arrays), nor for indexed kernels: <code>gs.index()</code> has no meaning outside the GPU.</p>
 <h2 id="compilation"><a class="anchor" href="#compilation" aria-hidden="true">#</a>Compilation</h2>
 <p>A kernel is translated once when it is decorated (type checking, internal representation), then compiled for a device on the first call that runs it there. Later calls reuse the compiled code. <code>kernel.source(target)</code> shows the generated code (<code>"cuda"</code>, <code>"opencl"</code>, <code>"wgsl"</code> or <code>"ir"</code>):</p>
-<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code>print(blend.source(<span class="tk-str">"opencl"</span>))</code></pre></div><nav class="pager"><a href="installation.html"><span class="dir">← Previous</span><span class="name">Installation</span></a><a class="next" href="results.html"><span class="dir">Next →</span><span class="name">Results and data</span></a></nav></article>
-<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#element-wise">Element-wise</a><a href="#indexed">Indexed</a><a href="#types">Types</a><a href="#what-you-can-write-in-a-kernel">What you can write in a kernel</a><a href="#random-numbers">Random numbers</a><a href="#matrix-product-gs-matmul">Matrix product: <code>gs.matmul</code></a><a href="#the-python-function-stays-usable">The Python function stays usable</a><a href="#compilation">Compilation</a></aside>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code>print(blend.source(<span class="tk-str">"opencl"</span>))</code></pre></div>
+<h2 id="native-metal-kernels-native-msl"><a class="anchor" href="#native-metal-kernels-native-msl" aria-hidden="true">#</a>Native Metal kernels: <code>native_msl=</code></h2>
+<p>On Metal, a kernel can carry a hand-written Metal Shading Language version that replaces the generated code; the Python body stays the definition everywhere else (Vulkan, DX12, OpenCL, CUDA, <code>cpu:0</code>). The MSL source is compiled by Metal as is (no translation, no bounds checks added), and runs like any kernel: <code>gs.batch</code>, <code>gs.compile</code>, zero-copy inputs.</p>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code>SCALE_MSL = <span class="tk-str">"""#include &lt;metal_stdlib&gt;
+using namespace metal;
+kernel void gs_main(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                    device const uint* P [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i &lt; P[0]) { out[i] = x[i] * 3.0f; }
+}
+"""</span>
+
+<span class="tk-dec">@gs.kernel</span>(native_msl=SCALE_MSL)
+<span class="tk-kw">def</span> triple(x: <span class="tk-gs">gs.f32</span>[:]) -&gt; <span class="tk-gs">gs.f32</span>[:]:
+    <span class="tk-kw">return</span> x * <span class="tk-num">3.0</span>
+
+<span class="tk-kw">assert</span> np.asarray(triple(np.ones(<span class="tk-num">10</span>, np.float32)))[<span class="tk-num">0</span>] == <span class="tk-num">3.0</span></code></pre></div>
+<ul><li>The source starts with <code>#include &lt;metal_stdlib&gt;</code>; the entry point is <code>gs_main</code> (<code>main</code> is reserved in MSL).</li><li>Buffers are <code>[[buffer(i)]]</code> in order: the input arrays, the outputs, then <code>gs_params</code> (one 32-bit word per scalar argument, then the hidden sizes: <code>n</code> for an element-wise kernel), then the f64 scalars if any.</li><li>Threadgroups have <code>group=</code> threads (256 by default); the grid covers the output, as for the generated code (beyond 65,535 groups it is 2-D: group number <code>wid.x + wid.y * nwg.x</code>).</li><li>This gives access to what WGSL lacks: simdgroup matrices in half and bfloat, and Metal 4 tensor operations (<code>MetalPerformancePrimitives</code>, <code>mpp::tensor_ops::matmul2d</code>), which use the matrix accelerators of recent Apple GPUs.</li><li><code>gs.matmul</code> uses them on Metal: Metal 4 <code>matmul2d</code> when the device compiles it (macOS 26) and the operands have a unit stride on one axis (f32 and bf16 operands, f32 result, or bf16 × bf16 → bf16); otherwise a simdgroup-matrix MSL kernel. <code>GPUSYNC_MPP=0</code> skips <code>matmul2d</code>, <code>GPUSYNC_MSL=0</code> goes back to the WGSL kernel, <code>GPUSYNC_MATMUL_RELAXED=1</code> lets <code>matmul2d</code> trade precision for speed (f32 products lose bits).</li></ul>
+<h3 id="results-of-other-shapes-native-writes"><a class="anchor" href="#results-of-other-shapes-native-writes" aria-hidden="true">#</a>Results of other shapes: <code>native_writes=</code></h3>
+<p>All outputs of a kernel have the shape of its grid. Native code can also write, in place, array parameters named in <code>native_writes=</code>: the caller passes arrays kept on the device (<code>gs.empty(shape, dtype)</code> allocates one without filling it), and the call returns them after the outputs, with their own shapes. A fused kernel can so produce a large result and a small one together (a row of attention probabilities and its product with the values, a row of normalized values and the partial sums of a weight gradient) without a second pass over its inputs.</p>
+<div class="code"><div class="code-head"><span>Python</span><span class="badge badge-ok" title="Run by tests/test_docs.py">Verified</span><span class="spacer"></span><button class="copy" type="button">Copy</button></div><pre><code>ROWSUM_T_MSL = <span class="tk-str">"""#include &lt;metal_stdlib&gt;
+using namespace metal;
+// bindings: x, t (written), y (output), gs_params = [n, m, row0, inrow, obase, threads]
+kernel void gs_main(device const float* x [[buffer(0)]], device float* t [[buffer(1)]],
+                    device float* y [[buffer(2)]], device const uint* P [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+    if (i &gt;= P[5]) { return; }
+    const int n = int(P[0]), m = int(P[1]), r = int(i) + int(P[2]);
+    device const float* row = x + (r - int(P[3])) * m;
+    float s = 0.0f;
+    for (int j = 0; j &lt; m; j++) { s += row[j]; t[j * n + r] = row[j]; }
+    y[i + P[4]] = s;
+}
+"""</span>
+
+<span class="tk-dec">@gs.kernel</span>(group=<span class="tk-num">32</span>, native_msl=ROWSUM_T_MSL, native_writes=(<span class="tk-str">"t"</span>,))
+<span class="tk-kw">def</span> rowsum_t(x: <span class="tk-gs">gs.f32</span>[<span class="tk-str">"n"</span>, <span class="tk-str">"m"</span>], t: <span class="tk-gs">gs.f32</span>[<span class="tk-str">"m"</span>, <span class="tk-str">"n"</span>]) -&gt; <span class="tk-gs">gs.f32</span>[<span class="tk-str">"n"</span>]:
+    i = <span class="tk-gs">gs.index</span>()            <span class="tk-com"># the definition of the output; t is written by the native code only</span>
+    s = <span class="tk-num">0.0</span>
+    <span class="tk-kw">for</span> j <span class="tk-kw">in</span> range(x.shape[<span class="tk-num">1</span>]):
+        s += x[i, j]
+    <span class="tk-kw">return</span> s
+
+<span class="tk-kw">if</span> <span class="tk-gs">gs.default_device</span>().backend == <span class="tk-str">"metal"</span>:
+    x = np.random.rand(<span class="tk-num">64</span>, <span class="tk-num">5</span>).astype(np.float32)
+    y, t = rowsum_t(<span class="tk-gs">gs.nn</span>.to_device(x), <span class="tk-gs">gs.empty</span>((<span class="tk-num">5</span>, <span class="tk-num">64</span>)))
+    <span class="tk-kw">assert</span> t.shape == (<span class="tk-num">5</span>, <span class="tk-num">64</span>) <span class="tk-kw">and</span> np.allclose(t, x.T) <span class="tk-kw">and</span> np.allclose(y, x.sum(<span class="tk-num">1</span>), atol=<span class="tk-num">1e-5</span>)</code></pre></div>
+<ul><li>Only an indexed kernel (<code>gs.index()</code>, no <code>grid=</code>) with native code; elsewhere the call is refused, since the Python body cannot write these arrays. Their bindings take their place among the inputs, writable.</li><li>The array passed is written in place when no other argument shares its memory (otherwise a copy is written); the result shares that memory.</li><li>The native code indexes them whole: the engine may launch the grid in blocks of rows (<code>row0</code>), and the writes of each block go to their final place.</li><li>In <code>gs.compile</code>, <code>gs.empty</code> takes its memory from the graph like any intermediate result, and the concurrent replay orders the kernels that read the written arrays after the one that writes them.</li></ul><nav class="pager"><a href="installation.html"><span class="dir">← Previous</span><span class="name">Installation</span></a><a class="next" href="results.html"><span class="dir">Next →</span><span class="name">Results and data</span></a></nav></article>
+<aside class="toc" aria-label="On this page"><div class="toc-title">On this page</div><a href="#element-wise">Element-wise</a><a href="#indexed">Indexed</a><a href="#types">Types</a><a href="#what-you-can-write-in-a-kernel">What you can write in a kernel</a><a href="#random-numbers">Random numbers</a><a href="#matrix-product-gs-matmul">Matrix product: <code>gs.matmul</code></a><a href="#the-python-function-stays-usable">The Python function stays usable</a><a href="#compilation">Compilation</a><a href="#native-metal-kernels-native-msl">Native Metal kernels: <code>native_msl=</code></a></aside>
 </main>
 <footer class="footer"><span>GPUsync · GPU kernels in Python · CUDA, Metal, Vulkan, DX12, OpenCL</span><span>Generated from docs/markdown by tools/build_pages.py</span></footer>
 </div>

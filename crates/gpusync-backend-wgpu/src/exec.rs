@@ -3,8 +3,8 @@
 //! Binding layout (see gpusync-codegen): input arrays, output, then `gs_params`
 //! (scalars and `n`, one 32-bit word each). The grid is 2-D to go beyond 65,535 groups.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpusync_runtime::{BackendError, DeviceInfo};
@@ -37,6 +37,156 @@ pub struct WgDevice {
     /// error (never a silently wrong result, goal O2).
     failed: Mutex<HashMap<u64, String>>,
     any_failed: AtomicBool,
+    /// Recording of a graph (`gs.compile`), between `begin_capture` and `end_capture`.
+    capture: Mutex<Option<Capture>>,
+    /// Native Metal kernels (MSL compiled by Metal as is, `PASSTHROUGH_SHADERS`).
+    pub msl: bool,
+    /// Metal pipelines of the concurrent graph replay, by kernel code.
+    #[cfg(target_vendor = "apple")]
+    native_pipes: Mutex<crate::native::PipelineCache>,
+}
+
+/// Is `code` a Metal Shading Language module (native kernel) rather than WGSL?
+pub fn is_msl(code: &str) -> bool {
+    code.trim_start().starts_with("#include <metal_stdlib>")
+}
+
+/// Operation of a captured graph, replayed as is by `WgDevice::replay`.
+enum Op {
+    Dispatch {
+        pipeline: wgpu::ComputePipeline,
+        bind: wgpu::BindGroup,
+        groups: (u32, u32),
+        /// Bound buffers in binding order and whether the kernel writes each (dependency analysis).
+        bufs: Vec<(wgpu::Buffer, bool)>,
+        #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+        // read by the Metal replay only
+        kernel: KernelRef,
+    },
+    Copy {
+        src: wgpu::Buffer,
+        src_off: u64,
+        dst: wgpu::Buffer,
+        dst_off: u64,
+        len: u64,
+    },
+}
+
+/// A compiled kernel of the device's cache (never removed while the device lives).
+#[derive(Clone, Copy)]
+struct KernelRef(#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))] *const WgKernel);
+unsafe impl Send for KernelRef {}
+unsafe impl Sync for KernelRef {}
+
+/// What `begin_capture` records while the work still runs normally.
+#[derive(Default)]
+struct Capture {
+    ops: Vec<Op>,
+    /// Parameter buffers of the launches and host data written during the capture (constants).
+    keep: Vec<WgBuffer>,
+    /// Every buffer an operation reads or writes.
+    used: HashSet<wgpu::Buffer>,
+    /// Host reads during the capture: their values may have steered the Python code, which the
+    /// replay does not run again.
+    host_reads: usize,
+    /// Device copies of the zero-copy buffers read by the capture (see `snapshot`).
+    snapshots: HashMap<wgpu::Buffer, wgpu::Buffer>,
+}
+
+/// Commands captured once and replayed in a single submission (`gs.compile`). The buffers they use
+/// never go back to the shared pool while the graph lives: those freed during the capture belong to the
+/// graph, the others are pinned (dropped instead of reused when their array is released).
+pub struct WgGraph {
+    ops: Vec<Op>,
+    /// Concurrent Metal replay, built on the first replay (None: unavailable, serial wgpu replay).
+    #[cfg(target_vendor = "apple")]
+    native: OnceLock<Option<crate::native::NativePlan>>,
+    keep: Vec<WgBuffer>,
+    owned: Vec<wgpu::Buffer>,
+    pinned: Vec<wgpu::Buffer>,
+    pool: Arc<BufPool>,
+    pub host_reads: usize,
+}
+
+/// Dependency levels of the dispatches between copies (read after write, write after read or write on the same
+/// buffer): dispatches of one level are independent. Returns (level of each op, number of levels).
+#[allow(clippy::mutable_key_type)]
+fn dependency_levels(ops: &[Op]) -> (Vec<usize>, usize) {
+    let mut level = vec![0usize; ops.len()];
+    let mut last_w: HashMap<&wgpu::Buffer, usize> = HashMap::new();
+    let mut last_r: HashMap<&wgpu::Buffer, usize> = HashMap::new();
+    let mut base = 0usize; // copies are full barriers
+    let mut top = 0usize;
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::Copy { .. } => {
+                base = top + 1;
+                level[i] = base;
+                top = base;
+                base += 1;
+                last_w.clear();
+                last_r.clear();
+            }
+            Op::Dispatch { bufs, .. } => {
+                let mut l = base;
+                for (b, w) in bufs {
+                    if let Some(&x) = last_w.get(b) {
+                        l = l.max(x + 1);
+                    }
+                    if *w {
+                        if let Some(&x) = last_r.get(b) {
+                            l = l.max(x + 1);
+                        }
+                    }
+                }
+                level[i] = l;
+                top = top.max(l);
+                for (b, w) in bufs {
+                    if *w {
+                        last_w.insert(b, l);
+                        last_r.insert(b, l);
+                    } else {
+                        let e = last_r.entry(b).or_insert(l);
+                        *e = (*e).max(l);
+                    }
+                }
+            }
+        }
+    }
+    (level, if ops.is_empty() { 0 } else { top + 1 })
+}
+
+impl WgGraph {
+    /// Number of dependency levels of the dispatches (a lower bound of the barriers a concurrent replay needs).
+    pub fn levels(&self) -> usize {
+        dependency_levels(&self.ops).1
+    }
+
+    pub fn dispatches(&self) -> usize {
+        self.ops
+            .iter()
+            .filter(|o| matches!(o, Op::Dispatch { .. }))
+            .count()
+    }
+
+    pub fn copies(&self) -> usize {
+        self.ops.len() - self.dispatches()
+    }
+
+    /// Device memory owned by the graph (buffers freed during the capture, constants, parameters).
+    pub fn owned_bytes(&self) -> u64 {
+        self.owned.iter().map(|b| b.size()).sum::<u64>()
+            + self.keep.iter().map(|b| b.buf.size()).sum::<u64>()
+    }
+}
+
+impl Drop for WgGraph {
+    fn drop(&mut self) {
+        self.pool.unpin(&self.pinned);
+        for buf in self.owned.drain(..) {
+            self.pool.give(buf);
+        }
+    }
 }
 
 /// Command batch of the device, shared by every thread. Its lock covers submission:
@@ -68,6 +218,9 @@ impl BatchState {
 
 pub struct WgKernel {
     pipeline: wgpu::ComputePipeline,
+    /// Source (WGSL or MSL): the concurrent replay compiles its own Metal pipeline from it.
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    code: String,
     layout: wgpu::BindGroupLayout,
     n_inputs: usize,
     n_outputs: usize,
@@ -128,17 +281,25 @@ impl Drop for WgBuffer {
 /// Released buffers, reused by later calls: a fresh buffer is zero-filled by wgpu
 /// on first use (expensive on unified memory). wgpu's single queue orders
 /// submissions and tracks usage: a returned buffer can be reused right away. Size rounded up
-/// to a power of two up to 64 MiB, exact beyond; 2 GiB in all.
+/// to a power of two up to 64 MiB, exact beyond; 8 GiB in all (a training step of a few hundred MB per
+/// layer cycles through several GiB: beyond the cap, buffers are destroyed and later recreated, zero-filled).
 #[derive(Default)]
 struct BufPool {
     free: Mutex<(HashMap<u64, Vec<wgpu::Buffer>>, u64)>,
     /// During a batch (`true`), returned buffers wait for submission: recorded
     /// commands may still use them.
     deferred: Mutex<(bool, Vec<wgpu::Buffer>)>,
+    /// During a capture: buffers returned meanwhile (they will belong to the graph); reused by the later
+    /// passes of the capture, like `take_deferred`.
+    capturing: AtomicBool,
+    captured: Mutex<Vec<wgpu::Buffer>>,
+    /// Buffers used by live graphs (reference count): released instead of reused.
+    pinned: Mutex<HashMap<wgpu::Buffer, usize>>,
+    n_pinned: AtomicUsize,
 }
 
 const POOL_POW2_MAX: u64 = 64 << 20;
-const POOL_MAX_TOTAL: u64 = 2 << 30;
+const POOL_MAX_TOTAL: u64 = 8 << 30;
 const STAGING_MAX_PER_KEY: usize = 6;
 const FAST_UPLOAD_MAX: usize = 4 << 20;
 
@@ -162,6 +323,22 @@ impl BufPool {
     }
 
     fn give(&self, buf: wgpu::Buffer) {
+        if self.n_pinned.load(Ordering::Acquire) > 0
+            && self
+                .pinned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&buf)
+        {
+            return; // a graph still uses it: wgpu frees it with the graph's last reference
+        }
+        if self.capturing.load(Ordering::Acquire) {
+            let mut c = self.captured.lock().unwrap_or_else(|e| e.into_inner());
+            if self.capturing.load(Ordering::Acquire) {
+                c.push(buf);
+                return;
+            }
+        }
         {
             let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
             if d.0 {
@@ -191,7 +368,73 @@ impl BufPool {
         g.1 -= size;
         Some(b)
     }
+
+    /// A buffer returned during the current batch, to be used as the **output of a later pass of the
+    /// same batch**: passes run in recording order and wgpu orders their accesses, so the earlier passes
+    /// that read it are done before it is written. Never for `queue.write_buffer` destinations, which run
+    /// before the batch's passes (`storage_init` uses `alloc_fresh`; uploads go through `write_at`, which
+    /// submits the batch first when the buffer belongs to it).
+    /// A buffer returned during the capture, for the output of a later pass (same reasoning as
+    /// `take_deferred`: the replay runs the passes in the same order).
+    fn take_captured(&self, size: u64) -> Option<wgpu::Buffer> {
+        if !self.capturing.load(Ordering::Acquire) || !*CAPTURE_REUSE {
+            return None;
+        }
+        let mut c = self.captured.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = c.iter().rposition(|b| b.size() == size)?;
+        Some(c.swap_remove(pos))
+    }
+
+    fn start_capture(&self) {
+        self.captured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.capturing.store(true, Ordering::Release);
+    }
+
+    /// Ends the capture and returns the buffers released during it.
+    fn stop_capture(&self) -> Vec<wgpu::Buffer> {
+        let mut c = self.captured.lock().unwrap_or_else(|e| e.into_inner());
+        self.capturing.store(false, Ordering::Release);
+        std::mem::take(&mut *c)
+    }
+
+    fn pin(&self, bufs: &[wgpu::Buffer]) {
+        let mut p = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        for b in bufs {
+            *p.entry(b.clone()).or_default() += 1;
+        }
+        self.n_pinned.store(p.len(), Ordering::Release);
+    }
+
+    fn unpin(&self, bufs: &[wgpu::Buffer]) {
+        let mut p = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+        for b in bufs {
+            if let Some(n) = p.get_mut(b) {
+                *n -= 1;
+                if *n == 0 {
+                    p.remove(b);
+                }
+            }
+        }
+        self.n_pinned.store(p.len(), Ordering::Release);
+    }
+
+    fn take_deferred(&self, size: u64) -> Option<wgpu::Buffer> {
+        let mut d = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.0 {
+            return None;
+        }
+        let pos = d.1.iter().rposition(|b| b.size() == size)?;
+        Some(d.1.swap_remove(pos))
+    }
 }
+
+/// Buffers freed during a capture are reused by its later launches (`GPUSYNC_CAPTURE_REUSE=0`: never, more memory
+/// but fewer dependencies between launches for the concurrent replay).
+static CAPTURE_REUSE: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| !std::env::var("GPUSYNC_CAPTURE_REUSE").is_ok_and(|v| v == "0"));
 
 static OPEN: OnceLock<Mutex<HashMap<String, Arc<WgDevice>>>> = OnceLock::new();
 
@@ -245,9 +488,10 @@ impl WgDevice {
         Ok(())
     }
 
-    /// Storage buffer initialized from the pool (no GPU allocation once warm).
+    /// Storage buffer initialized from the pool (no GPU allocation once warm). Written by
+    /// `queue.write_buffer`, hence never a buffer returned during the current batch (`alloc_fresh`).
     fn storage_init(&self, contents: &[u8]) -> Result<WgBuffer, BackendError> {
-        let buf = self.alloc(contents.len())?;
+        let buf = self.alloc_fresh(contents.len())?;
         if contents.len().is_multiple_of(4) {
             if !contents.is_empty() {
                 self.queue.write_buffer(&buf.buf, 0, contents);
@@ -374,6 +618,366 @@ impl WgDevice {
         self.check()
     }
 
+    /// Device copy of a zero-copy (host memory) buffer, taken once at capture time: the graph reads it
+    /// instead of host memory, which may be freed or changed after the capture (closure arrays are
+    /// frozen anyway). Recorded in the capture's batch, not among the replayed operations.
+    fn snapshot(
+        &self,
+        b: &mut BatchState,
+        c: &mut Capture,
+        buf: &WgBuffer,
+    ) -> Result<wgpu::Buffer, BackendError> {
+        if let Some(s) = c.snapshots.get(&buf.buf) {
+            return Ok(s.clone());
+        }
+        let size = capacity(buf.bytes);
+        let snap = self.guarded("allocation rejected", || {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gpusync-graph-snapshot"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })?;
+        b.open(&self.device)
+            .copy_buffer_to_buffer(&buf.buf, 0, &snap, 0, aligned(buf.bytes));
+        c.snapshots.insert(buf.buf.clone(), snap.clone());
+        Ok(snap)
+    }
+
+    /// Bind group of a captured launch with its zero-copy buffers replaced by snapshots.
+    fn graph_bind(
+        &self,
+        b: &mut BatchState,
+        c: &mut Capture,
+        k: &WgKernel,
+        inputs: &[&WgBuffer],
+        outs: &[&WgBuffer],
+        call: &Call,
+    ) -> Result<wgpu::BindGroup, BackendError> {
+        let mut bufs: Vec<wgpu::Buffer> = Vec::with_capacity(inputs.len() + outs.len() + 2);
+        for (i, buf) in inputs.iter().chain(outs).enumerate() {
+            if buf.pool.is_some() {
+                bufs.push(buf.buf.clone());
+                continue;
+            }
+            if i >= inputs.len() || k.writable[i] {
+                return Err(BackendError(
+                    "wgpu: a captured kernel writes host memory in place (zero-copy array): copy it to \
+                     the device first"
+                        .into(),
+                ));
+            }
+            bufs.push(self.snapshot(b, c, buf)?);
+        }
+        bufs.extend(call.keep.iter().map(|w| w.buf.clone()));
+        self.guarded("binding rejected", || {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &k.layout,
+                entries: &bufs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| wgpu::BindGroupEntry {
+                        binding: i as u32,
+                        resource: b.as_entire_binding(),
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        })
+    }
+
+    /// Native plan of a graph for the concurrent replay: dispatches by dependency level, with their Metal
+    /// pipelines and buffers. None (serial wgpu replay) off Metal, with `GPUSYNC_NATIVE_REPLAY=0`, or if a pipeline
+    /// or a buffer cannot be obtained natively.
+    #[cfg(target_vendor = "apple")]
+    #[allow(clippy::mutable_key_type)]
+    fn native_plan(&self, g: &WgGraph) -> Option<crate::native::NativePlan> {
+        use crate::native::{NDispatch, Segment, compile_pipeline, raw_buffer};
+        if self.info.backend != "metal"
+            || std::env::var("GPUSYNC_NATIVE_REPLAY").is_ok_and(|v| v == "0")
+        {
+            return None;
+        }
+        let hal_dev = unsafe { self.device.as_hal::<wgpu::hal::api::Metal>() }?;
+        let raw_dev = hal_dev.raw_device();
+        let (level, _) = dependency_levels(&g.ops);
+        let mut raws: HashMap<&wgpu::Buffer, crate::native::RawBuf> = HashMap::new();
+        let mut pipes = self.native_pipes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut cur: Vec<Vec<NDispatch>> = Vec::new();
+        let mut first = 0usize;
+        for (i, op) in g.ops.iter().enumerate() {
+            match op {
+                Op::Copy {
+                    src,
+                    src_off,
+                    dst,
+                    dst_off,
+                    len,
+                } => {
+                    if !cur.is_empty() {
+                        segments.push(Segment::Levels(std::mem::take(&mut cur)));
+                    }
+                    segments.push(Segment::Copy {
+                        src: src.clone(),
+                        src_off: *src_off,
+                        dst: dst.clone(),
+                        dst_off: *dst_off,
+                        len: *len,
+                    });
+                    first = level[i] + 1;
+                }
+                Op::Dispatch {
+                    groups,
+                    bufs,
+                    kernel,
+                    ..
+                } => {
+                    let k = unsafe { &*kernel.0 };
+                    let pipe = match pipes.0.get(&k.code) {
+                        Some(p) => p.clone(),
+                        None => {
+                            let writable: Vec<bool> = bufs.iter().map(|(_, w)| *w).collect();
+                            let p = compile_pipeline(raw_dev, &k.code, &writable).ok()?;
+                            pipes.0.insert(k.code.clone(), p.clone());
+                            p
+                        }
+                    };
+                    let mut rb = Vec::with_capacity(bufs.len());
+                    let mut sizes = Vec::with_capacity(bufs.len());
+                    for (b, _) in bufs {
+                        let r = match raws.get(b) {
+                            Some(r) => r.clone(),
+                            None => {
+                                let r = raw_buffer(b)?;
+                                raws.insert(b, r.clone());
+                                r
+                            }
+                        };
+                        rb.push(r);
+                        sizes.push(b.size().min(u32::MAX as u64) as u32);
+                    }
+                    let l = level[i] - first;
+                    if cur.len() <= l {
+                        cur.resize_with(l + 1, Vec::new);
+                    }
+                    cur[l].push(NDispatch {
+                        pipe,
+                        bufs: rb,
+                        sizes,
+                        groups: *groups,
+                        threads: k.workgroup,
+                    });
+                }
+            }
+        }
+        if !cur.is_empty() {
+            segments.push(Segment::Levels(cur));
+        }
+        Some(crate::native::NativePlan { segments })
+    }
+
+    /// The Metal compiler's message for an MSL source it rejects (wgpu only says that the module failed).
+    fn msl_diagnostic(&self, code: &str) -> Option<String> {
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::MTLDevice;
+            let hal_dev = unsafe { self.device.as_hal::<wgpu::hal::api::Metal>() }?;
+            let src = objc2_foundation::NSString::from_str(code);
+            match hal_dev
+                .raw_device()
+                .newLibraryWithSource_options_error(&src, None)
+            {
+                Ok(_) => None,
+                Err(e) => Some(e.localizedDescription().to_string()),
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = code;
+            None
+        }
+    }
+
+    fn lock_capture(&self) -> std::sync::MutexGuard<'_, Option<Capture>> {
+        self.capture.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_host_read(&self) {
+        if self.pool.capturing.load(Ordering::Acquire) {
+            if let Some(c) = self.lock_capture().as_mut() {
+                c.host_reads += 1;
+            }
+        }
+    }
+
+    /// Starts recording a graph (`gs.compile`): the following launches and copies run as usual, and are
+    /// also recorded for `replay`. Host writes become constants of the graph; host memory is not wrapped.
+    /// One capture at a time per device, from a single thread.
+    pub fn begin_capture(&self) -> Result<(), BackendError> {
+        self.check()?;
+        let mut b = self.lock_batch();
+        let mut cap = self.lock_capture();
+        if cap.is_some() {
+            return Err(BackendError(
+                "wgpu: a capture is already running on this device".into(),
+            ));
+        }
+        // Commands recorded before do not belong to the graph: submitted now.
+        let deferring = b.depth > 0;
+        let _ = self.submit_lot(&mut b, deferring);
+        if b.depth == 0 {
+            self.pool.drain_deferred(true);
+        }
+        b.depth += 1; // the capture records into a batch
+        *cap = Some(Capture::default());
+        self.pool.start_capture();
+        Ok(())
+    }
+
+    /// Ends the capture (submitting its work) and returns the graph.
+    #[allow(clippy::mutable_key_type)] // wgpu buffers hash and compare by identity
+    pub fn end_capture(&self) -> Result<WgGraph, BackendError> {
+        let cap = self
+            .lock_capture()
+            .take()
+            .ok_or_else(|| BackendError("wgpu: no capture running".into()))?;
+        let freed = self.pool.stop_capture();
+        let freed_set: HashSet<&wgpu::Buffer> = freed.iter().collect();
+        let pinned: Vec<wgpu::Buffer> = cap
+            .used
+            .iter()
+            .filter(|b| !freed_set.contains(b))
+            .cloned()
+            .collect();
+        self.pool.pin(&pinned);
+        let mut owned = freed;
+        owned.extend(cap.snapshots.into_values());
+        let graph = WgGraph {
+            #[cfg(target_vendor = "apple")]
+            native: OnceLock::new(),
+            ops: cap.ops,
+            keep: cap.keep,
+            owned,
+            pinned,
+            pool: self.pool.clone(),
+            host_reads: cap.host_reads,
+        };
+        self.end_batch()?; // the graph is dropped (buffers given back) on error
+        Ok(graph)
+    }
+
+    /// Runs `g` again: first the copies `(src, dst, bytes)` (new inputs into the captured arrays), then the
+    /// recorded operations in order, in a single submission (consecutive launches share one compute pass).
+    pub fn replay(
+        &self,
+        g: &WgGraph,
+        copies: &[(&WgBuffer, &WgBuffer, usize)],
+    ) -> Result<(), BackendError> {
+        self.check()?;
+        if !Arc::ptr_eq(&g.pool, &self.pool) {
+            return Err(BackendError(
+                "wgpu: graph captured on another device".into(),
+            ));
+        }
+        let mut b = self.lock_batch();
+        if self.lock_capture().is_some() {
+            return Err(BackendError(
+                "wgpu: replaying a graph during a capture".into(),
+            ));
+        }
+        // Work recorded before (gs.batch, automatic batching) runs first: it may produce the inputs.
+        if b.encoder.is_some() {
+            let deferring = b.depth > 0;
+            let _ = self.submit_lot(&mut b, deferring);
+        }
+        for (src, dst, bytes) in copies {
+            self.check_buf(src)?;
+            if *bytes > src.bytes || *bytes > dst.bytes {
+                return Err(BackendError(format!(
+                    "wgpu: replay copy of {bytes} bytes between buffers of {} and {} bytes",
+                    src.bytes, dst.bytes
+                )));
+            }
+        }
+        #[cfg(target_vendor = "apple")]
+        if let Some(plan) = g.native.get_or_init(|| self.native_plan(g)) {
+            let r = self.guarded("graph replay rejected", || {
+                let pre = |enc: &mut wgpu::CommandEncoder| {
+                    for (src, dst, bytes) in copies {
+                        if *bytes > 0 {
+                            enc.copy_buffer_to_buffer(&src.buf, 0, &dst.buf, 0, aligned(*bytes));
+                        }
+                    }
+                };
+                crate::native::encode(&self.device, pre, plan).map(|cmds| {
+                    self.queue.submit(cmds);
+                })
+            })?;
+            r.map_err(|e| BackendError(format!("wgpu: concurrent graph replay ({e})")))?;
+            drop(b);
+            return self.check();
+        }
+        self.guarded("graph replay rejected", || {
+            let mut cmds = Vec::new();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            for (src, dst, bytes) in copies {
+                if *bytes > 0 {
+                    enc.copy_buffer_to_buffer(&src.buf, 0, &dst.buf, 0, aligned(*bytes));
+                }
+            }
+            let mut passes = 0;
+            let mut i = 0;
+            while i < g.ops.len() {
+                match &g.ops[i] {
+                    Op::Copy {
+                        src,
+                        src_off,
+                        dst,
+                        dst_off,
+                        len,
+                    } => {
+                        enc.copy_buffer_to_buffer(src, *src_off, dst, *dst_off, *len);
+                        i += 1;
+                    }
+                    Op::Dispatch { .. } => {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        let mut current: Option<&wgpu::ComputePipeline> = None;
+                        while let Some(Op::Dispatch {
+                            pipeline,
+                            bind,
+                            groups,
+                            ..
+                        }) = g.ops.get(i)
+                        {
+                            if current != Some(pipeline) {
+                                pass.set_pipeline(pipeline);
+                                current = Some(pipeline);
+                            }
+                            pass.set_bind_group(0, bind, &[]);
+                            pass.dispatch_workgroups(groups.0, groups.1, 1);
+                            i += 1;
+                        }
+                        drop(pass);
+                        passes += 1;
+                        if passes >= MAX_PASSES {
+                            cmds.push(enc.finish());
+                            enc = self.device.create_command_encoder(&Default::default());
+                            passes = 0;
+                        }
+                    }
+                }
+            }
+            cmds.push(enc.finish());
+            self.queue.submit(cmds);
+        })?;
+        drop(b);
+        self.check()
+    }
+
     /// Opens (once per process) the device `<api>:<index>` (e.g. `metal:0`, `vulkan:1`).
     pub fn open(api: &str, index: usize) -> Result<Arc<WgDevice>, BackendError> {
         let key = format!("{api}:{index}");
@@ -392,6 +996,10 @@ impl WgDevice {
             .ok_or_else(|| BackendError(format!("device {key} not found")))?;
         let adapter = &st.adapters[*adapter_idx];
         let limits = adapter.limits();
+        let msl = api == "metal"
+            && adapter
+                .features()
+                .contains(wgpu::Features::PASSTHROUGH_SHADERS);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("gpusync"),
             // f64 in WGSL (Vulkan): native wgpu extension, requested only when available.
@@ -408,6 +1016,9 @@ impl WgDevice {
                 }
                 if info.matrix_units {
                     f |= wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+                }
+                if msl {
+                    f |= wgpu::Features::PASSTHROUGH_SHADERS;
                 }
                 f
             },
@@ -451,6 +1062,10 @@ impl WgDevice {
             uncaptured,
             failed: Mutex::default(),
             any_failed: AtomicBool::new(false),
+            capture: Mutex::default(),
+            msl,
+            #[cfg(target_vendor = "apple")]
+            native_pipes: Mutex::default(),
         });
         open.insert(key, d.clone());
         Ok(d)
@@ -505,30 +1120,78 @@ impl WgDevice {
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gpusync"),
-                source: wgpu::ShaderSource::Wgsl(code.into()),
-            });
+        let msl = is_msl(code);
+        if msl && !self.msl {
+            return Err(BackendError(format!(
+                "native Metal kernel (MSL) on {}, which does not accept MSL",
+                self.info.name
+            )));
+        }
+        let module = if msl {
+            // Compiled by Metal as is: buffers at [[buffer(i)]] in binding order (inputs, outputs,
+            // gs_params, f64 parameters), entry point `gs_main` (`main` is reserved in MSL), threadgroups of
+            // `group` threads.
+            let entry = [wgpu::PassthroughShaderEntryPoint {
+                name: "gs_main".into(),
+                workgroup_size: (group.unwrap_or(WORKGROUP_SIZE), 1, 1),
+            }];
+            unsafe {
+                self.device.create_shader_module_passthrough(
+                    wgpu::ShaderModuleDescriptorPassthrough {
+                        label: Some("gpusync-msl"),
+                        entry_points: entry[..].into(),
+                        msl: Some(code.into()),
+                        ..Default::default()
+                    },
+                )
+            }
+        } else {
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("gpusync"),
+                    source: wgpu::ShaderSource::Wgsl(code.into()),
+                })
+        };
         let pipeline = self
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("gpusync"),
                 layout: Some(&pipeline_layout),
                 module: &module,
-                entry_point: Some("main"),
+                entry_point: Some(if msl { "gs_main" } else { "main" }),
                 compilation_options: Default::default(),
                 cache: None,
             });
-        if let Some(e) = pollster::block_on(scope.pop()) {
+        let scoped = pollster::block_on(scope.pop()).map(|e| e.to_string());
+        // A rejected passthrough module is reported outside the error scope (uncaptured): taken back here, so
+        // that it fails this compilation and not a later, unrelated call.
+        let module_err = if msl {
+            let mut u = self.uncaptured.lock().unwrap_or_else(|e| e.into_inner());
+            if u.as_deref()
+                .is_some_and(|m| m.contains("create_shader_module_passthrough"))
+            {
+                u.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(e) = module_err.or(scoped) {
+            let e = if msl {
+                self.msl_diagnostic(code).unwrap_or(e)
+            } else {
+                e
+            };
             return Err(BackendError(format!(
-                "WGSL compilation failed on {}:\n{e}",
+                "{} compilation failed on {}:\n{e}",
+                if msl { "MSL" } else { "WGSL" },
                 self.info.name
             )));
         }
         let k = Arc::new(WgKernel {
             pipeline,
+            code: code.to_string(),
             layout,
             n_inputs,
             n_outputs,
@@ -540,7 +1203,35 @@ impl WgDevice {
         Ok(k)
     }
 
+    /// Buffer for a kernel output or a transfer. During a batch, a buffer returned in this batch can be
+    /// reused (see `BufPool::take_deferred`); it is then marked as used by the batch, so that a later
+    /// upload into it submits the batch first. Not to be called under the batch lock.
     pub fn alloc(&self, bytes: usize) -> Result<WgBuffer, BackendError> {
+        self.check()?;
+        let size = capacity(bytes);
+        // During a capture, buffers freed by the capture come first: the graph's memory stays compact.
+        if let Some(buf) = self.pool.take_captured(size) {
+            let w = WgBuffer::new(buf, bytes, Some(self.pool.clone()));
+            let b = self.lock_batch();
+            w.used_lot.store(b.id, Ordering::Release);
+            w.written_lot.store(b.id, Ordering::Release);
+            return Ok(w);
+        }
+        if let Some(buf) = self.pool.take(size) {
+            return Ok(WgBuffer::new(buf, bytes, Some(self.pool.clone())));
+        }
+        if let Some(buf) = self.pool.take_deferred(size) {
+            let w = WgBuffer::new(buf, bytes, Some(self.pool.clone()));
+            let b = self.lock_batch();
+            w.used_lot.store(b.id, Ordering::Release);
+            w.written_lot.store(b.id, Ordering::Release);
+            return Ok(w);
+        }
+        self.alloc_fresh(bytes)
+    }
+
+    /// Buffer from the free pool or newly created (never one returned during the current batch).
+    fn alloc_fresh(&self, bytes: usize) -> Result<WgBuffer, BackendError> {
         self.check()?;
         let size = capacity(bytes);
         let buf = match self.pool.take(size) {
@@ -567,6 +1258,16 @@ impl WgDevice {
     /// `queue.write_buffer` runs before any command submitted afterwards: if the current batch already
     /// uses `dst`, it is submitted first (otherwise its computations would read the new data).
     fn write_at(&self, dst: &WgBuffer, off: usize, data: &[u8]) -> Result<(), BackendError> {
+        if self.pool.capturing.load(Ordering::Acquire) {
+            // Captured as a constant: the data goes into a buffer of the graph, copied into `dst` at its
+            // place among the operations (a replay rewrites it in order, even if `dst` is reused).
+            let c = self.storage_init(data)?;
+            self.copy(&c, 0, dst, off, data.len())?;
+            if let Some(cap) = self.lock_capture().as_mut() {
+                cap.keep.push(c);
+            }
+            return Ok(());
+        }
         {
             let mut b = self.lock_batch();
             if b.encoder.is_some() && dst.used_lot.load(Ordering::Acquire) == b.id {
@@ -597,9 +1298,7 @@ impl WgDevice {
     ) -> Result<(), BackendError> {
         self.check()?;
         if inputs.len() != k.n_inputs || outs.len() != k.n_outputs {
-            return Err(BackendError(
-                "inconsistent number of input arrays".into(),
-            ));
+            return Err(BackendError("inconsistent number of input arrays".into()));
         }
         for b in inputs.iter().chain(outs) {
             self.check_buf(b)?;
@@ -621,19 +1320,117 @@ impl WgDevice {
                 for buf in written.chain(outs) {
                     buf.written_lot.store(id, Ordering::Release);
                 }
-                b.keep.extend(call.keep);
+                let mut cap = self.lock_capture();
+                match cap.as_mut() {
+                    Some(c) => {
+                        let bind = if inputs.iter().chain(outs).any(|b| b.pool.is_none()) {
+                            self.graph_bind(&mut b, c, k, inputs, outs, &call)?
+                        } else {
+                            call.bind.clone()
+                        };
+                        let mut bufs: Vec<(wgpu::Buffer, bool)> =
+                            Vec::with_capacity(inputs.len() + outs.len() + 2);
+                        for (i, buf) in inputs.iter().enumerate() {
+                            let src = if buf.pool.is_none() {
+                                c.snapshots
+                                    .get(&buf.buf)
+                                    .cloned()
+                                    .unwrap_or_else(|| buf.buf.clone())
+                            } else {
+                                buf.buf.clone()
+                            };
+                            bufs.push((src, k.writable.get(i).copied().unwrap_or(false)));
+                        }
+                        bufs.extend(outs.iter().map(|b| (b.buf.clone(), true)));
+                        bufs.extend(call.keep.iter().map(|w| (w.buf.clone(), false)));
+                        c.ops.push(Op::Dispatch {
+                            pipeline: k.pipeline.clone(),
+                            bind,
+                            groups: call.groups,
+                            bufs,
+                            kernel: KernelRef(k as *const WgKernel),
+                        });
+                        for buf in inputs.iter().chain(outs) {
+                            if buf.pool.is_some() {
+                                c.used.insert(buf.buf.clone());
+                            }
+                        }
+                        c.keep.extend(call.keep);
+                    }
+                    None => b.keep.extend(call.keep),
+                }
+                drop(cap);
                 return self.count_pass(&mut b);
             }
         }
         // Any validation or memory error becomes a Python error (never a silently wrong
-        // result, goal O2).
-        let call = self.prepare(k, inputs, outs, params, fparams, n)?;
+        // result, goal O2). Outside a batch, the bindings and the submission share one pair of error
+        // scopes (each pop waits on the device: two pairs per launch cost several µs).
+        let (entries, groups, keep) = self.prepare_entries(k, inputs, outs, params, fparams, n)?;
         self.guarded("launch rejected", || {
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &k.layout,
+                entries: &entries
+                    .iter()
+                    .map(|(i, b)| wgpu::BindGroupEntry {
+                        binding: *i,
+                        resource: b.as_entire_binding(),
+                    })
+                    .collect::<Vec<_>>(),
+            });
+            let call = Call { bind, groups, keep };
             let mut enc = self.device.create_command_encoder(&Default::default());
             call.record(&mut enc, k);
             self.queue.submit([enc.finish()]);
         })?;
         Ok(())
+    }
+
+    /// Bindings (binding index, buffer), grid and parameter buffers of a launch, without creating the bind
+    /// group (created by the caller, under its own error scope).
+    #[allow(clippy::type_complexity)]
+    fn prepare_entries<'b>(
+        &self,
+        k: &WgKernel,
+        inputs: &[&'b WgBuffer],
+        outs: &[&'b WgBuffer],
+        params: &[u32],
+        fparams: &[f64],
+        n: usize,
+    ) -> Result<(Vec<(u32, wgpu::Buffer)>, (u32, u32), Vec<WgBuffer>), BackendError> {
+        let params_buf = self.storage_init(bytemuck_u32(params))?;
+        let fparams_buf = if k.has_fparams {
+            Some(self.storage_init(unsafe {
+                std::slice::from_raw_parts(fparams.as_ptr().cast(), std::mem::size_of_val(fparams))
+            })?)
+        } else {
+            None
+        };
+        let mut entries: Vec<(u32, wgpu::Buffer)> =
+            Vec::with_capacity(inputs.len() + outs.len() + 2);
+        for (i, b) in inputs.iter().chain(outs).enumerate() {
+            entries.push((i as u32, b.buf.clone()));
+        }
+        let first_param = (inputs.len() + outs.len()) as u32;
+        entries.push((first_param, params_buf.buf.clone()));
+        if let Some(b) = &fparams_buf {
+            entries.push((first_param + 1, b.buf.clone()));
+        }
+        let groups = (n as u64).div_ceil(k.workgroup as u64);
+        let gx = groups.min(self.max_groups_per_dim as u64) as u32;
+        let gy = groups.div_ceil(gx.max(1) as u64);
+        if gy > self.max_groups_per_dim as u64 {
+            return Err(BackendError(format!(
+                "{n} elements: too many for a single grid on {}",
+                self.info.name
+            )));
+        }
+        Ok((
+            entries,
+            (gx, gy as u32),
+            std::iter::once(params_buf).chain(fparams_buf).collect(),
+        ))
     }
 
     /// Prepares the launch of `k` over `n` elements (parameters, bindings), without recording anything: an
@@ -726,6 +1523,28 @@ impl WgDevice {
             let mut b = self.lock_batch();
             if self.recording(&mut b) {
                 record(b.open(&self.device));
+                if let Some(c) = self.lock_capture().as_mut() {
+                    if dst.pool.is_none() {
+                        return Err(BackendError(
+                            "wgpu: a captured copy writes host memory in place (zero-copy array)"
+                                .into(),
+                        ));
+                    }
+                    let src_buf = if src.pool.is_none() {
+                        self.snapshot(&mut b, c, src)?
+                    } else {
+                        c.used.insert(src.buf.clone());
+                        src.buf.clone()
+                    };
+                    c.used.insert(dst.buf.clone());
+                    c.ops.push(Op::Copy {
+                        src: src_buf,
+                        src_off: src_off as u64,
+                        dst: dst.buf.clone(),
+                        dst_off: dst_off as u64,
+                        len: copy_len,
+                    });
+                }
                 let id = b.id;
                 src.used_lot.store(id, Ordering::Release);
                 dst.used_lot.store(id, Ordering::Release);
@@ -743,6 +1562,7 @@ impl WgDevice {
     /// Blocking device → host copy (waits for submitted work).
     pub fn read(&self, buf: &WgBuffer, out: &mut [u8]) -> Result<(), BackendError> {
         self.check()?;
+        self.note_host_read();
         let _ = self.flush_batch(); // a rejected batch only affects its own results
         self.check_buf(buf)?;
         let size = aligned(buf.bytes);
@@ -794,6 +1614,10 @@ impl WgDevice {
         {
             use objc2_metal::{MTLDevice, MTLResourceOptions};
             const PAGE: usize = 16384;
+            // During a capture, host memory is never wrapped: the caller uploads it (a constant of the graph).
+            if self.pool.capturing.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             if self.info.backend != "metal" || !(ptr as usize).is_multiple_of(PAGE) || bytes == 0 {
                 return Ok(None);
             }
@@ -928,8 +1752,11 @@ impl WgDevice {
             return Ok(());
         }
         // Fast path for small and medium transfers (≤ 4 MiB): `queue.write_buffer` avoids
-        // creating 3 staging buffers, a CommandEncoder and a dedicated queue.submit.
-        if bytes <= FAST_UPLOAD_MAX && bytes <= chunk.max(FAST_UPLOAD_MAX) {
+        // creating 3 staging buffers, a CommandEncoder and a dedicated queue.submit. Always taken during a
+        // capture (the data becomes a constant of the graph).
+        if (bytes <= FAST_UPLOAD_MAX && bytes <= chunk.max(FAST_UPLOAD_MAX))
+            || self.pool.capturing.load(Ordering::Acquire)
+        {
             let data = unsafe { std::slice::from_raw_parts(src, bytes) };
             return self.write_at(dst, dst_off, data);
         }
@@ -949,7 +1776,8 @@ impl WgDevice {
                     .buf
                     .get_mapped_range_mut(..aligned(len))
                     .map_err(|e| err("writing a buffer", e))?;
-                view.slice(..len).copy_from_slice(unsafe { std::slice::from_raw_parts(src.add(off), len) });
+                view.slice(..len)
+                    .copy_from_slice(unsafe { std::slice::from_raw_parts(src.add(off), len) });
             }
             st.buf.unmap();
             let mut enc = self.device.create_command_encoder(&Default::default());
@@ -978,6 +1806,7 @@ impl WgDevice {
         chunk: usize,
     ) -> Result<(), BackendError> {
         self.check()?;
+        self.note_host_read();
         let _ = self.flush_batch(); // a rejected batch only affects its own results
         self.check_buf(src)?;
         if bytes == 0 {
@@ -1047,6 +1876,7 @@ impl WgDevice {
         chunk_elems: usize,
     ) -> Result<(), BackendError> {
         self.check()?;
+        self.note_host_read(); // streamed through the host: not replayable
         let _ = self.flush_batch(); // a rejected batch only affects its own results
         for i in inputs {
             if let FluxIn::Dev { buf, .. } = i {
@@ -1093,7 +1923,12 @@ impl WgDevice {
         }
         // A multiple of 4 elements: every chunk starts on a 4-byte boundary, whatever the element
         // size (16-bit elements included); only the last chunk may end mid-word.
-        let chunk_elems = if chunk_elems >= 4 { chunk_elems / 4 * 4 } else { 4 }.min(n);
+        let chunk_elems = if chunk_elems >= 4 {
+            chunk_elems / 4 * 4
+        } else {
+            4
+        }
+        .min(n);
         let mut ring: Vec<Slot> = Vec::with_capacity(slots);
         for _ in 0..slots.min(n.div_ceil(chunk_elems)) {
             let mut ins = Vec::new();

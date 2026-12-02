@@ -161,6 +161,51 @@ def test_custom_function(dev):
     check_grads(lambda x: A.mean(Cube.apply(x)), lambda x: np.mean(x**3), [f32(7)], dev)
 
 
+@gs.kernel
+def square_and_cube(x: gs.f32[:]) -> (gs.f32[:], gs.f32[:]):
+    return x * x, x * x * x
+
+
+class SquareCube(A.Function):
+    """Two outputs: backward(ctx, g_square, g_cube), called once, None for an unused output."""
+
+    calls = 0
+
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return square_and_cube(x)
+
+    @staticmethod
+    def backward(ctx, g2, g3):
+        SquareCube.calls += 1
+        (x,) = ctx.saved
+        dx = None
+        if g2 is not None:
+            dx = 2.0 * x * g2
+        if g3 is not None:
+            d3 = cube_grad(x, g3)
+            dx = d3 if dx is None else dx + d3
+        return dx
+
+
+@pytest.mark.parametrize("dev", DEVICES)
+def test_function_with_several_outputs(dev):
+    check_grads(lambda x: A.mean(SquareCube.apply(x)[0] * 2.0 + SquareCube.apply(x)[1]),
+                lambda x: np.mean(2 * x**2 + x**3), [f32(7)], dev)
+    x = A.Tensor(gs.nn.to_device(f32(5), dev), requires_grad=True)
+    sq, cu = SquareCube.apply(x)
+    SquareCube.calls = 0
+    (A.sum(sq) + A.sum(cu * 3.0) + A.sum(sq)).backward()       # both outputs, one used twice
+    assert SquareCube.calls == 1
+    xv = np.asarray(x.data)
+    np.testing.assert_allclose(np.asarray(x.grad), 4 * xv + 9 * xv**2, rtol=1e-5)
+    x.grad = None
+    _, cu = SquareCube.apply(x)
+    A.sum(cu).backward()                                         # only the second output
+    np.testing.assert_allclose(np.asarray(x.grad), 3 * xv**2, rtol=1e-5)
+
+
 def test_no_grad_and_accumulation():
     w = A.Tensor(f32(3), requires_grad=True)
     with A.no_grad():

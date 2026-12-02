@@ -14,7 +14,9 @@ use std::time::Duration;
 use gpusync_runtime::BackendError;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent as WinitEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent as WinitEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
@@ -26,15 +28,37 @@ use crate::exec::{WgBuffer, WgDevice};
 #[derive(Debug, Clone)]
 pub enum WindowEvent {
     Close,
-    Resize { width: u32, height: u32 },
-    KeyDown { key: String },
-    KeyUp { key: String },
-    MouseDown { button: String },
-    MouseUp { button: String },
-    MouseMove { x: f64, y: f64, dx: f64, dy: f64 },
-    MouseWheel { dx: f64, dy: f64 },
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    KeyDown {
+        key: String,
+    },
+    KeyUp {
+        key: String,
+    },
+    MouseDown {
+        button: String,
+    },
+    MouseUp {
+        button: String,
+    },
+    MouseMove {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+    },
+    MouseWheel {
+        dx: f64,
+        dy: f64,
+    },
     /// Raw motion of the mouse (not bound by the window or the screen): for a captured mouse.
-    MouseMotion { dx: f64, dy: f64 },
+    MouseMotion {
+        dx: f64,
+        dy: f64,
+    },
 }
 
 const BLIT_WGSL: &str = r#"
@@ -146,10 +170,18 @@ impl ApplicationHandler for AppState {
         self.ensure_window(event_loop);
     }
 
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, event: DeviceEvent) {
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
         if let DeviceEvent::MouseMotion { delta } = event {
             if self.captured {
-                self.events.push(WindowEvent::MouseMotion { dx: delta.0, dy: delta.1 });
+                self.events.push(WindowEvent::MouseMotion {
+                    dx: delta.0,
+                    dy: delta.1,
+                });
             }
         }
     }
@@ -327,9 +359,10 @@ impl WgWindow {
         let dev = match dev {
             Some(d) => d,
             None => {
-                let first = st.devices.first().ok_or_else(|| {
-                    BackendError("no wgpu GPU available to open a window".into())
-                })?;
+                let first = st
+                    .devices
+                    .first()
+                    .ok_or_else(|| BackendError("no wgpu GPU available to open a window".into()))?;
                 WgDevice::open(first.1.backend, first.1.index)?
             }
         };
@@ -543,7 +576,9 @@ impl WgWindow {
     pub fn set_mouse_capture(&mut self, on: bool) {
         if let Some(win) = &self.app.window {
             if on {
-                let _ = win.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined));
+                let _ = win
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined));
             } else {
                 let _ = win.set_cursor_grab(CursorGrabMode::None);
             }
@@ -681,9 +716,7 @@ impl WgWindow {
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(BackendError(
-                    "wgpu: validation error on the surface".into(),
-                ));
+                return Err(BackendError("wgpu: validation error on the surface".into()));
             }
         };
 

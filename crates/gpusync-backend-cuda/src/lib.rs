@@ -44,10 +44,7 @@ pub(crate) fn enumerate() -> Result<Vec<(sys::CUdevice, DeviceInfo)>, BackendErr
         "driver version",
     )?;
     let mut count = 0;
-    d.check(
-        unsafe { (d.cuDeviceGetCount)(&mut count) },
-        "device count",
-    )?;
+    d.check(unsafe { (d.cuDeviceGetCount)(&mut count) }, "device count")?;
     let mut out = Vec::new();
     for i in 0..count {
         let mut dev = 0;

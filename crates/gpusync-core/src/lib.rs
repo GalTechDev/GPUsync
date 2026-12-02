@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gpusync_backend_cuda::{CuDevice, CuKernel};
 use gpusync_backend_opencl::{ClDevice, ClKernel};
-use gpusync_backend_wgpu::{WgDevice, WgKernel};
+use gpusync_backend_wgpu::{WgDevice, WgGraph, WgKernel};
 use gpusync_ir::Kernel;
 use gpusync_runtime::{DeviceInfo, DeviceKind};
 
@@ -73,8 +73,8 @@ pub fn source(k: &Kernel, target: &str) -> R<String> {
                 native_f16: true,
             },
         )
-            .map(|s| s.code)
-            .map_err(|e| CoreError::Unsupported(e.0)),
+        .map(|s| s.code)
+        .map_err(|e| CoreError::Unsupported(e.0)),
         "wgsl" | "vulkan" | "dx12" => gpusync_codegen::emit_wgsl(k)
             .map(|s| s.code)
             .map_err(|e| CoreError::Unsupported(e.0)),
@@ -121,9 +121,9 @@ impl Device {
     /// Opens `cuda:<i>`, `opencl:<i>`, `metal:<i>`, `vulkan:<i>`, `dx12:<i>` or `cpu:0`.
     pub fn open(id: &str) -> R<Device> {
         let (backend, index) = id.split_once(':').unwrap_or((id, "0"));
-        let index: usize = index.parse().map_err(|_| {
-            CoreError::Device(format!("invalid device identifier: {id}"))
-        })?;
+        let index: usize = index
+            .parse()
+            .map_err(|_| CoreError::Device(format!("invalid device identifier: {id}")))?;
         match backend {
             "cuda" => CuDevice::open(index).map(Device::Cu).map_err(dev_err),
             "opencl" => ClDevice::open(index).map(Device::Cl).map_err(dev_err),
@@ -193,6 +193,78 @@ impl Device {
             d.end_batch().map_err(dev_err)?;
         }
         Ok(())
+    }
+
+    /// Starts recording a graph (wgpu only): see `WgDevice::begin_capture`.
+    pub fn begin_capture(&self) -> R<()> {
+        match self {
+            Device::Wg(d) => d.begin_capture().map_err(dev_err),
+            _ => Err(CoreError::Unsupported(format!(
+                "gs.compile: graph capture needs a wgpu device (Metal, Vulkan, DX12), not {}",
+                self.id()
+            ))),
+        }
+    }
+
+    /// Ends the capture and returns the graph.
+    pub fn end_capture(&self) -> R<Graph> {
+        match self {
+            Device::Wg(d) => Ok(Graph {
+                dev: d.clone(),
+                g: d.end_capture().map_err(dev_err)?,
+            }),
+            _ => Err(CoreError::Device("no capture running".into())),
+        }
+    }
+}
+
+/// Work captured on a device (`gs.compile`), replayed in a single submission.
+pub struct Graph {
+    dev: Arc<WgDevice>,
+    g: WgGraph,
+}
+
+impl Graph {
+    /// Copies each `(src, dst)` (new inputs into the captured arrays, same size), then replays the graph.
+    pub fn replay(&self, copies: &[(&DeviceArray, &DeviceArray)]) -> R<()> {
+        let mut c = Vec::with_capacity(copies.len());
+        for (src, dst) in copies {
+            let (Some(s), Some(d)) = (exec::graph_buf(src, true), exec::graph_buf(dst, false))
+            else {
+                return Err(CoreError::Device(
+                    "gs.compile: inputs must be arrays kept on the device".into(),
+                ));
+            };
+            if src.bytes() != dst.bytes() {
+                return Err(CoreError::Shape(format!(
+                    "gs.compile: input of {} bytes for a captured input of {} bytes",
+                    src.bytes(),
+                    dst.bytes()
+                )));
+            }
+            c.push((s, d, dst.bytes()));
+        }
+        self.dev.replay(&self.g, &c).map_err(dev_err)
+    }
+
+    pub fn dispatches(&self) -> usize {
+        self.g.dispatches()
+    }
+
+    pub fn copies(&self) -> usize {
+        self.g.copies()
+    }
+
+    pub fn levels(&self) -> usize {
+        self.g.levels()
+    }
+
+    pub fn host_reads(&self) -> usize {
+        self.g.host_reads
+    }
+
+    pub fn owned_bytes(&self) -> u64 {
+        self.g.owned_bytes()
     }
 }
 
@@ -358,9 +430,14 @@ fn build(dev: &Device, k: &Kernel, wide: bool, spec: &[(usize, i64)]) -> R<Imp> 
                 metal: d.info.backend == "metal",
                 native_f16: d.info.f16,
             };
-            let src = match &k.native_wgsl {
+            let src = match (&k.native_msl, &k.native_wgsl) {
+                // Native Metal version (MSL), on Metal devices that accept it.
+                (Some(code), _) if d.msl => gpusync_codegen::KernelSource {
+                    code: code.clone(),
+                    entry: "gs_main".into(),
+                },
                 // Built-in kernel with a hand-written version for matrix units.
-                Some(code) if d.info.matrix_units => gpusync_codegen::KernelSource {
+                (_, Some(code)) if d.info.matrix_units => gpusync_codegen::KernelSource {
                     code: code.clone(),
                     entry: "main".into(),
                 },
@@ -374,7 +451,7 @@ fn build(dev: &Device, k: &Kernel, wide: bool, spec: &[(usize, i64)]) -> R<Imp> 
                     k.outputs.len(),
                     gpusync_codegen::has_f64_params(k),
                     &k.array_params()
-                        .map(|(i, _)| k.writable().contains(&i))
+                        .map(|(i, _)| k.writes(i))
                         .collect::<Vec<_>>(),
                     k.group,
                 )
@@ -391,6 +468,22 @@ pub fn compile(dev: &Device, k: &Arc<Kernel>) -> R<Compiled> {
     if let Some(msg) = unsupported(&info, k) {
         return Err(CoreError::Unsupported(msg));
     }
+    // Arrays written by the native code: the generated code cannot write them.
+    if !k.native_writes.is_empty() {
+        let native = match dev {
+            Device::Wg(d) => {
+                (k.native_msl.is_some() && d.msl)
+                    || (k.native_wgsl.is_some() && d.info.matrix_units)
+            }
+            _ => false,
+        };
+        if !native {
+            return Err(CoreError::Unsupported(format!(
+                "kernel '{}': native_writes needs its native code, which {} cannot run (native_msl: Metal)",
+                k.name, info.name
+            )));
+        }
+    }
     Ok(Compiled {
         kernel: k.clone(),
         imp: build(dev, k, false, &[])?,
@@ -403,6 +496,7 @@ mod gpu;
 mod window;
 
 pub use exec::{
-    DeviceArray, Input, Mode, Storage, TransferLimits, launch, set_transfer_limits, transfer_limits,
+    DeviceArray, Input, Mode, Storage, TransferLimits, empty, launch, set_transfer_limits,
+    transfer_limits, write,
 };
 pub use window::{Window, WindowEvent};
