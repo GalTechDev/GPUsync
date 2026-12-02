@@ -48,6 +48,9 @@ pub struct ClKernel {
     _program: Program,
     /// Group size required (`group=`); otherwise chosen by the driver.
     local: Option<usize>,
+    /// Largest group this kernel can be launched with (`CL_KERNEL_WORK_GROUP_SIZE`): can be below the device's
+    /// maximum, e.g. 1 for kernels with barriers on Apple's OpenCL for Intel CPUs.
+    pub max_group: usize,
 }
 
 /// OpenCL buffer, possibly backed by host memory (non-null `host_ptr`).
@@ -270,10 +273,17 @@ impl ClDevice {
                 ))
             })?;
         let kernel = Kernel::create(&program, entry).map_err(|e| err("kernel creation", e))?;
+        let max_group = self
+            .context
+            .devices()
+            .first()
+            .and_then(|&d| kernel.get_work_group_size(d).ok())
+            .unwrap_or(usize::MAX);
         let k = Arc::new(ClKernel {
             kernel: Mutex::new(kernel),
             _program: program,
             local: group.map(|g| g as usize),
+            max_group,
         });
         cache.insert(code.to_string(), k.clone());
         Ok(k)

@@ -80,7 +80,10 @@ def _atomics(dev, rng):
 
 def _groups(dev, rng):
     x = rng.random(GROUP * 32, dtype=np.float32)
-    got = np.asarray(_group_sum(x, device=dev)).reshape(32, GROUP)
+    try:
+        got = np.asarray(_group_sum(x, device=dev)).reshape(32, GROUP)
+    except gs.UnsupportedFeature as e:  # groups of GROUP threads refused by the driver (Apple OpenCL on Intel CPUs)
+        raise _Skip(str(e).splitlines()[0]) from None
     np.testing.assert_allclose(got, np.repeat(x.reshape(32, GROUP).sum(1, keepdims=True), GROUP, 1), rtol=1e-5)
 
 
