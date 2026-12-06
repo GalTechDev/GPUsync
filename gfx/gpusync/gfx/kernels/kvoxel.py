@@ -217,7 +217,7 @@ def vox_render(
     33 radiance of an emission of 1 (materials that glow: lamps, lava, fire; flickering from an emission of 1),
     34-36 first cell of the light volume (`lr…ls`, cells of 4 voxels, `kernels/kvoxlight.py`), 37 gain of its glow,
     38 weight of its sky light on the ambient light (0: no volume), 39 weather maps in use (`snow` depth in m, `wet`
-    0 to 1, `top` of each column in m: only the top of a column gets snow and rain), 40 autumn (leaves turn yellow,
+    0 to 1, 2 under water, `top` of each column in m: only the top of a column gets snow and rain), 40 autumn (leaves turn yellow,
     orange and red, tree by tree), 41 dry grass (summer drought, winter), 42-43 where in its pixel the ray passes
     (0.5: the centre; temporal reconstruction moves it), 44-45 corner of the far terrain (m), 46 its cell (m; 0: none),
     47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view), 80 snow line (m), 81 top of the highest brick holding anything (voxels): rays going up stop there, 82 the sea of the far relief left to
@@ -1227,10 +1227,14 @@ def vox_render(
             alb_b = alb_b * (1.0 - prm[41]) + 0.09 * jitter * prm[41]
         # Weather on the top of the column: snow cover, wet surfaces (darker, glossy)
         gloss = 0.0
+        sp_wet = 0.0
+        sp_sub = 0.0
+        sp_snow = 1.0 if hit_m == 5 else 0.0
         if prm[39] > 0.0:
             if float(hz + 1) * vs >= top[hy, hx] - 0.05:
                 sn = snow[hy, hx]
-                wt = wet[hy, hx]
+                wt = gs.min(wet[hy, hx], 1.0)
+                sp_sub = 1.0 if wet[hy, hx] > 1.5 else 0.0
                 cover = 0.0
                 if nz > 0.5:
                     cover = gs.min(sn / 0.03, 1.0)
@@ -1243,7 +1247,9 @@ def vox_render(
                 alb_r = alb_r * dark
                 alb_g = alb_g * dark
                 alb_b = alb_b * dark
-                gloss = wt * (1.0 - cover) * (0.08 if nz > 0.5 else 0.03)
+                gloss = wt * (1.0 - cover) * (0.08 if nz > 0.5 else 0.03) * (1.0 - sp_sub)
+                sp_wet = wt * (1.0 - cover) * (1.0 - sp_sub)
+                sp_snow = gs.max(sp_snow, cover)
         amb_r = (prm[10] * up + prm[13] * (1.0 - up)) * ao
         amb_g = (prm[11] * up + prm[14] * (1.0 - up)) * ao
         amb_b = (prm[12] * up + prm[15] * (1.0 - up)) * ao
@@ -1392,6 +1398,45 @@ def vox_render(
                 csh_t11 = far[csh_r0 + 1, csh_c0 + 1, 0]
                 csh_tau = (csh_t00 * (1.0 - csh_fu) + csh_t01 * csh_fu) * (1.0 - csh_fv) + (csh_t10 * (1.0 - csh_fu) + csh_t11 * csh_fu) * csh_fv
                 csh_cs = 1.0 / (1.0 + 0.1125 * csh_tau)
+        # The sun's specular lobe (GGX, height-correlated Smith, Schlick's Fresnel; dielectric, F0 0.04): broad on rock and
+        # soil, tighter on snow, sharp on wet ground (the sky's mirror of wet ground is `gloss`, below); none under water
+        # (the `wet` map's 2: the water's surface has it)
+        sp_ndl = gs.max(nx * prm[4] + ny * prm[5] + nz * prm[6], 0.0)
+        sp_k = 0.0
+        sp_hn = 1.0
+        if sp_ndl > 0.0 and glass_n == 0 and sp_sub == 0.0:
+            # (a leaves' voxel stands for a clump of leaves turned every way, which hide each other: rough and dim)
+            sp_ro = 0.7
+            sp_sc = 1.0
+            sp_f0 = 0.04
+            sp_cap = 4.0
+            if palette[hit_m, 5] > 0.55 and palette[hit_m, 5] < 0.65:
+                sp_ro = 0.8
+                sp_sc = 0.4
+            if hit_m == 78:
+                # The surface of a lake in a coarse world: water (as the water layer's glint, α 0.08)
+                sp_ro = 0.283
+                sp_f0 = 0.02
+                sp_cap = 60.0
+            sp_ro = sp_ro + (0.45 - sp_ro) * sp_snow * (0.0 if hit_m == 78 else 1.0)
+            sp_ro = sp_ro + (0.12 - sp_ro) * sp_wet
+            sp_a2 = sp_ro * sp_ro * sp_ro * sp_ro
+            sp_hx = prm[4] - vdx
+            sp_hy = prm[5] - vdy
+            sp_hz = prm[6] - vdz
+            sp_hn = gs.sqrt(sp_hx * sp_hx + sp_hy * sp_hy + sp_hz * sp_hz) + 1e-9
+            sp_ndh = gs.max((nx * sp_hx + ny * sp_hy + nz * sp_hz) / sp_hn, 0.0)
+            sp_vdh = gs.max(-(vdx * sp_hx + vdy * sp_hy + vdz * sp_hz) / sp_hn, 0.0)
+            sp_ndv = gs.max(-(nx * vdx + ny * vdy + nz * vdz), 1e-3)
+            sp_dd = sp_ndh * sp_ndh * (sp_a2 - 1.0) + 1.0
+            sp_d = sp_a2 / (3.14159265 * sp_dd * sp_dd)
+            sp_v = 0.5 / (sp_ndl * gs.sqrt(sp_ndv * sp_ndv * (1.0 - sp_a2) + sp_a2) + sp_ndv * gs.sqrt(sp_ndl * sp_ndl * (1.0 - sp_a2) + sp_a2) + 1e-6)
+            sp_f = sp_f0 + (1.0 - sp_f0) * gs.pow(1.0 - sp_vdh, 5.0)
+            sp_k = gs.min(sp_d * sp_v * sp_f * sp_ndl, sp_cap) * (sp_sc + (1.0 - sp_sc) * gs.max(sp_snow, sp_wet))
+            if gi_on:
+                sun_r += prm[7] * sp_k
+                sun_g += prm[8] * sp_k
+                sun_b += prm[9] * sp_k
         cosine = cosine * msh_vis * csh_cs
         sun_r = sun_r * msh_vis * csh_cs
         sun_g = sun_g * msh_vis * csh_cs
@@ -1399,6 +1444,39 @@ def vox_render(
         col_r = alb_r * (prm[7] * cosine / 3.14159265 + amb_r)
         col_g = alb_g * (prm[8] * cosine / 3.14159265 + amb_g)
         col_b = alb_b * (prm[9] * cosine / 3.14159265 + amb_b)
+        if not gi_on and sp_k > 0.0:
+            sp_vis = cosine / sp_ndl
+            col_r += prm[7] * sp_k * sp_vis
+            col_g += prm[8] * sp_k * sp_vis
+            col_b += prm[9] * sp_k * sp_vis
+        # Snow glints: one grain in some thirty of a sixth of a voxel, its facet tilted at random, flashes when it
+        # mirrors the sun to the eye (stable where they lie, they twinkle as the eye moves; in this frame's shadow ray)
+        if sp_snow > 0.5 and sp_k > 0.0 and lit > 0.0 and msh_vis * csh_cs > 0.3:
+            sg_x = (prm[64] + vdx * hit_t * vs) / vs - float(hx)
+            sg_y = (prm[65] + vdy * hit_t * vs) / vs - float(hy)
+            sg_z = (prm[66] + vdz * hit_t * vs) / vs - float(hz)
+            sg_i = lgx * 6 + int(gs.min(gs.max(sg_x, 0.0), 0.999) * 6.0)
+            sg_j = lgy * 6 + int(gs.min(gs.max(sg_y, 0.0), 0.999) * 6.0)
+            sg_l = lgz * 6 + int(gs.min(gs.max(sg_z, 0.0), 0.999) * 6.0)
+            sg_h = gs.u32(sg_i) * gs.u32(73856093) ^ gs.u32(sg_j) * gs.u32(19349663) ^ gs.u32(sg_l) * gs.u32(83492791)
+            sg_h = (sg_h ^ (sg_h >> gs.u32(15))) * gs.u32(2246822519)
+            sg_h = (sg_h ^ (sg_h >> gs.u32(13))) * gs.u32(3266489917)
+            sg_h = sg_h ^ (sg_h >> gs.u32(16))
+            if (sg_h & gs.u32(31)) == gs.u32(0):
+                sg_nx = nx + (float((sg_h >> gs.u32(5)) & gs.u32(255)) / 255.0 - 0.5) * 0.5
+                sg_ny = ny + (float((sg_h >> gs.u32(13)) & gs.u32(255)) / 255.0 - 0.5) * 0.5
+                sg_nz = nz + (float((sg_h >> gs.u32(21)) & gs.u32(255)) / 255.0 - 0.5) * 0.5
+                sg_nn = gs.sqrt(sg_nx * sg_nx + sg_ny * sg_ny + sg_nz * sg_nz)
+                sg_c = gs.max((sg_nx * (prm[4] - vdx) + sg_ny * (prm[5] - vdy) + sg_nz * (prm[6] - vdz)) / (sg_nn * sp_hn), 0.0)
+                sg_g = gs.pow(sg_c, 600.0) * 8.0 * msh_vis * csh_cs
+                if gi_on:
+                    sun_r += prm[7] * sg_g
+                    sun_g += prm[8] * sg_g
+                    sun_b += prm[9] * sg_g
+                else:
+                    col_r += prm[7] * sg_g
+                    col_g += prm[8] * sg_g
+                    col_b += prm[9] * sg_g
         glow = palette[hit_m, 3]
         if glow > 0.0:
             if glow >= 1.0:

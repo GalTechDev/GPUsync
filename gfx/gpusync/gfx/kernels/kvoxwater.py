@@ -1136,18 +1136,74 @@ def vw_render(
             body_r = under_r * tr_r + deep_r * (1.0 - tr_r)
             body_g = under_g * tr_g + deep_g * (1.0 - tr_g)
             body_b = under_b * tr_b + deep_b * (1.0 - tr_b)
-            # Sun on the waves: normalised Blinn-Phong lobe, roughened by the ripples (its glint feeds the bloom)
+            # Sun on the waves: the slopes of the ripples too small for the pixel are Gaussian (Cox-Munk), so a Beckmann
+            # lobe (more of them far away), its variance plus the sun disc's (a Gaussian's blur of a Gaussian: energy
+            # kept); height-correlated Smith, Schlick's Fresnel at the half vector. Out in the mountains' shadow (a walk
+            # toward the sun over the far relief's maps, only where the glint shows) and the clouds' (feeds the bloom)
             lhx = prm[4] - dx
             lhy = prm[5] - dy
             lhz = prm[6] - dz
-            lhn = gs.sqrt(lhx * lhx + lhy * lhy + lhz * lhz)
-            ndh = gs.max((lhx * nrm_x + lhy * nrm_y + lhz * nrm_z) / lhn, 0.0)
+            lhn = gs.sqrt(lhx * lhx + lhy * lhy + lhz * lhz) + 1e-9
+            ndh = gs.max((lhx * nrm_x + lhy * nrm_y + lhz * nrm_z) / lhn, 1e-3)
             ndl = gs.max(prm[4] * nrm_x + prm[5] * nrm_y + prm[6] * nrm_z, 0.0)
-            shine = 900.0 / (1.0 + tw / 30.0)
-            glint = (shine + 8.0) / 25.13274 * gs.pow(ndh, shine) * ndl * 0.25 * openness
-            col_r = body_r * (1.0 - fres) + (sky_rr + prm[7] * glint) * fres
-            col_g = body_g * (1.0 - fres) + (sky_rg + prm[8] * glint) * fres
-            col_b = body_b * (1.0 - fres) + (sky_rb + prm[9] * glint) * fres
+            vdh = gs.max(-(dx * lhx + dy * lhy + dz * lhz) / lhn, 0.0)
+            gg_a = gs.min(gs.sqrt(2.0 / (900.0 / (1.0 + tw / 30.0) + 2.0)), 0.08)
+            gg_a2 = gg_a * gg_a + 0.0001
+            gg_c2 = ndh * ndh
+            gg_d = gs.exp(-(1.0 - gg_c2) / (gg_c2 * gg_a2)) / (3.14159265 * gg_a2 * gg_c2 * gg_c2)
+            gg_v = 0.5 / (ndl * gs.sqrt(cosv * cosv * (1.0 - gg_a2) + gg_a2) + cosv * gs.sqrt(ndl * ndl * (1.0 - gg_a2) + gg_a2) + 1e-6)
+            gg_f = 0.02 + 0.98 * gs.pow(1.0 - vdh, 5.0)
+            glint = gs.min(gg_d * gg_v * gg_f * ndl, 60.0) * openness
+            if glint * prm[8] > 0.05 and prm[6] > 0.0:
+                # The clouds' shadow over the point
+                if prm[60] > 0.0:
+                    gc_d = (prm[61] - hz) / gs.max(prm[6], 0.02)
+                    gc_u = (hx + prm[4] * gc_d - prm[62]) / prm[64]
+                    gc_v = (hy + prm[5] * gc_d - prm[63]) / prm[64]
+                    if gc_u >= 0.0 and gc_v >= 0.0 and gc_u < prm[60] - 1.0 and gc_v < prm[60] - 1.0:
+                        glint = glint / (1.0 + 0.1125 * fmap[int(prm[56]) + int(gc_v), int(prm[57]) + int(gc_u), 0])
+                # The mountains' (soft at their edge, as on the land)
+                if prm[50] > 0.0:
+                    gm_vis = 1.0
+                    gm_t = 20.0
+                    for gm_k in range(40):
+                        gm_x = hx + prm[4] * gm_t
+                        gm_y = hy + prm[5] * gm_t
+                        gm_z = hz + prm[6] * gm_t
+                        if gm_z > prm[59] or gm_t > 30000.0:
+                            break
+                        gm_x0 = prm[48]
+                        gm_y0 = prm[49]
+                        gm_c = prm[50]
+                        gm_off = int(prm[51])
+                        gm_n = prm[52]
+                        gm_u = (gm_x - gm_x0) / gm_c - 0.5
+                        gm_v = (gm_y - gm_y0) / gm_c - 0.5
+                        if gm_u < 0.0 or gm_v < 0.0 or gm_u >= gm_n - 1.0 or gm_v >= gm_n - 1.0:
+                            gm_x0 = prm[53]
+                            gm_y0 = prm[54]
+                            gm_c = prm[55]
+                            gm_off = int(prm[56])
+                            gm_n = prm[57]
+                            gm_u = (gm_x - gm_x0) / gm_c - 0.5
+                            gm_v = (gm_y - gm_y0) / gm_c - 0.5
+                            if gm_c <= 0.0 or gm_u < 0.0 or gm_v < 0.0 or gm_u >= gm_n - 1.0 or gm_v >= gm_n - 1.0:
+                                break
+                        gm_iu = int(gm_u)
+                        gm_iv = int(gm_v)
+                        gm_fu = gm_u - float(gm_iu)
+                        gm_fv = gm_v - float(gm_iv)
+                        gm_row = gm_iv + gm_off
+                        gm_h = (fmap[gm_row, gm_iu, 0] * (1.0 - gm_fu) + fmap[gm_row, gm_iu + 1, 0] * gm_fu) * (1.0 - gm_fv) + (fmap[gm_row + 1, gm_iu, 0] * (1.0 - gm_fu) + fmap[gm_row + 1, gm_iu + 1, 0] * gm_fu) * gm_fv + prm[58]
+                        gm_gap = gm_z - gm_h + 16.0 + 0.004 * gm_t
+                        gm_vis = gs.min(gm_vis, gs.min(gs.max(gm_gap / (0.02 * gm_t + 2.0), 0.0), 1.0))
+                        if gm_vis <= 0.0:
+                            break
+                        gm_t += gs.max(gm_gap * 0.5, 0.02 * gm_t + gm_c * 0.5)
+                    glint = glint * gm_vis
+            col_r = body_r * (1.0 - fres) + sky_rr * fres + prm[7] * glint
+            col_g = body_g * (1.0 - fres) + sky_rg * fres + prm[8] * glint
+            col_b = body_b * (1.0 - fres) + sky_rb * fres + prm[9] * glint
             # Foam on the shallows of the shore and on fast water, broken up by a moving noise
             if prm[27] > 0.0:
                 nsum = 0.0

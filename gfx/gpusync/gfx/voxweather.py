@@ -75,7 +75,15 @@ class VoxelWeather:
 
     @property
     def maps(self):
-        return None if self.top is None else (self.snow, self.wet, self.top)
+        if self.top is None:
+            return None
+        if not getattr(self, "_covered", False) and self.world.water is not None:
+            # Before the first step: the ground under the water marked as such (no time passes)
+            from .kernels.kvoxweather import wx_cover
+
+            self.snow, self.wet = wx_cover(self.snow, self.wet, self.world.water.h, np.zeros(8, np.float32), device=self.device)
+            self._covered = True
+        return (self.snow, self.wet, self.top)
 
     @property
     def season(self) -> str:

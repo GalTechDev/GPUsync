@@ -35,7 +35,8 @@ def wx_top(tpl: gs.f32["ny", "nx"], index: gs.i32["nb"], mat: gs.u32["words"], d
 def wx_cover(snow: gs.f32["ny", "nx"], wet: gs.f32["ny", "nx"], water: gs.f32["ny", "nx"], prm: gs.f32["c8"]) -> (gs.f32["ny", "nx"], gs.f32["ny", "nx"]):
     """Snow depth (m) and wetness (0 to 1) of the top of each column after `prm[0]` game seconds: snowfall `prm[1]`
     (m of snow per s), melt `prm[2]` (m/s), rain `prm[3]` (wetting per s), drying `prm[4]` (per s). Where there is
-    water, no snow and fully wet."""
+    water, no snow and fully wet, marked 2 (under water: the land leaves its gloss and the sun's glint to the water's
+    surface)."""
     j, i = gs.index()
     dt = prm[0]
     s = gs.max(snow[j, i] + (prm[1] - prm[2]) * dt, 0.0)
@@ -43,10 +44,11 @@ def wx_cover(snow: gs.f32["ny", "nx"], wet: gs.f32["ny", "nx"], water: gs.f32["n
     # Melt water wets the ground
     if prm[2] > 0.0 and snow[j, i] > 0.0:
         w = w + prm[2] * dt * 200.0
+    w = gs.min(gs.max(w, 0.0), 1.0)
     if water[j, i] > 0.004:
         s = 0.0
-        w = 1.0
-    return gs.min(s, 2.0), gs.min(gs.max(w, 0.0), 1.0)
+        w = 2.0
+    return gs.min(s, 2.0), w
 
 
 @gs.kernel(grid="drops")
