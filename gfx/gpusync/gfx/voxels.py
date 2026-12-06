@@ -1150,7 +1150,7 @@ class VoxelWorld:
             out = out * np.clip((line - h) / 260.0, 0.0, 1.0) ** 0.7
             return out * np.clip((1.2 - np.hypot(gx_, gy_)) / 0.45, 0.0, 1.0)
 
-        share = by_biome({1: 0.85, 5: 0.75, 0: 0.12, 2: 0.08, 4: 0.15, 8: 0.04})
+        share = by_biome({1: 0.85, 5: 0.75, 0: 0.12, 2: 0.08, 4: 0.7, 8: 0.04})
         # (the chance of a tree on each site of the near trees' grid of 4.2 m: the far relief's single crowns as many)
         site = by_biome(CHANCE) * (h > cfg.sea_level - cfg.floor + 0.5) * (h < line)
         wood = (r1 < share) & (h > cfg.sea_level - cfg.floor + 0.5) & (h < line)

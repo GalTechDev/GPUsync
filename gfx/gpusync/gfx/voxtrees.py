@@ -67,7 +67,9 @@ MIX = {
 }
 
 
-CHANCE = {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.12, 5: 0.45, 6: 0.0, 7: 0.0, 8: 0.03}
+# (the mountains: a forest of conifers on their lower slopes, as in the Alps, thinning out toward the tree line, see
+# `_site`)
+CHANCE = {0: 0.10, 1: 0.55, 2: 0.08, 3: 0.04, 4: 0.5, 5: 0.45, 6: 0.0, 7: 0.0, 8: 0.03}
 CONIFERS = (("spruce", 0.65), ("pine", 0.35))
 
 
