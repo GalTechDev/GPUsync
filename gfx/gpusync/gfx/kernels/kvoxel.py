@@ -428,6 +428,7 @@ def vox_render(
     hd_ = (hd_ ^ (hd_ >> gs.u32(15))) * gs.u32(2246822519)
     hd_ = hd_ ^ (hd_ >> gs.u32(13))
     dith = float(hd_ & gs.u32(65535)) / 65536.0
+    cr_j = float((hd_ >> gs.u32(16)) & gs.u32(65535)) / 65536.0
     wsz_x = float(bxn * 8) * vs
     wsz_y = float(byn * 8) * vs
     ob_on = prm[62] > 0.5 and objs[0] > 0
@@ -1391,11 +1392,10 @@ def vox_render(
                 csh_t11 = far[csh_r0 + 1, csh_c0 + 1, 0]
                 csh_tau = (csh_t00 * (1.0 - csh_fu) + csh_t01 * csh_fu) * (1.0 - csh_fv) + (csh_t10 * (1.0 - csh_fu) + csh_t11 * csh_fu) * csh_fv
                 csh_cs = 1.0 / (1.0 + 0.1125 * csh_tau)
-        msh_vis = msh_vis * csh_cs
-        cosine = cosine * msh_vis
-        sun_r = sun_r * msh_vis
-        sun_g = sun_g * msh_vis
-        sun_b = sun_b * msh_vis
+        cosine = cosine * msh_vis * csh_cs
+        sun_r = sun_r * msh_vis * csh_cs
+        sun_g = sun_g * msh_vis * csh_cs
+        sun_b = sun_b * msh_vis * csh_cs
         col_r = alb_r * (prm[7] * cosine / 3.14159265 + amb_r)
         col_g = alb_g * (prm[8] * cosine / 3.14159265 + amb_g)
         col_b = alb_b * (prm[9] * cosine / 3.14159265 + amb_b)
@@ -1500,7 +1500,34 @@ def vox_render(
             ap_ravg = 8000.0 * (ap_r0 - gs.exp(-ap_h1 / 8000.0)) / (ap_h1 - ap_h0)
         ap_tm = (hit_t * vs) * (ap_avg / prm[16] + prm[116] * ap_mavg / 1200.0)
         ap_tr = (hit_t * vs) * ap_ravg * prm[120]
-        ap_v = 0.15 + 0.85 * (0.5 * msh_vis + 0.5 * prm[122])
+        # Shafts of sunlight between the clouds: the share of the haze along the view lit past the clouds (their
+        # shadow map, `prm[95]`), each sample weighted by the haze there and its light reaching the eye; dithered
+        apc_cv = 1.0
+        if prm[95] > 0.0 and prm[6] > 0.02:
+            apc_len = gs.min(hit_t * vs, 20000.0)
+            apc_sw = 0.0
+            apc_sv = 0.0
+            for apc_k in range(12):
+                apc_s = apc_len * (float(apc_k) + cr_j) / 12.0
+                apc_z = prm[66] + vdz * apc_s
+                apc_w = gs.exp(-gs.max(apc_z - prm[47], 0.0) / prm[106] - apc_s / prm[16])
+                apc_t = 1.0
+                apc_d = (prm[119] - apc_z) / prm[6]
+                apc_u = (prm[64] + vdx * apc_s + prm[4] * apc_d - prm[125]) / prm[127] - 0.5
+                apc_v = (prm[65] + vdy * apc_s + prm[5] * apc_d - prm[126]) / prm[127] - 0.5
+                if apc_u >= 0.0 and apc_v >= 0.0 and apc_u < prm[95] - 1.0 and apc_v < prm[95] - 1.0:
+                    apc_iu = int(apc_u)
+                    apc_iv = int(apc_v)
+                    apc_fu = apc_u - float(apc_iu)
+                    apc_fv = apc_v - float(apc_iv)
+                    apc_r0 = int(prm[110]) + apc_iv
+                    apc_c0 = int(prm[111]) + apc_iu
+                    apc_tau = (far[apc_r0, apc_c0, 0] * (1.0 - apc_fu) + far[apc_r0, apc_c0 + 1, 0] * apc_fu) * (1.0 - apc_fv) + (far[apc_r0 + 1, apc_c0, 0] * (1.0 - apc_fu) + far[apc_r0 + 1, apc_c0 + 1, 0] * apc_fu) * apc_fv
+                    apc_t = 1.0 / (1.0 + 0.1125 * apc_tau)
+                apc_sw += apc_w
+                apc_sv += apc_w * apc_t
+            apc_cv = apc_sv / gs.max(apc_sw, 1e-12)
+        ap_v = 0.15 + 0.85 * apc_cv * (0.5 * msh_vis + 0.5 * prm[122])
         ap_fr = gs.exp(-(ap_tm + ap_tr * 5.8e-6))
         ap_fg = gs.exp(-(ap_tm + ap_tr * 13.5e-6))
         ap_fb = gs.exp(-(ap_tm + ap_tr * 33.1e-6))
@@ -1939,8 +1966,7 @@ def vox_render(
                     fcsh_t11 = far[fcsh_r0 + 1, fcsh_c0 + 1, 0]
                     fcsh_tau = (fcsh_t00 * (1.0 - fcsh_fu) + fcsh_t01 * fcsh_fu) * (1.0 - fcsh_fv) + (fcsh_t10 * (1.0 - fcsh_fu) + fcsh_t11 * fcsh_fu) * fcsh_fv
                     fcsh_cs = 1.0 / (1.0 + 0.1125 * fcsh_tau)
-            fsh_vis = fsh_vis * fcsh_cs
-            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0) * fsh_vis
+            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0) * fsh_vis * fcsh_cs
             # (the columns at the map's own heights, as wide as the cubes: the steps of the cubes are where the
             # heights cross the grid of the cubes, not the land's (a flat beach casts no shadows); from the point
             # met, as high above or below its column's top there)
@@ -2378,7 +2404,34 @@ def vox_render(
                 apf_ravg = 8000.0 * (apf_r0 - gs.exp(-apf_h1 / 8000.0)) / (apf_h1 - apf_h0)
             apf_tm = tm * (apf_avg / prm[16] + prm[116] * apf_mavg / 1200.0)
             apf_tr = tm * apf_ravg * prm[120]
-            apf_v = 0.15 + 0.85 * (0.5 * fsh_vis + 0.5 * prm[122])
+            # Shafts of sunlight between the clouds: the share of the haze along the view lit past the clouds (their
+            # shadow map, `prm[95]`), each sample weighted by the haze there and its light reaching the eye; dithered
+            apfc_cv = 1.0
+            if prm[95] > 0.0 and prm[6] > 0.02:
+                apfc_len = gs.min(tm, 20000.0)
+                apfc_sw = 0.0
+                apfc_sv = 0.0
+                for apfc_k in range(12):
+                    apfc_s = apfc_len * (float(apfc_k) + cr_j) / 12.0
+                    apfc_z = prm[66] + vdz * apfc_s
+                    apfc_w = gs.exp(-gs.max(apfc_z - prm[47], 0.0) / prm[106] - apfc_s / prm[16])
+                    apfc_t = 1.0
+                    apfc_d = (prm[119] - apfc_z) / prm[6]
+                    apfc_u = (prm[64] + vdx * apfc_s + prm[4] * apfc_d - prm[125]) / prm[127] - 0.5
+                    apfc_v = (prm[65] + vdy * apfc_s + prm[5] * apfc_d - prm[126]) / prm[127] - 0.5
+                    if apfc_u >= 0.0 and apfc_v >= 0.0 and apfc_u < prm[95] - 1.0 and apfc_v < prm[95] - 1.0:
+                        apfc_iu = int(apfc_u)
+                        apfc_iv = int(apfc_v)
+                        apfc_fu = apfc_u - float(apfc_iu)
+                        apfc_fv = apfc_v - float(apfc_iv)
+                        apfc_r0 = int(prm[110]) + apfc_iv
+                        apfc_c0 = int(prm[111]) + apfc_iu
+                        apfc_tau = (far[apfc_r0, apfc_c0, 0] * (1.0 - apfc_fu) + far[apfc_r0, apfc_c0 + 1, 0] * apfc_fu) * (1.0 - apfc_fv) + (far[apfc_r0 + 1, apfc_c0, 0] * (1.0 - apfc_fu) + far[apfc_r0 + 1, apfc_c0 + 1, 0] * apfc_fu) * apfc_fv
+                        apfc_t = 1.0 / (1.0 + 0.1125 * apfc_tau)
+                    apfc_sw += apfc_w
+                    apfc_sv += apfc_w * apfc_t
+                apfc_cv = apfc_sv / gs.max(apfc_sw, 1e-12)
+            apf_v = 0.15 + 0.85 * apfc_cv * (0.5 * fsh_vis + 0.5 * prm[122])
             apf_fr = gs.exp(-(apf_tm + apf_tr * 5.8e-6))
             apf_fg = gs.exp(-(apf_tm + apf_tr * 13.5e-6))
             apf_fb = gs.exp(-(apf_tm + apf_tr * 33.1e-6))
@@ -2439,7 +2492,34 @@ def vox_render(
                 aps_ravg = 8000.0 * (aps_r0 - gs.exp(-aps_h1 / 8000.0)) / (aps_h1 - aps_h0)
             aps_tm = ts * (aps_avg / prm[16] + prm[116] * aps_mavg / 1200.0)
             aps_tr = ts * aps_ravg * prm[120]
-            aps_v = 0.15 + 0.85 * (0.5 + 0.5 * prm[122])
+            # Shafts of sunlight between the clouds: the share of the haze along the view lit past the clouds (their
+            # shadow map, `prm[95]`), each sample weighted by the haze there and its light reaching the eye; dithered
+            apsc_cv = 1.0
+            if prm[95] > 0.0 and prm[6] > 0.02:
+                apsc_len = gs.min(ts, 20000.0)
+                apsc_sw = 0.0
+                apsc_sv = 0.0
+                for apsc_k in range(12):
+                    apsc_s = apsc_len * (float(apsc_k) + cr_j) / 12.0
+                    apsc_z = prm[66] + vdz * apsc_s
+                    apsc_w = gs.exp(-gs.max(apsc_z - prm[47], 0.0) / prm[106] - apsc_s / prm[16])
+                    apsc_t = 1.0
+                    apsc_d = (prm[119] - apsc_z) / prm[6]
+                    apsc_u = (prm[64] + vdx * apsc_s + prm[4] * apsc_d - prm[125]) / prm[127] - 0.5
+                    apsc_v = (prm[65] + vdy * apsc_s + prm[5] * apsc_d - prm[126]) / prm[127] - 0.5
+                    if apsc_u >= 0.0 and apsc_v >= 0.0 and apsc_u < prm[95] - 1.0 and apsc_v < prm[95] - 1.0:
+                        apsc_iu = int(apsc_u)
+                        apsc_iv = int(apsc_v)
+                        apsc_fu = apsc_u - float(apsc_iu)
+                        apsc_fv = apsc_v - float(apsc_iv)
+                        apsc_r0 = int(prm[110]) + apsc_iv
+                        apsc_c0 = int(prm[111]) + apsc_iu
+                        apsc_tau = (far[apsc_r0, apsc_c0, 0] * (1.0 - apsc_fu) + far[apsc_r0, apsc_c0 + 1, 0] * apsc_fu) * (1.0 - apsc_fv) + (far[apsc_r0 + 1, apsc_c0, 0] * (1.0 - apsc_fu) + far[apsc_r0 + 1, apsc_c0 + 1, 0] * apsc_fu) * apsc_fv
+                        apsc_t = 1.0 / (1.0 + 0.1125 * apsc_tau)
+                    apsc_sw += apsc_w
+                    apsc_sv += apsc_w * apsc_t
+                apsc_cv = apsc_sv / gs.max(apsc_sw, 1e-12)
+            aps_v = 0.15 + 0.85 * apsc_cv * (0.5 + 0.5 * prm[122])
             aps_fr = gs.exp(-(aps_tm + aps_tr * 5.8e-6))
             aps_fg = gs.exp(-(aps_tm + aps_tr * 13.5e-6))
             aps_fb = gs.exp(-(aps_tm + aps_tr * 33.1e-6))
@@ -2485,6 +2565,56 @@ def vox_render(
         sun_b = 0.0
         face = -1
     # Sunlight on the face relative to `mod` (× the sun's irradiance), its sign the visibility of this frame's sample
+    # The sky through the shafts: the haze up to the clouds (or 20 km) lit by the sun only past them; the share of
+    # its light lost in their shadow taken from the sky (the sky table holds that air lit everywhere)
+    if hit_cell < 0 and far_hit == 0 and sea_hit == 0 and prm[95] > 0.0 and prm[6] > 0.02:
+        sk_len = 20000.0
+        if vdz > 0.0:
+            sk_len = gs.min((prm[119] + 1500.0 - prm[66]) / vdz, 20000.0)
+        if sk_len > 0.0:
+            # Shafts of sunlight between the clouds: the share of the haze along the view lit past the clouds (their
+            # shadow map, `prm[95]`), each sample weighted by the haze there and its light reaching the eye; dithered
+            skc_cv = 1.0
+            if prm[95] > 0.0 and prm[6] > 0.02:
+                skc_len = gs.min(sk_len, 20000.0)
+                skc_sw = 0.0
+                skc_sv = 0.0
+                for skc_k in range(12):
+                    skc_s = skc_len * (float(skc_k) + cr_j) / 12.0
+                    skc_z = prm[66] + vdz * skc_s
+                    skc_w = gs.exp(-gs.max(skc_z - prm[47], 0.0) / prm[106] - skc_s / prm[16])
+                    skc_t = 1.0
+                    skc_d = (prm[119] - skc_z) / prm[6]
+                    skc_u = (prm[64] + vdx * skc_s + prm[4] * skc_d - prm[125]) / prm[127] - 0.5
+                    skc_v = (prm[65] + vdy * skc_s + prm[5] * skc_d - prm[126]) / prm[127] - 0.5
+                    if skc_u >= 0.0 and skc_v >= 0.0 and skc_u < prm[95] - 1.0 and skc_v < prm[95] - 1.0:
+                        skc_iu = int(skc_u)
+                        skc_iv = int(skc_v)
+                        skc_fu = skc_u - float(skc_iu)
+                        skc_fv = skc_v - float(skc_iv)
+                        skc_r0 = int(prm[110]) + skc_iv
+                        skc_c0 = int(prm[111]) + skc_iu
+                        skc_tau = (far[skc_r0, skc_c0, 0] * (1.0 - skc_fu) + far[skc_r0, skc_c0 + 1, 0] * skc_fu) * (1.0 - skc_fv) + (far[skc_r0 + 1, skc_c0, 0] * (1.0 - skc_fu) + far[skc_r0 + 1, skc_c0 + 1, 0] * skc_fu) * skc_fv
+                        skc_t = 1.0 / (1.0 + 0.1125 * skc_tau)
+                    skc_sw += skc_w
+                    skc_sv += skc_w * skc_t
+                skc_cv = skc_sv / gs.max(skc_sw, 1e-12)
+            sk_h0 = gs.max(prm[66] - prm[47], 0.0)
+            sk_h1 = gs.max(prm[66] + vdz * sk_len - prm[47], 0.0)
+            sk_avg = gs.exp(-sk_h0 / prm[106])
+            sk_ravg = gs.exp(-sk_h0 / 8000.0)
+            if gs.abs(sk_h1 - sk_h0) > 1.0:
+                sk_avg = prm[106] * (gs.exp(-sk_h0 / prm[106]) - gs.exp(-sk_h1 / prm[106])) / (sk_h1 - sk_h0)
+                sk_ravg = 8000.0 * (gs.exp(-sk_h0 / 8000.0) - gs.exp(-sk_h1 / 8000.0)) / (sk_h1 - sk_h0)
+            sk_tm = sk_len * sk_avg / prm[16]
+            sk_tr = sk_len * sk_ravg * prm[120]
+            sk_dv = 0.85 * (0.5 + 0.5 * prm[122]) * (1.0 - skc_cv)
+            sk_lr = (1.0 - gs.exp(-(sk_tm + sk_tr * 5.8e-6))) * prm[7] * (sk_tr * 5.8e-6 * hz_pr + sk_tm * hz_pm) / gs.max(sk_tr * 5.8e-6 + sk_tm, 1e-9) * sk_dv
+            sk_lg = (1.0 - gs.exp(-(sk_tm + sk_tr * 13.5e-6))) * prm[8] * (sk_tr * 13.5e-6 * hz_pr + sk_tm * hz_pm) / gs.max(sk_tr * 13.5e-6 + sk_tm, 1e-9) * sk_dv
+            sk_lb = (1.0 - gs.exp(-(sk_tm + sk_tr * 33.1e-6))) * prm[9] * (sk_tr * 33.1e-6 * hz_pr + sk_tm * hz_pm) / gs.max(sk_tr * 33.1e-6 + sk_tm, 1e-9) * sk_dv
+            out_r = gs.max(out_r - sk_lr, out_r * 0.35)
+            out_g = gs.max(out_g - sk_lg, out_g * 0.35)
+            out_b = gs.max(out_b - sk_lb, out_b * 0.35)
     sunk = sun_g / gs.max(mod_g, 1e-12) / gs.max(prm[8], 1e-12) if mod_g > 0.0 else 0.0
     if lit <= 0.0:
         sunk = -sunk - 1e-9
