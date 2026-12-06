@@ -256,7 +256,7 @@ class VoxelWater:
         if half is None or half.shape != (hh // 2, ww // 2):
             self._half = half = np.zeros((hh // 2, ww // 2), np.float32)
         zb, cover = vw_splat(self.state, half, cam_gpu, np.array([0.035, 0, 0, 0], np.float32), device=dev)
-        prm = np.zeros(48, np.float32)
+        prm = np.zeros(80, np.float32)
         prm[0], prm[1], prm[2], prm[3] = self.cell, TILE, WET, self.time % 3600.0
         prm[4:7], prm[7:10], prm[10:13] = light["dir"], light["irradiance"], light["down"]
         prm[13], prm[14], prm[15:18] = haze, light["sky_scale"], light["night_sky"]
@@ -280,5 +280,20 @@ class VoxelWater:
         prm[39:42] = getattr(w_, "aerial", (0.68, 0.78, 1.0))
         prm[42] = getattr(w_, "haze_height", 1100.0)
         prm[43] = getattr(w_, "mist_now", 0.0)
+        # The far relief's maps, for what the water mirrors off the image (the world's own, in its frame)
+        far = None
+        if self.reflections > 0.0:
+            arr, _, coarse, offset = w_.far_terrain()
+            prm[48:51], prm[51], prm[52] = coarse, w_.FINE_CELLS, w_.FAR_CELLS
+            prm[53:56], prm[56], prm[57] = w_._far_vast, w_.FINE_CELLS + w_.FAR_CELLS, w_.VAST_CELLS
+            prm[58], prm[59] = offset, w_._far_top
+            csh = getattr(w_, "cloud_shadow", None)
+            if csh is not None:
+                prm[60], prm[61], prm[62:65] = float(min(csh[0].shape)), csh[4], csh[1:4]
+            far = getattr(w_, "_far_land", (arr,))[0]
+        if far is None:
+            if getattr(self, "_no_far", None) is None:
+                self._no_far = upload_f32(np.zeros((2, 2, 4), np.float32), device=dev)
+            far = self._no_far
         return vw_render(r, g, b, dist, srf, tiles, self.h, self.vx, self.vy, zb, cover, self.world._palette, sky._sky, cam_gpu, upload_f32(prm, device=dev), ls,
-                         self.shore(), device=dev)  # fmt: skip
+                         self.shore(), far, device=dev)  # fmt: skip

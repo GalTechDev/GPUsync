@@ -507,9 +507,10 @@ def vw_render(
     palette: gs.f32["c256", "c8"],
     sky: gs.f32["sr", "sc", "c3"],
     cam: gs.f32["c16"],
-    prm: gs.f32["c48"],
+    prm: gs.f32["c80"],
     ls: gs.f32["lz", "ly", "lx"],
     sea_d: gs.f32["ny", "nx"],
+    fmap: gs.f32["fy", "fx", "fc"],
 ) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"]):
     """The image with the water: radiance (RGB) and distance (m) of what each pixel sees first.
 
@@ -522,7 +523,16 @@ def vw_render(
     15-17 night sky, 18-20 extinction of the water (1/m, RGB), 21-23 albedo of the water body (scattering), 24 ripple
     strength, 25 farthest water (m), 26 caustic strength, 27 foam strength, 28 particles drawn (0 / 1), 29 radiance of the flames, 30 weight of the reflections of the terrain (screen space), 31 rain on the surface (rings, 0 to 1), 32-34 first cell of
     the light volume `ls` (sky openness), 35 its cell size (m; 0: none): in a tunnel or a cave the surface mirrors
-    no sky and gets no sun; 36 sea level (m), 37 open sea beyond the grid (1), 38 waves of the sea (0: calm; 1: a swell, breakers on its shores)."""
+    no sky and gets no sun; 36 sea level (m), 37 open sea beyond the grid (1), 38 waves of the sea (0: calm; 1: a swell, breakers on its shores),
+    39-41 tint of the haze, 42 its scale height (m), 43 mist low down.
+
+    Reflections: the terrain image along the reflected ray (screen space, some 40 m); beyond, what the image shows in
+    the reflected direction (far away a mirror shows the land as the eye sees it, the parallax of the water point
+    corrected in three passes); off the image, the reflected ray marched over the far relief's maps (`fmap`, see
+    `VoxelWorld.far_terrain`: 48-50 corner and cell of the coarse map (m; 0: none), 51 its first row, 52 its side,
+    53-55 the vast map's corner and cell, 56 its first row, 57 its side, 58 the maps' heights to this frame (m), 59
+    their highest summit), its ground shaded by its albedo and the sun (60: side of the clouds' shadow map in `fmap`
+    beside the vast map, 0: none; 61 its plane, 62-64 its corner and cell, m), hazed over the way."""
     py, px = gs.index()
     hh = r.shape[0]
     ww = r.shape[1]
@@ -906,6 +916,7 @@ def vw_render(
                 tr = 0.05
                 before = 0
                 lo_r = 0.0
+                got = 0
                 for sr in range(28):
                     tr += step
                     step = gs.min(step * 1.15, 4.0)
@@ -957,9 +968,116 @@ def vw_render(
                             sky_rr = sky_rr * (1.0 - conf) + r[syp, sxp] * conf
                             sky_rg = sky_rg * (1.0 - conf) + g[syp, sxp] * conf
                             sky_rb = sky_rb * (1.0 - conf) + b[syp, sxp] * conf
+                            got = 1
                             break
                     before = behind
                     lo_r = tr
+                # Farther: what the image shows in the reflected direction (far away, the mirror shows the land as the
+                # eye sees it), the parallax of the water point corrected: the direction from the eye to where the
+                # reflected ray would be at the distance seen there, three times
+                if got == 0 and uz > 0.0:
+                    mdx = ux
+                    mdy = uy
+                    mdz = uz
+                    mfx = -1.0
+                    mfy = -1.0
+                    mseen = 0.0
+                    for mk in range(3):
+                        mzf = mdx * cam[3] + mdy * cam[4] + mdz * cam[5]
+                        if mzf < 0.05:
+                            mfx = -1.0
+                            break
+                        mfx = ((mdx * cam[6] + mdy * cam[7] + mdz * cam[8]) / mzf / (aspect * cam[12]) + 1.0) * 0.5 * float(ww)
+                        mfy = (1.0 - (mdx * cam[9] + mdy * cam[10] + mdz * cam[11]) / mzf / cam[12]) * 0.5 * float(hh)
+                        if mfx < 0.0 or mfy < 0.0 or mfx >= float(ww) or mfy >= float(hh):
+                            mfx = -1.0
+                            break
+                        mseen = dist[int(mfy), int(mfx)]
+                        if mseen >= 1e29:
+                            break
+                        mpx = hx + ux * mseen - ox
+                        mpy = hy + uy * mseen - oy
+                        mpz = hz + uz * mseen - oz
+                        mpn = gs.sqrt(mpx * mpx + mpy * mpy + mpz * mpz)
+                        mdx = mpx / mpn
+                        mdy = mpy / mpn
+                        mdz = mpz / mpn
+                    if mfx >= 0.0:
+                        got = 1
+                        if mseen > 30.0 and mseen < 1e29:
+                            mbd = gs.min(gs.min(mfx, float(ww) - mfx), gs.min(mfy, float(hh) - mfy)) / (0.08 * float(hh))
+                            mconf = gs.min(mbd, 1.0) * gs.min((mseen - 30.0) / 30.0, 1.0) * prm[30]
+                            sky_rr = sky_rr * (1.0 - mconf) + r[int(mfy), int(mfx)] * mconf
+                            sky_rg = sky_rg * (1.0 - mconf) + g[int(mfy), int(mfx)] * mconf
+                            sky_rb = sky_rb * (1.0 - mconf) + b[int(mfy), int(mfx)] * mconf
+                # Off the image: the reflected ray marched over the far relief's maps (coarse, then vast); the ground
+                # met lit by the sun and the sky, by its mean albedo (a wood: its crowns), hazed over the way
+                if got == 0 and uz > 0.0 and prm[50] > 0.0:
+                    rf_t = 30.0
+                    for rf_k in range(48):
+                        rf_x = hx + ux * rf_t
+                        rf_y = hy + uy * rf_t
+                        rf_z = hz + uz * rf_t
+                        if rf_z > prm[59] or rf_t > 40000.0:
+                            break
+                        rf_x0 = prm[48]
+                        rf_y0 = prm[49]
+                        rf_c = prm[50]
+                        rf_off = int(prm[51])
+                        rf_n = prm[52]
+                        rf_u = (rf_x - rf_x0) / rf_c - 0.5
+                        rf_v = (rf_y - rf_y0) / rf_c - 0.5
+                        if rf_u < 0.0 or rf_v < 0.0 or rf_u >= rf_n - 1.0 or rf_v >= rf_n - 1.0:
+                            rf_x0 = prm[53]
+                            rf_y0 = prm[54]
+                            rf_c = prm[55]
+                            rf_off = int(prm[56])
+                            rf_n = prm[57]
+                            rf_u = (rf_x - rf_x0) / rf_c - 0.5
+                            rf_v = (rf_y - rf_y0) / rf_c - 0.5
+                            if rf_c <= 0.0 or rf_u < 0.0 or rf_v < 0.0 or rf_u >= rf_n - 1.0 or rf_v >= rf_n - 1.0:
+                                break
+                        rf_iu = int(rf_u)
+                        rf_iv = int(rf_v)
+                        rf_fu = rf_u - float(rf_iu)
+                        rf_fv = rf_v - float(rf_iv)
+                        rf_row = rf_iv + rf_off
+                        rf_h = (fmap[rf_row, rf_iu, 0] * (1.0 - rf_fu) + fmap[rf_row, rf_iu + 1, 0] * rf_fu) * (1.0 - rf_fv) + (fmap[rf_row + 1, rf_iu, 0] * (1.0 - rf_fu) + fmap[rf_row + 1, rf_iu + 1, 0] * rf_fu) * rf_fv + prm[58]
+                        if rf_z < rf_h:
+                            rf_sl = (fmap[rf_row, rf_iu + 1, 0] - fmap[rf_row, rf_iu, 0]) / rf_c
+                            rf_sk = (fmap[rf_row + 1, rf_iu, 0] - fmap[rf_row, rf_iu, 0]) / rf_c
+                            rf_nz = 1.0 / gs.sqrt(rf_sl * rf_sl + rf_sk * rf_sk + 1.0)
+                            rf_ju = rf_iu + (1 if rf_fu > 0.5 else 0)
+                            rf_jv = rf_row + (1 if rf_fv > 0.5 else 0)
+                            rf_pk = int(fmap[rf_jv, rf_ju, 3])
+                            rf_ar = float(rf_pk % 256) / 255.0
+                            rf_ag = float((rf_pk // 256) % 256) / 255.0
+                            rf_ab = float(rf_pk // 65536) / 255.0
+                            rf_ar = rf_ar * rf_ar
+                            rf_ag = rf_ag * rf_ag
+                            rf_ab = rf_ab * rf_ab
+                            rf_code = int(fmap[rf_jv, rf_ju, 1])
+                            if (rf_code // 16) % 2 == 1:
+                                # A wood: its crowns (conifers dark, broadleaves lighter: the voxels' leaves)
+                                rf_sp = (rf_code // 8192) % 8
+                                rf_m = 7 if rf_sp == 1 else (42 if rf_sp == 2 else (43 if rf_sp == 3 else (22 if rf_sp == 4 else (45 if rf_sp == 5 else (44 if rf_sp == 6 else 7)))))
+                                rf_ar = palette[rf_m, 0]
+                                rf_ag = palette[rf_m, 1]
+                                rf_ab = palette[rf_m, 2]
+                            rf_sun = gs.max(-rf_sl * rf_nz * prm[4] - rf_sk * rf_nz * prm[5] + rf_nz * prm[6], 0.0) / 3.14159265
+                            if prm[60] > 0.0 and prm[6] > 0.02:
+                                rf_cd = (prm[61] - rf_z) / prm[6]
+                                rf_cu = (rf_x + prm[4] * rf_cd - prm[62]) / prm[64]
+                                rf_cv = (rf_y + prm[5] * rf_cd - prm[63]) / prm[64]
+                                if rf_cu >= 0.0 and rf_cv >= 0.0 and rf_cu < prm[60] - 1.0 and rf_cv < prm[60] - 1.0:
+                                    rf_sun = rf_sun / (1.0 + 0.1125 * fmap[int(prm[56]) + int(rf_cv), int(prm[57]) + int(rf_cu), 0])
+                            rf_sky = 0.5 + 0.5 * rf_nz
+                            rf_fd = gs.exp(-rf_t * (gs.exp(-gs.max(rf_z - prm[36], 0.0) / gs.max(prm[42], 1.0)) / prm[13] + prm[43] / 1200.0))
+                            sky_rr = rf_ar * (prm[7] * rf_sun + prm[10] * rf_sky) * rf_fd + sky_rr * prm[39] * (1.0 - rf_fd)
+                            sky_rg = rf_ag * (prm[8] * rf_sun + prm[11] * rf_sky) * rf_fd + sky_rg * prm[40] * (1.0 - rf_fd)
+                            sky_rb = rf_ab * (prm[9] * rf_sun + prm[12] * rf_sky) * rf_fd + sky_rb * prm[41] * (1.0 - rf_fd)
+                            break
+                        rf_t += gs.max((rf_z - rf_h) * 0.5, 0.02 * rf_t + rf_c * 0.5)
             # Refraction: the terrain image looked up beside the pixel, along the slope of the surface
             push = gs.min(gs.max(scene - tw, 0.0), 1.5) * 0.25 * 0.5 * float(hh) / (gs.max(tw, 0.5) * cam[12])
             # Bent toward the inside: against the tilt of the surface (zero on calm water)

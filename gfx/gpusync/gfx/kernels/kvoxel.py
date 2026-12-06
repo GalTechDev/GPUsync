@@ -1419,7 +1419,8 @@ def vox_render(
             col_g = col_g * (1.0 - gloss)
             col_b = col_b * (1.0 - gloss)
             # The mountains mirrored: the ray reflected off the still water marched over the relief's maps (coarse, then vast);
-            # what it meets shaded simply (snow, rock, meadow by the altitude), hazed over its way; else the sky
+            # what it meets shaded simply (its ground's mean albedo, a wood's crowns, the sun on its slope), hazed over its
+            # way; else the sky
             lrf_r = sky_r
             lrf_g = sky_g
             lrf_b = sky_b
@@ -1458,22 +1459,36 @@ def vox_render(
                         lrf_sl = (far[lrf_row, lrf_iu + 1, 0] - far[lrf_row, lrf_iu, 0]) / lrf_c
                         lrf_sk = (far[lrf_row + 1, lrf_iu, 0] - far[lrf_row, lrf_iu, 0]) / lrf_c
                         lrf_nz = 1.0 / gs.sqrt(lrf_sl * lrf_sl + lrf_sk * lrf_sk + 1.0)
-                        lrf_ar = 0.30
-                        lrf_ag = 0.29
-                        lrf_ab = 0.27
-                        if lrf_h > prm[80] and lrf_nz > 0.5:
-                            lrf_ar = 0.8
-                            lrf_ag = 0.83
-                            lrf_ab = 0.88
-                        elif lrf_nz > 0.6:
-                            lrf_ar = 0.08
-                            lrf_ag = 0.14
-                            lrf_ab = 0.05
+                        # The ground there by its mean albedo, a wood by its crowns (the far relief's own colours)
+                        lrf_ju = lrf_iu + (1 if lrf_fu > 0.5 else 0)
+                        lrf_jv = lrf_row + (1 if lrf_fv > 0.5 else 0)
+                        lrf_pk = int(far[lrf_jv, lrf_ju, 3])
+                        lrf_ar = float(lrf_pk % 256) / 255.0
+                        lrf_ag = float((lrf_pk // 256) % 256) / 255.0
+                        lrf_ab = float(lrf_pk // 65536) / 255.0
+                        lrf_ar = lrf_ar * lrf_ar
+                        lrf_ag = lrf_ag * lrf_ag
+                        lrf_ab = lrf_ab * lrf_ab
+                        lrf_code = int(far[lrf_jv, lrf_ju, 1])
+                        if (lrf_code // 16) % 2 == 1:
+                            lrf_sp = (lrf_code // 8192) % 8
+                            lrf_m = 7 if lrf_sp == 1 else (42 if lrf_sp == 2 else (43 if lrf_sp == 3 else (22 if lrf_sp == 4 else (45 if lrf_sp == 5 else (44 if lrf_sp == 6 else 7)))))
+                            lrf_ar = palette[lrf_m, 0]
+                            lrf_ag = palette[lrf_m, 1]
+                            lrf_ab = palette[lrf_m, 2]
                         lrf_sun = gs.max(-lrf_sl * lrf_nz * prm[4] - lrf_sk * lrf_nz * prm[5] + lrf_nz * prm[6], 0.0) / 3.14159265
+                        # (in the clouds' shadow there too)
+                        if prm[95] > 0.0 and prm[6] > 0.02:
+                            lrf_cd = (prm[119] - lrf_z) / prm[6]
+                            lrf_cu = (lrf_x + prm[4] * lrf_cd - prm[125]) / prm[127]
+                            lrf_cv = (lrf_y + prm[5] * lrf_cd - prm[126]) / prm[127]
+                            if lrf_cu >= 0.0 and lrf_cv >= 0.0 and lrf_cu < prm[95] - 1.0 and lrf_cv < prm[95] - 1.0:
+                                lrf_sun = lrf_sun / (1.0 + 0.1125 * far[int(prm[110]) + int(lrf_cv), int(prm[111]) + int(lrf_cu), 0])
                         lrf_fd = gs.exp(-lrf_t / prm[16])
-                        lrf_r = lrf_ar * (prm[7] * lrf_sun + prm[10]) * lrf_fd + sky_r * prm[103] * (1.0 - lrf_fd)
-                        lrf_g = lrf_ag * (prm[8] * lrf_sun + prm[11]) * lrf_fd + sky_g * prm[104] * (1.0 - lrf_fd)
-                        lrf_b = lrf_ab * (prm[9] * lrf_sun + prm[12]) * lrf_fd + sky_b * prm[105] * (1.0 - lrf_fd)
+                        lrf_sky = 0.5 + 0.5 * lrf_nz
+                        lrf_r = lrf_ar * (prm[7] * lrf_sun + prm[10] * lrf_sky) * lrf_fd + sky_r * prm[103] * (1.0 - lrf_fd)
+                        lrf_g = lrf_ag * (prm[8] * lrf_sun + prm[11] * lrf_sky) * lrf_fd + sky_g * prm[104] * (1.0 - lrf_fd)
+                        lrf_b = lrf_ab * (prm[9] * lrf_sun + prm[12] * lrf_sky) * lrf_fd + sky_b * prm[105] * (1.0 - lrf_fd)
                         break
                     lrf_t += gs.max((lrf_z - lrf_h) * 0.5, 0.02 * lrf_t + lrf_c * 0.5)
             mir_r = lrf_r
@@ -2315,7 +2330,8 @@ def vox_render(
             if bio == 10:
                 # A mountain lake: deep green-blue water, the sky mirrored more at grazing angles
                 # The mountains mirrored: the ray reflected off the still water marched over the relief's maps (coarse, then vast);
-                # what it meets shaded simply (snow, rock, meadow by the altitude), hazed over its way; else the sky
+                # what it meets shaded simply (its ground's mean albedo, a wood's crowns, the sun on its slope), hazed over
+                # its way; else the sky
                 frf_r = sky_r
                 frf_g = sky_g
                 frf_b = sky_b
@@ -2354,22 +2370,36 @@ def vox_render(
                             frf_sl = (far[frf_row, frf_iu + 1, 0] - far[frf_row, frf_iu, 0]) / frf_c
                             frf_sk = (far[frf_row + 1, frf_iu, 0] - far[frf_row, frf_iu, 0]) / frf_c
                             frf_nz = 1.0 / gs.sqrt(frf_sl * frf_sl + frf_sk * frf_sk + 1.0)
-                            frf_ar = 0.30
-                            frf_ag = 0.29
-                            frf_ab = 0.27
-                            if frf_h > prm[80] and frf_nz > 0.5:
-                                frf_ar = 0.8
-                                frf_ag = 0.83
-                                frf_ab = 0.88
-                            elif frf_nz > 0.6:
-                                frf_ar = 0.08
-                                frf_ag = 0.14
-                                frf_ab = 0.05
+                            # The ground there by its mean albedo, a wood by its crowns (the far relief's own colours)
+                            frf_ju = frf_iu + (1 if frf_fu > 0.5 else 0)
+                            frf_jv = frf_row + (1 if frf_fv > 0.5 else 0)
+                            frf_pk = int(far[frf_jv, frf_ju, 3])
+                            frf_ar = float(frf_pk % 256) / 255.0
+                            frf_ag = float((frf_pk // 256) % 256) / 255.0
+                            frf_ab = float(frf_pk // 65536) / 255.0
+                            frf_ar = frf_ar * frf_ar
+                            frf_ag = frf_ag * frf_ag
+                            frf_ab = frf_ab * frf_ab
+                            frf_code = int(far[frf_jv, frf_ju, 1])
+                            if (frf_code // 16) % 2 == 1:
+                                frf_sp = (frf_code // 8192) % 8
+                                frf_m = 7 if frf_sp == 1 else (42 if frf_sp == 2 else (43 if frf_sp == 3 else (22 if frf_sp == 4 else (45 if frf_sp == 5 else (44 if frf_sp == 6 else 7)))))
+                                frf_ar = palette[frf_m, 0]
+                                frf_ag = palette[frf_m, 1]
+                                frf_ab = palette[frf_m, 2]
                             frf_sun = gs.max(-frf_sl * frf_nz * prm[4] - frf_sk * frf_nz * prm[5] + frf_nz * prm[6], 0.0) / 3.14159265
+                            # (in the clouds' shadow there too)
+                            if prm[95] > 0.0 and prm[6] > 0.02:
+                                frf_cd = (prm[119] - frf_z) / prm[6]
+                                frf_cu = (frf_x + prm[4] * frf_cd - prm[125]) / prm[127]
+                                frf_cv = (frf_y + prm[5] * frf_cd - prm[126]) / prm[127]
+                                if frf_cu >= 0.0 and frf_cv >= 0.0 and frf_cu < prm[95] - 1.0 and frf_cv < prm[95] - 1.0:
+                                    frf_sun = frf_sun / (1.0 + 0.1125 * far[int(prm[110]) + int(frf_cv), int(prm[111]) + int(frf_cu), 0])
                             frf_fd = gs.exp(-frf_t / prm[16])
-                            frf_r = frf_ar * (prm[7] * frf_sun + prm[10]) * frf_fd + sky_r * prm[103] * (1.0 - frf_fd)
-                            frf_g = frf_ag * (prm[8] * frf_sun + prm[11]) * frf_fd + sky_g * prm[104] * (1.0 - frf_fd)
-                            frf_b = frf_ab * (prm[9] * frf_sun + prm[12]) * frf_fd + sky_b * prm[105] * (1.0 - frf_fd)
+                            frf_sky = 0.5 + 0.5 * frf_nz
+                            frf_r = frf_ar * (prm[7] * frf_sun + prm[10] * frf_sky) * frf_fd + sky_r * prm[103] * (1.0 - frf_fd)
+                            frf_g = frf_ag * (prm[8] * frf_sun + prm[11] * frf_sky) * frf_fd + sky_g * prm[104] * (1.0 - frf_fd)
+                            frf_b = frf_ab * (prm[9] * frf_sun + prm[12] * frf_sky) * frf_fd + sky_b * prm[105] * (1.0 - frf_fd)
                             break
                         frf_t += gs.max((frf_z - frf_h) * 0.5, 0.02 * frf_t + frf_c * 0.5)
                 lfre = 0.03 + 0.97 * gs.pow(1.0 - gs.min(gs.abs(vdz), 1.0), 5.0)
