@@ -276,6 +276,15 @@ def remains(base: np.ndarray, rng: np.random.Generator, material: dict) -> tuple
     return segs, tufts
 
 
+def finish(steps):
+    """Runs a generator of steps (`forest_steps`, `VoxelWorld.generate_steps`…) to its end; returns what it returns."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
 _GROWN: "OrderedDict" = OrderedDict()  # trees grown per cell of the land (voxels of the land), most recent last
 
 
@@ -293,12 +302,18 @@ def cells_over(origin: tuple, size: tuple, cell: float, margin: float = 0.0):
             yield gi, gj, ox, oy
 
 
-def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, spacing: float = 4.2,
-           chance: dict | None = None, material: dict, origin: tuple = (0, 0), sea: float = -1e9, floor: int = 0,
-           tree_line: float = 1e9) -> tuple:  # fmt: skip
+def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, **kw) -> tuple:
     """Trees over a map of the ground (voxels) by biome, on a jittered grid of `spacing` m over the endless land (each
     cell draws its own tree: the same whichever world grows it; `origin`: the map's corner, voxels): `(segments,
     tufts)` as float32 arrays in voxels, and the list of trunk positions."""
+    return finish(forest_steps(height_vox, biome, voxel, seed, **kw))
+
+
+def forest_steps(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, spacing: float = 4.2,
+                 chance: dict | None = None, material: dict, origin: tuple = (0, 0), sea: float = -1e9, floor: int = 0,
+                 tree_line: float = 1e9):  # fmt: skip
+    """`forest` as a generator that pauses after each tree it grows (those met before are kept: no pause), and
+    returns what `forest` does."""
     chance = chance or CHANCE
     ny, nx = height_vox.shape
     cell = spacing / voxel
@@ -338,6 +353,8 @@ def forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *
             _GROWN[key] = grown
             if len(_GROWN) > 6000:
                 _GROWN.popitem(last=False)
+            if name is not None:
+                yield
         S_, T_, trunk = grown
         if len(S_):
             S_ = S_.copy()
@@ -367,17 +384,24 @@ SIMPLE = {
 }
 
 
-def simple_forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, material: dict,
-                  origin: tuple = (0, 0), pad: int = 0, spacing: float = 4.2, sea: float = -1e9, tree_line: float = 1e9) -> list:  # fmt: skip
+def simple_forest(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, **kw) -> list:
     """The trees `forest` grows, at the same places, of the same species and sizes, as rows for the fill kernel (x, y,
     base, trunk, radius, crown radius, crown height, kind + 4 (leaves + 256 bark)) in voxels of this map (`height_vox`,
     `biome` with a margin of `pad` voxels; `origin`: the corner of the map without it). Nothing is grown: cheap."""
+    return finish(simple_forest_steps(height_vox, biome, voxel, seed, **kw))
+
+
+def simple_forest_steps(height_vox: np.ndarray, biome: np.ndarray, voxel: float, seed: int, *, material: dict,
+                        origin: tuple = (0, 0), pad: int = 0, spacing: float = 4.2, sea: float = -1e9, tree_line: float = 1e9):  # fmt: skip
+    """`simple_forest` as a generator that pauses every 48 cells; returns its rows."""
     chance = CHANCE
     ny, nx = height_vox.shape[0] - 2 * pad, height_vox.shape[1] - 2 * pad
     cell = spacing / voxel
     to_vox = 1.0 / voxel
     rows = []
-    for gi, gj, ox, oy in cells_over(origin, (nx, ny), cell, margin=pad):
+    for n_, (gi, gj, ox, oy) in enumerate(cells_over(origin, (nx, ny), cell, margin=pad)):
+        if n_ % 48 == 47:
+            yield
         rng = cell_rng(seed, 7, gi, gj)
         x = (gi + rng.uniform(0.15, 0.85)) * cell - ox
         y = (gj + rng.uniform(0.15, 0.85)) * cell - oy

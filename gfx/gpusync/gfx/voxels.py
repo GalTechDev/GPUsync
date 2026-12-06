@@ -298,10 +298,16 @@ class VoxelWorld:
         return int(round(self.config.origin[0] / vs)), int(round(self.config.origin[1] / vs))
 
     def _trees(self, height: np.ndarray, biome: np.ndarray, pad: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Props: trees on a jittered grid of 5 m by biome (broadleaf in forests and plains, conifers in the taiga and
-        the mountains), then boulders and bushes on a grid of 2.5 m. Returns the table and, per brick column, the props
-        that reach it (8 at most) and the top of the tallest. `height`, `biome`: maps of the world with a margin of
-        `pad` voxels around it (props standing just outside reach in)."""
+        from .voxtrees import finish
+
+        return finish(self._trees_steps(height, biome, pad))
+
+    def _trees_steps(self, height: np.ndarray, biome: np.ndarray, pad: int = 0):
+        """Props (`_trees` as a generator, pausing now and then; returns what `_trees` does): trees on a jittered grid
+        of 5 m by biome (broadleaf in forests and plains, conifers in the taiga and the mountains), then boulders and
+        bushes on a grid of 2.5 m. Returns the table and, per brick column, the props that reach it (8 at most) and the
+        top of the tallest. `height`, `biome`: maps of the world with a margin of `pad` voxels around it (props standing
+        just outside reach in)."""
         cfg, vs = self.config, self.config.voxel
         k = 0.1 / vs  # sizes below are given in voxels of 10 cm
         sea = (cfg.sea_level - cfg.floor) / vs  # (heights are above the world's floor)
@@ -309,12 +315,14 @@ class VoxelWorld:
         if cfg.trees and cfg.old_trees:
             # The trees of the land drawn simply (by the fill kernel: nothing is grown), for coarse worlds seen from
             # afar: the same places, species, sizes and colours as the grown ones
-            from .voxtrees import simple_forest
+            from .voxtrees import simple_forest_steps
 
-            for row in simple_forest(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad, sea=cfg.sea_level - cfg.floor,
-                                     tree_line=cfg.tree_line - cfg.floor):  # fmt: skip
+            forest = yield from simple_forest_steps(height, biome, vs, cfg.seed, material=MATERIAL_INDEX, origin=self._origin_vox(), pad=pad,
+                                                    sea=cfg.sea_level - cfg.floor, tree_line=cfg.tree_line - cfg.floor)  # fmt: skip
+            for row in forest:
                 if row[2] + row[3] + row[6] < cfg.nz - 2:
                     rows.append(row)
+            yield
         if cfg.trees:
             # Boulders (mountains, taiga, plains, shore, tundra) and bushes (forest edges, plains, dry land). Each cell
             # of the grid of the endless land draws its own (the same whichever world generates it)
@@ -323,7 +331,9 @@ class VoxelWorld:
             cell = 2.5 / vs
             boulder = {0: 0.03, 1: 0.02, 2: 0.06, 3: 0.04, 4: 0.25, 5: 0.08, 6: 0.15, 7: 0.02, 8: 0.08, 10: 0.0}
             bush = {0: 0.10, 1: 0.18, 2: 0.10, 3: 0.0, 4: 0.02, 5: 0.06, 6: 0.0, 7: 0.01, 8: 0.02, 10: 0.0}
-            for gi, gj, ox_, oy_ in cells_over(self._origin_vox(), (cfg.nx, cfg.ny), cell, margin=pad):
+            for n_, (gi, gj, ox_, oy_) in enumerate(cells_over(self._origin_vox(), (cfg.nx, cfg.ny), cell, margin=pad)):
+                if n_ % 128 == 127:
+                    yield
                 crng = cell_rng(cfg.seed, 11, gi, gj)
                 x = (gi + crng.uniform(0.15, 0.85)) * cell - ox_
                 y = (gj + crng.uniform(0.15, 0.85)) * cell - oy_
@@ -342,6 +352,7 @@ class VoxelWorld:
                     r = rng.uniform(3.0, 7.0) * k
                     h = r * rng.uniform(1.0, 1.5)
                     rows.append((x, y, math.floor(height[j, i]) + 0.5, 0.0, 0.0, r, h, 3.0))
+        yield
         trees = np.array(rows, dtype=np.float32).reshape(-1, 8)
         bx, by = self.dims[0], self.dims[1]
         cells = np.full((by, bx, 8), -1, dtype=np.int32)
@@ -512,6 +523,15 @@ class VoxelWorld:
 
     def generate(self) -> None:
         """Builds the world: map of the columns, trees, brick classification and slots, then the stored bricks."""
+        from .voxtrees import finish
+
+        finish(self.generate_steps())
+
+    def generate_steps(self):
+        """`generate` in steps, a generator: each `next` does a short part of the work (a launch, a read, a tree), so
+        a world made ahead of need can be spread over frames. What it yields tells the next step: "gpu" (it launches
+        or reads back from the GPU) or None (work of the CPU alone, which can run while the GPU draws a frame). The
+        world is built once it is exhausted."""
         dev, prm, cfg = self.device, self._gen_params(), self.config
         # The map of the columns with the land around, 8 m wide: trees and boulders standing just outside reach in
         # (pieces of the endless land made apart join without a seam)
@@ -520,7 +540,9 @@ class VoxelWorld:
         pprm[16] -= pad
         pprm[17] -= pad
         maps = vox_columns(np.zeros((cfg.ny + 2 * pad, cfg.nx + 2 * pad), np.float32), pprm, device=dev)
-        hp, bmp, _, wp = (a.numpy() for a in maps)
+        yield "gpu"  # (computed meanwhile: read without a wait)
+        hp, bmp, wp = maps[0].numpy(), maps[1].numpy(), maps[3].numpy()
+        yield
         if cfg.mountains > 0.0:
             # Mountain lakes (`voxlakes.py`): real water in a fine world, a water-coloured surface in a coarse one
             from .voxlakes import dig
@@ -552,15 +574,17 @@ class VoxelWorld:
             biome = upload_i32(bm, device=dev)
         self.heightmap, self.biome = h * cfg.voxel, bm
         hp[inner], bmp[inner] = h, bm
-        trees, cells, treetop = self._trees(hp, bmp, pad)
+        yield
+        trees, cells, treetop = yield from self._trees_steps(hp, bmp, pad)
         self.tree_count = int(((trees[:, 3] > 0) & (trees[:, 7].astype(np.int64) % 4 < 2)).sum())
         segs = tufts = None
         if cfg.trees and not cfg.old_trees:
-            from .voxtrees import forest
+            from .voxtrees import forest_steps
 
+            yield
             ox_, oy_ = self._origin_vox()
-            segs, tufts, trunks = forest(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad), sea=cfg.sea_level, floor=int(round(cfg.floor / cfg.voxel)),
-                                          tree_line=cfg.tree_line)  # fmt: skip
+            segs, tufts, trunks = yield from forest_steps(hp, bmp, cfg.voxel, cfg.seed, material=MATERIAL_INDEX, origin=(ox_ - pad, oy_ - pad), sea=cfg.sea_level,
+                                                          floor=int(round(cfg.floor / cfg.voxel)), tree_line=cfg.tree_line)  # fmt: skip
             # Back into this world's frame (trees of the margin reach in; what falls outside is not drawn)
             segs[:, [0, 1, 3, 4]] -= pad
             tufts[:, [0, 1]] -= pad
@@ -585,10 +609,12 @@ class VoxelWorld:
                         xx = np.minimum(x0 + dx, x1)
                         yy = np.minimum(y0 + dy, y1)
                         np.maximum.at(treetop, (yy, xx), top)
+        yield "gpu"
         self.index, counter, owner = vox_classify_map(
             np.zeros(self.bricks, np.int32), height, treetop, prm,
             out=(np.full(self.bricks, -1, np.int32), np.zeros(1, np.int32), np.zeros(self.bricks, np.int32)), device=dev,
         )  # fmt: skip
+        yield "gpu"
         self.stored = int(counter.numpy()[0])
         self.capacity = min(self.bricks, int(self.stored * (1.0 + cfg.headroom)) + 1024)
         self._counter = counter
@@ -751,16 +777,6 @@ class VoxelWorld:
     def sea_local(self) -> float:
         """The sea level in this world's frame (m above its floor)."""
         return self.config.sea_level - self.config.floor
-
-    @property
-    def index(self):
-        """The brick index (on the GPU)."""
-        return self._index
-
-    @index.setter
-    def index(self, value) -> None:
-        self._index = value
-        self._index_np = None  # its copy on the CPU is stale
 
     def ceiling(self) -> float:
         """Top of the highest brick holding anything (voxels): rays going up above it meet nothing (kept until the
@@ -1040,12 +1056,15 @@ class VoxelWorld:
 
     @property
     def index(self):
+        """The brick index (on the GPU)."""
         return self._index
 
     @index.setter
     def index(self, value) -> None:
-        # (every write of the index goes through here, in place or not: the coarse level is made again when needed)
+        # (every write of the index goes through here, in place or not: the coarse level is made again when needed,
+        # and the copy on the CPU read back again)
         self._index = value
+        self._index_np = None
         self._coarse = None
 
     def coarse(self):

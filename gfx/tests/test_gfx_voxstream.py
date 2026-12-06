@@ -121,3 +121,22 @@ def test_textures_stay_put_when_the_world_moves():
     same = (ca >= 0) & ((ca & 1023) - 64 == (cb & 1023)) & ((ca >> 10) == (cb >> 10))
     assert same.mean() > 0.2
     assert np.allclose(a[same], b[same], rtol=2e-3, atol=1e-4)
+
+
+def test_edit_after_a_move_is_kept_and_slots_stay_unique():
+    """An edit made after a move (bricks of its own, in the air) survives the next moves (the index read back
+    again), and the bricks never share a slot (the free slots kept from one move to the next)."""
+    cfg = VoxelConfig(nx=256, ny=256, nz=384)
+    w = VoxelWorld(cfg)
+    w.shift(8, 0)
+    gz = w.height(12.0, 12.0) + 9.0  # (in the air: bricks of its own)
+    w.edit((12.0, 12.0, gz + 0.5), (0.4, 0.4, 0.4), MI["brick"], shape="box")
+    for s in ((8, 0), (0, 8), (-8, 0), (0, -8), (8, 0), (-8, 0)):
+        w.shift(*s)
+        idx = w.index_host()
+        used = idx[idx >= 0]
+        assert len(np.unique(used)) == len(used), "two bricks share a slot"
+        free = np.setdiff1d(np.arange(w.stored), used)
+        assert np.array_equal(np.sort(w._holes[1]), free)
+    blk = w.probe((int(11.5 / 0.1), int(11.5 / 0.1), int(gz / 0.1)), (12, 12, 12))
+    assert (blk == MI["brick"]).sum() == 8 * 8 * 8

@@ -1368,3 +1368,26 @@ def vw_refill(h: gs.f32["ny", "nx"], ground: gs.f32["ny", "nx"], river: gs.f32["
         if river[j, i] > 0.0:
             d = gs.max(d, river[j, i] - ground[j, i])
     return d
+
+
+@gs.kernel
+def vw_shore(src: gs.f32["ny", "nx"], prm: gs.f32["c4"]) -> gs.f32["ny", "nx"]:
+    """A pass of the shore map (`VoxelWater.shore`): the mean of `src` over 31 cells along the columns (`prm[1]` = 0:
+    along y) or the rows (1: along x), the edges repeated. With `prm[2]` = 1, `src` is the ground and what is averaged
+    is the depth of the sea over it (`prm[0]`: its level, m), up to 4 m."""
+    j, i = gs.index()
+    ny = src.shape[0]
+    nx = src.shape[1]
+    s = 0.0
+    for k in range(31):
+        y = j
+        x = i
+        if prm[1] < 0.5:
+            y = gs.min(gs.max(j + k - 15, 0), ny - 1)
+        else:
+            x = gs.min(gs.max(i + k - 15, 0), nx - 1)
+        v = src[y, x]
+        if prm[2] > 0.5:
+            v = gs.min(gs.max(prm[0] - v, 0.0), 4.0)
+        s += v
+    return s / 31.0

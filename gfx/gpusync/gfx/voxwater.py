@@ -142,12 +142,13 @@ class VoxelWater:
         stale = getattr(self, "_shore_stale", True) and self.time - getattr(self, "_shore_t", -1e9) > 2.0
         if getattr(self, "_shore", None) is None or stale:
             self._shore_stale, self._shore_t = False, self.time
-            d = np.clip(self.world.sea_local + self.tide - self.ground.numpy(), 0.0, 4.0).astype(np.float64)
-            for axis in (0, 1, 0, 1):
-                r = 15
-                c = np.cumsum(np.pad(d, [(r + 1, r) if a == axis else (0, 0) for a in range(2)], mode="edge"), axis=axis)
-                d = (np.take(c, range(2 * r + 1, c.shape[axis]), axis=axis) - np.take(c, range(0, c.shape[axis] - 2 * r - 1), axis=axis)) / (2 * r + 1)
-            self._shore = upload_f32(d.astype(np.float32), device=self.device)
+            # (on the GPU, nothing read back: two box blurs of 31 cells each way, close to a Gaussian)
+            from .kernels.kvoxwater import vw_shore
+
+            d, sea = self.ground, float(self.world.sea_local + self.tide)
+            for n, axis in enumerate((0, 1, 0, 1)):
+                d = vw_shore(d, np.array([sea, axis, 1.0 if n == 0 else 0.0, 0.0], np.float32), device=self.device)
+            self._shore = d
         return self._shore
 
     @property

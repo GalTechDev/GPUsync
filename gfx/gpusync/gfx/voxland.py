@@ -13,6 +13,7 @@ and boulders are its own (coarser), its far relief takes over beyond it."""
 from __future__ import annotations
 
 import math
+import time
 
 import numpy as np
 
@@ -46,6 +47,8 @@ class VoxelLandscape:
         self.ring.sway = False  # its plants stand still (they are far)
         self.size = size
         self.streams = (Streamer(world), Streamer(self.ring, height=200.0 / (nz * vs)))
+        self.spent = 0.0  # time spent on the pieces ahead this frame (s)
+        self._turn = False
         self._frame()
         world.far_enabled = False
         world.landscape = self
@@ -61,20 +64,41 @@ class VoxelLandscape:
         self.ring.hole_floor = max(float(w.heightmap.min()) - 1.0, 0.0) + self.shift[2]
         self.ring.hole_top = float(w.config.nz * w.config.voxel) + self.shift[2]
 
-    def follow(self, position) -> np.ndarray:
+    def follow(self, position, *, prefetch: bool = True) -> np.ndarray:
         """Keeps the player in the middle of the detailed world and the detailed world in the middle of the ring
         (moving them through the land). Returns the offset of the detailed world's frame (m): move the player and the
-        camera by minus it."""
-        offset = self.streams[0].follow(position)
+        camera by minus it. `prefetch`: works on the pieces ahead now too (False: `work` does, where it costs least)."""
+        near, ring = self.streams
         w_h = self.world.config.nz * self.world.config.voxel
+        self.spent = 0.0
+        offset = near.follow(position, prefetch=False)
         if offset.any():
             self._frame()
-        # The ring follows the middle of the detailed world (in its own frame); one piece made ahead per frame in all,
-        # and no move of the ring in the frame the detailed world moved
-        busy = self.streams[0].made or offset.any()
-        if not busy and self.streams[1].follow(self.shift + np.array([*(self.size / 2), 0.45 * w_h]), prefetch=True).any():
+        # The ring follows the middle of the detailed world (in its own frame); no move of the ring in the frame the
+        # detailed world moved
+        elif ring.follow(self.shift + np.array([*(self.size / 2), 0.45 * w_h]), prefetch=False).any():
             self._frame()
+        if prefetch:
+            self.work()
         return offset
+
+    def work(self, budget: float | None = None, *, reads: bool = True) -> float:
+        """Works on the pieces ahead of both worlds for `budget` seconds (None: what is left of this frame's, as the
+        streamers ask it, since `follow`); `reads`: also the steps that launch or read back from the GPU
+        (`Streamer.work`). Each has the first go every other call, the other what is left (neither waits on the
+        other's long way through the land); with `reads`, each does one step at least (those of the GPU come only
+        then). Returns the time spent (s)."""
+        near, ring = self.streams
+        t0 = time.perf_counter()
+        if budget is None:
+            # (the steps of the GPU are short: a millisecond for them at least)
+            budget = max(max(near.hurry, ring.hurry) - self.spent, 0.001 if reads else 0.0)
+        self._turn = not self._turn
+        for s in (ring, near) if self._turn else (near, ring):
+            s.work(budget - (time.perf_counter() - t0), reads=reads, least=reads)
+        spent = time.perf_counter() - t0
+        self.spent += spent
+        return spent
 
     def ground(self, x: float, y: float) -> float | None:
         """Height (m) of the land at (x, y) of the detailed world's frame: the detailed world, the ring, then the far
@@ -90,7 +114,8 @@ class VoxelLandscape:
         if 0 <= i < ring.config.nx and 0 <= j < ring.config.ny:
             return float(ring.heightmap[j, i]) - self.shift[2]
         far = ring.far_terrain()
-        key = id(far[0])
+        # (read back when the far relief is made again, not each frame its array takes the clouds' shadow beside it)
+        key = id(ring._far_land[1])
         if getattr(self, "_far_key", None) != key:
             self._far_h, self._far_key = far[0].numpy()[..., 0], key
         # The fine map near (rows from 0), the coarse one beyond (rows after it)
