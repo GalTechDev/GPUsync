@@ -373,6 +373,7 @@ def vox_render(
     hy = 0
     hz = 0
     lit = 1.0
+    bl_on = 0
     far_t = 0.0
     # Primary hit (kept: the later rays overwrite the walk variables) and the bounce
     p_m = 0
@@ -930,6 +931,14 @@ def vox_render(
                 ox += on_x * 0.02
                 oy += on_y * 0.02
                 oz += on_z * 0.02
+            # A leaves' voxel lit from behind: its shadow ray leaves from the voxel's far side (what the crown lets
+            # through to it: the thin edges of a crown glow, its thick heart stays dark)
+            if p_obj < 0 and (p_m == 7 or p_m == 22 or p_m == 37 or (p_m >= 42 and p_m <= 45)):
+                if nsg * (prm[4] if nax == 0 else (prm[5] if nax == 1 else prm[6])) < 0.0:
+                    bl_on = 1
+                    ox = float(hx) + 0.5 + prm[4] * 0.9
+                    oy = float(hy) + 0.5 + prm[5] * 0.9
+                    oz = float(hz) + 0.5 + prm[6] * 0.9
             sr = prm[50] * gs.sqrt(rn3)
             sa = 6.2831853 * rn4
             # Two directions across the sun
@@ -1433,10 +1442,25 @@ def vox_render(
             sp_v = 0.5 / (sp_ndl * gs.sqrt(sp_ndv * sp_ndv * (1.0 - sp_a2) + sp_a2) + sp_ndv * gs.sqrt(sp_ndl * sp_ndl * (1.0 - sp_a2) + sp_a2) + 1e-6)
             sp_f = sp_f0 + (1.0 - sp_f0) * gs.pow(1.0 - sp_vdh, 5.0)
             sp_k = gs.min(sp_d * sp_v * sp_f * sp_ndl, sp_cap) * (sp_sc + (1.0 - sp_sc) * gs.max(sp_snow, sp_wet))
+            if sp_sc < 1.0:
+                # The leaves' sheen: their fine hairs and wax brighten a face seen at a grazing angle
+                sp_k += 0.1 * gs.pow(1.0 - gs.min(sp_ndv, 1.0), 4.0) * sp_ndl
             if gi_on:
                 sun_r += prm[7] * sp_k
                 sun_g += prm[8] * sp_k
                 sun_b += prm[9] * sp_k
+        # Leaves lit from behind: the sunlight through the leaves (a voxel is a clump of a few: some half of what a
+        # leaf facing the sun gives back), plus their forward scattering toward an eye looking into the sun
+        if bl_on == 1:
+            bl_ndl = gs.max(-(nx * prm[4] + ny * prm[5] + nz * prm[6]), 0.0)
+            bl_fw = gs.max(vdx * prm[4] + vdy * prm[5] + vdz * prm[6], 0.0)
+            bl_k = 0.45 * bl_ndl + 1.2 * gs.pow(bl_fw, 6.0) * gs.min(bl_ndl * 4.0, 1.0)
+            if gi_on:
+                sun_r += alb_r * prm[7] * bl_k / 3.14159265
+                sun_g += alb_g * prm[8] * bl_k / 3.14159265
+                sun_b += alb_b * prm[9] * bl_k / 3.14159265
+            else:
+                cosine += bl_k * lit
         cosine = cosine * msh_vis * csh_cs
         sun_r = sun_r * msh_vis * csh_cs
         sun_g = sun_g * msh_vis * csh_cs
