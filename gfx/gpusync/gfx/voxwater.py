@@ -38,10 +38,11 @@ class VoxelWater:
         self.frame = 0
         self.damping = 0.9995
         self.max_dt = 1.0 / 60.0
-        # Optics: extinction (1/m) of a clear lake, a little green; albedo of the water body
-        # Optics: a clear lake (you see the bottom through a metre or two), slightly blue-green in the depths
-        self.extinction = np.array([0.30, 0.06, 0.045])
-        self.colour = np.array([0.008, 0.035, 0.045])
+        # Optics: extinction (1/m) and albedo of the water body. A mountain lake, not a pool: besides the water
+        # itself (red absorbed within metres), the dissolved humus of the forest takes the blue and fine silt
+        # scatters; the bottom shows through a few metres, the depths go a dark blue-green
+        self.extinction = np.array([0.45, 0.13, 0.15])
+        self.colour = np.array([0.006, 0.022, 0.022])
         self.ripples, self.caustics, self.foam, self.reflections = 1.0, 0.8, 1.0, 1.0
         # Rain on the layer (m per real second; the weather converts from game time), and how fast a thin film soaks
         # in; `raindrops` (0 to 1) draws the rings of the drops on the surface

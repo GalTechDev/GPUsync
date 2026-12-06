@@ -53,7 +53,7 @@ class Material:
 # Material number = index (0 is air); 256 at most (one byte per voxel)
 MATERIALS: list[Material] = [
     Material("air", (0.0, 0.0, 0.0), density=1.2, hardness=0.0),
-    Material("grass", (0.09, 0.17, 0.05), texture=(1.6, 0.5), density=1400.0, hardness=0.4, span=6),
+    Material("grass", (0.075, 0.13, 0.045), texture=(1.6, 0.5), density=1400.0, hardness=0.4, span=6),
     Material("dirt", (0.20, 0.14, 0.09), texture=(0.5, 0.3), density=1500.0, hardness=0.4, span=6),
     Material("stone", (0.36, 0.36, 0.38), texture=(0.8, 0.35), density=2600.0, hardness=1.5, span=30),
     Material("sand", (0.46, 0.40, 0.29), texture=(0.9, 0.25), density=1600.0, hardness=0.3, granular=True),
@@ -76,7 +76,7 @@ MATERIALS: list[Material] = [
     Material("ice", (0.70, 0.80, 0.90), density=917.0, hardness=0.6, transparent=True, span=15),
     Material("pine needles", (0.04, 0.10, 0.05), texture=(0.5, 0.3), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
     Material("dry grass", (0.26, 0.24, 0.10), texture=(1.0, 0.35), density=1400.0, hardness=0.4, span=6, burns="burning grass", ashes="ash"),
-    Material("moss", (0.15, 0.30, 0.10), texture=(0.4, 0.4), density=1200.0, hardness=0.3, span=6),
+    Material("moss", (0.09, 0.17, 0.06), texture=(0.4, 0.4), density=1200.0, hardness=0.3, span=6),
     Material("ash", (0.20, 0.19, 0.18), density=500.0, hardness=0.05, granular=True),
     Material("charcoal", (0.035, 0.03, 0.03), density=400.0, hardness=0.3, span=15),
     Material("burning wood", (0.10, 0.03, 0.01), emission=1.6, density=600.0, hardness=0.3, span=40, ashes="charcoal"),
@@ -85,7 +85,7 @@ MATERIALS: list[Material] = [
 ]
 # Plants: walked through, let water and light through (a little), burn
 MATERIALS += [
-    Material("tall grass", (0.10, 0.20, 0.05), texture=(1.6, 0.5), density=300.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("tall grass", (0.085, 0.15, 0.045), texture=(1.6, 0.5), density=300.0, hardness=0.05, span=4, burns="burning grass", passable=True),
     Material("dry tall grass", (0.30, 0.27, 0.12), texture=(1.2, 0.4), density=300.0, hardness=0.05, span=4, burns="burning grass", passable=True),
     Material("red flower", (0.55, 0.05, 0.04), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
     Material("yellow flower", (0.70, 0.55, 0.04), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
@@ -103,7 +103,7 @@ MATERIALS += [
     Material("poplar leaves", (0.09, 0.16, 0.05), texture=(0.4, 0.45), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
     Material("spruce needles", (0.025, 0.07, 0.045), texture=(0.4, 0.35), density=200.0, hardness=0.1, span=45, burns="burning leaves"),
     # Ground cover
-    Material("clover", (0.06, 0.15, 0.035), texture=(0.7, 0.45), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
+    Material("clover", (0.055, 0.12, 0.035), texture=(0.7, 0.45), density=200.0, hardness=0.05, span=4, burns="burning grass", passable=True),
     Material("leaf litter", (0.21, 0.12, 0.05), texture=(0.35, 0.5), density=600.0, hardness=0.2, span=6, burns="burning grass", ashes="ash"),
     Material("mushroom cap", (0.55, 0.06, 0.03), density=300.0, hardness=0.05, span=6, passable=True),
     Material("mushroom stem", (0.72, 0.68, 0.60), density=300.0, hardness=0.05, span=6, passable=True),
@@ -146,8 +146,9 @@ MATERIALS += [
     Material("crystal", (0.45, 0.30, 0.75), emission=0.4, density=2600.0, hardness=1.2, span=20, transparent=False),
     # (animals added later: after the underground, whose numbers are fixed)
     Material("wolf fur", (0.10, 0.095, 0.09), density=1000.0, hardness=0.3, span=10),
-    # The surface of a lake in a coarse world seen from afar (the detailed world has real water)
-    Material("lake water", (0.05, 0.16, 0.19), density=1000.0, hardness=0.0, span=4),
+    # The surface of a lake in a coarse world seen from afar (the detailed world has real water): the light the water
+    # body sends back up, a few percent (what the eye sees of a lake is mostly the sky and the shores mirrored)
+    Material("lake water", (0.016, 0.05, 0.055), density=1000.0, hardness=0.0, span=4),
 ]
 MATERIAL_INDEX = {m.name: i for i, m in enumerate(MATERIALS)}
 from .kernels.kvoxgen import CRYSTAL as _CRYSTAL, GLOWSHROOM as _GLOWSHROOM, LAKE as _LAKE  # noqa: E402
