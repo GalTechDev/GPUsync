@@ -229,7 +229,8 @@ def vox_render(
     over mirrored relief, 106 scale height of the haze's aerosols (m), 116 mist low down, 117 reach of the far relief
     (m), 118 the view ray stops where a finer world in front met something (1: `tpl` its distances), 120 the
     molecules' share of the haze (1: the real air), 121 forward lobe of the aerosols' phase (g), 122 the sun at the
-    eye past the mountains (0 to 1: `VoxelWorld.eye_sun`).
+    eye past the mountains (0 to 1: `VoxelWorld.eye_sun`), 123-124 the sky's light whitened (0: as the table) and
+    its gain (`VoxelWorld.render`: `down` already is; the bounce rays that reach the sky apply them).
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
@@ -291,7 +292,7 @@ def vox_render(
         # (toward a low sun the horizon glows: the air between here and the far land holds less of that glow than the
         # whole sky does, or the land would shine brighter than the sky over it)
         hz_lum = 0.2126 * out_r + 0.7152 * out_g + 0.0722 * out_b
-        hz_cap = 2.5 * (0.2126 * prm[10] + 0.7152 * prm[11] + 0.0722 * prm[12]) + 1e-6
+        hz_cap = 2.5 * (0.2126 * prm[10] + 0.7152 * prm[11] + 0.0722 * prm[12]) / prm[124] + 1e-6
         hz_sun = gs.min(hz_cap / gs.max(hz_lum, 1e-6), 1.0)
         out_r = out_r * hz_sun
         out_g = out_g * hz_sun
@@ -344,7 +345,7 @@ def vox_render(
     hz_ar = 0.5 * (prm[10] + prm[13])
     hz_ag = 0.5 * (prm[11] + prm[14])
     hz_ab = 0.5 * (prm[12] + prm[15])
-    hz_cap = 1.15 * gs.min(0.2126 * sky_r + 0.7152 * sky_g + 0.0722 * sky_b, 2.5 * (0.2126 * prm[10] + 0.7152 * prm[11] + 0.0722 * prm[12])) + 1e-6
+    hz_cap = 1.15 * gs.min(0.2126 * sky_r + 0.7152 * sky_g + 0.0722 * sky_b, 2.5 * (0.2126 * prm[10] + 0.7152 * prm[11] + 0.0722 * prm[12]) / prm[124]) + 1e-6
     # (the sun's part apart: the air in the shadow of the mountains gets little of it: `_v` in each haze below)
     hz_kr = gs.min(hz_cap / gs.max(0.2126 * (prm[7] * hz_pr + hz_ar) + 0.7152 * (prm[8] * hz_pr + hz_ag) + 0.0722 * (prm[9] * hz_pr + hz_ab), 1e-6), 1.0)
     hz_km = gs.min(hz_cap / gs.max(0.9 * (0.2126 * (prm[7] * hz_pm + hz_ar) + 0.7152 * (prm[8] * hz_pm + hz_ag) + 0.0722 * (prm[9] * hz_pm + hz_ab)), 1e-6), 1.0)
@@ -1047,6 +1048,11 @@ def vox_render(
                 gi_r = ((sky[gsrow, gc0, 0] * (1.0 - gfc) + sky[gsrow, gc1, 0] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 0] * (1.0 - gfc) + sky[gsrow + 1, gc1, 0] * gfc) * gfr) * prm[18] + prm[19]
                 gi_g = ((sky[gsrow, gc0, 1] * (1.0 - gfc) + sky[gsrow, gc1, 1] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 1] * (1.0 - gfc) + sky[gsrow + 1, gc1, 1] * gfc) * gfr) * prm[18] + prm[20]
                 gi_b = ((sky[gsrow, gc0, 2] * (1.0 - gfc) + sky[gsrow, gc1, 2] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 2] * (1.0 - gfc) + sky[gsrow + 1, gc1, 2] * gfc) * gfr) * prm[18] + prm[21]
+                # The sky as it lights things (`prm[123]` whiter, `prm[124]` brighter, as `down` is: see `VoxelWorld.render`)
+                gsl = 0.2126 * gi_r + 0.7152 * gi_g + 0.0722 * gi_b
+                gi_r = prm[124] * (gsl + (gi_r - gsl) * (1.0 - prm[123]))
+                gi_g = prm[124] * (gsl + (gi_g - gsl) * (1.0 - prm[123]))
+                gi_b = prm[124] * (gsl + (gi_b - gsl) * (1.0 - prm[123]))
             # Fireflies (a rare ray meeting a sunlit patch or the bright sky) clamped: they would be smeared into blots
             glum = 0.2126 * gi_r + 0.7152 * gi_g + 0.0722 * gi_b
             gcap = prm[53] / gs.max(glum, prm[53])
@@ -1480,7 +1486,9 @@ def vox_render(
         out_g = col_g * ap_fg + ap_ig
         out_b = col_b * ap_fb + ap_ib
         if gi_on:
-            ao_gi = 1.0 - 0.06 * float(occ)
+            # (contact shadow in the nooks, squared: the bounced light the rays bring falls off faster there than the
+            # open sky seen from the face, which they already count)
+            ao_gi = (1.0 - 0.06 * float(occ)) * (1.0 - 0.06 * float(occ))
             mod_r = alb_r * ao_gi * ap_fr
             mod_g = alb_g * ao_gi * ap_fg
             mod_b = alb_b * ao_gi * ap_fb

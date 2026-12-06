@@ -901,8 +901,19 @@ class VoxelWorld:
             light = {"dir": sun, "irradiance": e_sun, "down": down, "sky_scale": 1.0, "night_sky": np.zeros(3),
                      "night": 0.0, "sun_dir": sun, "sun_irradiance": e_sun, "moon_dir": -sun}  # fmt: skip
             light["ground"] = None
+        # The sky as it lights things: the table holds single scattering by clean air, a deep blue; the real sky's
+        # light on the ground is whiter (aerosols, light scattered many times, the ground's light sent back down) and
+        # stronger (about 13 % of the light on open ground at noon, 25 % with a sun 20° up, not 7 and 12; raised less
+        # than that: the bounced light of the ground and the walls fills the shadows too): its colour drawn toward grey
+        # by `sky_white`, its strength raised by `sky_gain` (by day; the night sky as is)
+        night = float(light.get("night", 0.0))
+        sk_white = getattr(self, "sky_white", 0.5) * (1.0 - night)
+        sk_gain = 1.0 + (getattr(self, "sky_gain", 1.25) - 1.0) * (1.0 - night)
+        down = np.asarray(light["down"], float)
+        dl = float(down @ np.array([0.2126, 0.7152, 0.0722]))
+        down = sk_gain * (dl + (down - dl) * (1.0 - sk_white))
         # Light sent back by the terrain around (mean albedo ≈ 0.25), not by the dark ground of the sky model
-        ground = 0.25 * (light["irradiance"] * max(light["dir"][2], 0.0) + math.pi * light["down"]) / math.pi
+        ground = 0.25 * (light["irradiance"] * max(light["dir"][2], 0.0) + math.pi * down) / math.pi
         prm = np.zeros(128, dtype=np.float32)
         prm[80] = self.config.snow_line - self.config.floor
         prm[81] = self.ceiling()
@@ -953,7 +964,8 @@ class VoxelWorld:
             if floor is not None:
                 prm[63] = floor + 1000.0
                 prm[86] = getattr(self, "hole_top", 1e9)
-        prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], light["down"], ground
+        prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], down, ground
+        prm[123], prm[124] = sk_white, sk_gain
         # (the sun at the eye past the mountains: the haze near the eye is lit as the eye is)
         prm[122] = self.eye_sun(np.asarray(cam[:3], float), np.asarray(light["dir"], float)) if prm[115] > 0.5 else 1.0
         # Mist low down: `mist` if set, else thicker when the sun is low or down (dawn, dusk, night)

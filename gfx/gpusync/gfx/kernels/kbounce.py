@@ -303,6 +303,11 @@ def vox_bounce(
                 gi_r = ((sky[gsrow, gc0, 0] * (1.0 - gfc) + sky[gsrow, gc1, 0] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 0] * (1.0 - gfc) + sky[gsrow + 1, gc1, 0] * gfc) * gfr) * prm[18] + prm[19]
                 gi_g = ((sky[gsrow, gc0, 1] * (1.0 - gfc) + sky[gsrow, gc1, 1] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 1] * (1.0 - gfc) + sky[gsrow + 1, gc1, 1] * gfc) * gfr) * prm[18] + prm[20]
                 gi_b = ((sky[gsrow, gc0, 2] * (1.0 - gfc) + sky[gsrow, gc1, 2] * gfc) * (1.0 - gfr) + (sky[gsrow + 1, gc0, 2] * (1.0 - gfc) + sky[gsrow + 1, gc1, 2] * gfc) * gfr) * prm[18] + prm[21]
+                # The sky as it lights things (`prm[123]` whiter, `prm[124]` brighter, as `down` is: see `VoxelWorld.render`)
+                gsl = 0.2126 * gi_r + 0.7152 * gi_g + 0.0722 * gi_b
+                gi_r = prm[124] * (gsl + (gi_r - gsl) * (1.0 - prm[123]))
+                gi_g = prm[124] * (gsl + (gi_g - gsl) * (1.0 - prm[123]))
+                gi_b = prm[124] * (gsl + (gi_b - gsl) * (1.0 - prm[123]))
             glum = 0.2126 * gi_r + 0.7152 * gi_g + 0.0722 * gi_b
             gcap = prm[53] / gs.max(glum, prm[53])
             gs.write(gr, (py, px), gi_r * gcap)
