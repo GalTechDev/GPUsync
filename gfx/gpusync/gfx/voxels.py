@@ -1002,6 +1002,18 @@ class VoxelWorld:
             maps = self._no_maps
         cam16 = np.asarray(cam, np.float32).ravel()[:16]
         prm[64 : 64 + len(cam16)] = cam16
+        # The clouds' shadow (`procedural.CloudShadow.frame`, in this world's frame), copied into the far relief's
+        # array beside the vast map (one array: a new input would pass the GPU's count of buffers per kernel)
+        csh = getattr(self, "cloud_shadow", None)
+        if csh is not None and csh[0].shape[0] <= self.VAST_CELLS and csh[0].shape[1] <= far[0].shape[1] - self.VAST_CELLS:
+            from .kernels.kclouds import cloud_shadow_put
+
+            # (in place once the array is kept on the GPU: the first time, a copy)
+            arr = cloud_shadow_put(csh[0], int(prm[110]), self.VAST_CELLS, out=far[0], device=self.device)
+            self._far_land = (arr, *self._far_land[1:])
+            far = (arr, *far[1:])
+            prm[125], prm[126], prm[127], prm[119] = csh[1:5]
+            prm[95] = float(min(csh[0].shape))
         gi = self.gi if gi is None else (self.gi if gi else None)
         if gi is not None:
             gi.params(prm)
@@ -1203,6 +1215,7 @@ class VoxelWorld:
             hf_, bf, gf, af, cf = self._far_map(centre, self.FINE_CELLS, self.FINE_CELL)
             hv, bv, gv, av, cv = self._far_map(centre, self.VAST_CELLS, self.VAST_CELL)
             nv = self.VAST_CELLS
+            # (beside the vast map, in the columns it leaves free: the clouds' shadow map, written each frame (`render`))
             both = np.zeros((self.FINE_CELLS + n + nv, max(n, self.FINE_CELLS, nv), 4), np.float32)
             both[: self.FINE_CELLS, : self.FINE_CELLS] = np.stack([hf_, bf, gf, af], -1)
             both[self.FINE_CELLS : self.FINE_CELLS + n, :n] = np.stack([hc, bc, gc, ac], -1)

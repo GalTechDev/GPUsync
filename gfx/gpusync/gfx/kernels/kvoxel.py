@@ -230,7 +230,9 @@ def vox_render(
     (m), 118 the view ray stops where a finer world in front met something (1: `tpl` its distances), 120 the
     molecules' share of the haze (1: the real air), 121 forward lobe of the aerosols' phase (g), 122 the sun at the
     eye past the mountains (0 to 1: `VoxelWorld.eye_sun`), 123-124 the sky's light whitened (0: as the table) and
-    its gain (`VoxelWorld.render`: `down` already is; the bounce rays that reach the sky apply them).
+    its gain (`VoxelWorld.render`: `down` already is; the bounce rays that reach the sky apply them), 95 side of
+    the clouds' shadow map (cells; 0: none): their optical depth toward the sun on a plane at height 119, corner
+    125-126, cell 127 (m), in `far` beside the vast map (`kernels/kclouds.py: cloud_shadow_put`).
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
@@ -1367,6 +1369,29 @@ def vox_render(
                 if msh_vis <= 0.0:
                     break
                 msh_t += gs.max(msh_gap * 0.5, 0.02 * msh_t + msh_c * 0.5)
+        # Shadow of the clouds: their optical depth toward the sun on a plane (`procedural.CloudShadow`, in `far`), read
+        # where this point's sun ray crosses it; the light let through, scattered forward: 1 / (1 + 0.1125 tau)
+        csh_cs = 1.0
+        if prm[95] > 0.0 and prm[6] > 0.02:
+            csh_d = (prm[119] - (prm[66] + vdz * hit_t * vs)) / prm[6]
+            csh_u = ((prm[64] + vdx * hit_t * vs) + prm[4] * csh_d - prm[125]) / prm[127] - 0.5
+            csh_v = ((prm[65] + vdy * hit_t * vs) + prm[5] * csh_d - prm[126]) / prm[127] - 0.5
+            csh_nx = prm[95]
+            csh_ny = prm[95]
+            if csh_u >= 0.0 and csh_v >= 0.0 and csh_u < csh_nx - 1.0 and csh_v < csh_ny - 1.0:
+                csh_iu = int(csh_u)
+                csh_iv = int(csh_v)
+                csh_fu = csh_u - float(csh_iu)
+                csh_fv = csh_v - float(csh_iv)
+                csh_r0 = int(prm[110]) + csh_iv
+                csh_c0 = int(prm[111]) + csh_iu
+                csh_t00 = far[csh_r0, csh_c0, 0]
+                csh_t01 = far[csh_r0, csh_c0 + 1, 0]
+                csh_t10 = far[csh_r0 + 1, csh_c0, 0]
+                csh_t11 = far[csh_r0 + 1, csh_c0 + 1, 0]
+                csh_tau = (csh_t00 * (1.0 - csh_fu) + csh_t01 * csh_fu) * (1.0 - csh_fv) + (csh_t10 * (1.0 - csh_fu) + csh_t11 * csh_fu) * csh_fv
+                csh_cs = 1.0 / (1.0 + 0.1125 * csh_tau)
+        msh_vis = msh_vis * csh_cs
         cosine = cosine * msh_vis
         sun_r = sun_r * msh_vis
         sun_g = sun_g * msh_vis
@@ -1892,6 +1917,29 @@ def vox_render(
             # (a short walk toward the sun through the columns, as the march's: the shadows the voxels cast on one
             # another, of the steps of a slope, of the trees on the floor of the woods, there as cubes; the relief
             # beyond them is the mountains' shadow above)
+            # Shadow of the clouds: their optical depth toward the sun on a plane (`procedural.CloudShadow`, in `far`), read
+            # where this point's sun ray crosses it; the light let through, scattered forward: 1 / (1 + 0.1125 tau)
+            fcsh_cs = 1.0
+            if prm[95] > 0.0 and prm[6] > 0.02:
+                fcsh_d = (prm[119] - (prm[66] + vdz * tm)) / prm[6]
+                fcsh_u = ((prm[64] + vdx * tm) + prm[4] * fcsh_d - prm[125]) / prm[127] - 0.5
+                fcsh_v = ((prm[65] + vdy * tm) + prm[5] * fcsh_d - prm[126]) / prm[127] - 0.5
+                fcsh_nx = prm[95]
+                fcsh_ny = prm[95]
+                if fcsh_u >= 0.0 and fcsh_v >= 0.0 and fcsh_u < fcsh_nx - 1.0 and fcsh_v < fcsh_ny - 1.0:
+                    fcsh_iu = int(fcsh_u)
+                    fcsh_iv = int(fcsh_v)
+                    fcsh_fu = fcsh_u - float(fcsh_iu)
+                    fcsh_fv = fcsh_v - float(fcsh_iv)
+                    fcsh_r0 = int(prm[110]) + fcsh_iv
+                    fcsh_c0 = int(prm[111]) + fcsh_iu
+                    fcsh_t00 = far[fcsh_r0, fcsh_c0, 0]
+                    fcsh_t01 = far[fcsh_r0, fcsh_c0 + 1, 0]
+                    fcsh_t10 = far[fcsh_r0 + 1, fcsh_c0, 0]
+                    fcsh_t11 = far[fcsh_r0 + 1, fcsh_c0 + 1, 0]
+                    fcsh_tau = (fcsh_t00 * (1.0 - fcsh_fu) + fcsh_t01 * fcsh_fu) * (1.0 - fcsh_fv) + (fcsh_t10 * (1.0 - fcsh_fu) + fcsh_t11 * fcsh_fu) * fcsh_fv
+                    fcsh_cs = 1.0 / (1.0 + 0.1125 * fcsh_tau)
+            fsh_vis = fsh_vis * fcsh_cs
             fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0) * fsh_vis
             # (the columns at the map's own heights, as wide as the cubes: the steps of the cubes are where the
             # heights cross the grid of the cubes, not the land's (a flat beach casts no shadows); from the point

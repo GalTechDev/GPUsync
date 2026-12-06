@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .kernels.k3d import upload_f32
-from .kernels.kclouds import cloud_field, cloud_procedural
+from .kernels.kclouds import cloud_field, cloud_grid_put, cloud_procedural, cloud_shadow
 
 
 def _band_noise(n: int, low: float, high: float, rng: np.random.Generator) -> np.ndarray:
@@ -278,3 +278,68 @@ class CumulusField:
             c.y -= dy
             c.base -= dz
             c.top -= dz
+
+
+class CloudShadow:
+    """The shadow of the clouds on the land: their optical depth toward the sun on a map of `size` × `size` cells of
+    `cell` (m), on a horizontal plane at the cloud base, centred where the camera's own sun ray crosses it (a point of
+    the land reads the cell its sun ray crosses). Rebuilt each frame from the clouds as they are drawn (drift,
+    growth), all of them in one pass. The voxel renderer turns it into the light let through, `1 / (1 + 0.1125 tau)`:
+    a thick cloud lets a fifth of the sun through, scattered forward (two-stream, g 0.85).
+
+        shadow = CloudShadow()
+        shadow.update(sun, eye, base, [(clouds, field.visible()), (cap_render, caps.visible())])
+        world.cloud_shadow = shadow.frame()"""
+
+    def __init__(self, *, size: int = 512, cell: float = 40.0, device=None) -> None:
+        self.size, self.cell, self.device = int(size), float(cell), device
+        self.tau = None
+        self.corner = np.zeros(2)
+        self.plane = 0.0
+        self._tpl = None  # (the shape of the map, on the device)
+        self._grids = (None, None, None)  # (the masks' ids, the masks one after another on the device, the masks)
+
+    def update(self, sun, eye, plane: float, sources: list) -> None:
+        """`sun`: direction toward it; `eye`: the camera (m, its frame); `plane`: height of the map (m, the cloud base);
+        `sources`: (`ProceduralClouds`, clouds) pairs."""
+        sun = np.asarray(sun, np.float64)
+        pairs = [(r, c) for r, cs in sources for c in cs]
+        if sun[2] <= 0.02 or not pairs:
+            self.tau = None
+            return
+        eye = np.asarray(eye, np.float64)
+        # (where the camera's sun ray crosses the plane, on the grid of cells: the map does not slide under the land)
+        q = eye[:2] + sun[:2] * (plane - eye[2]) / sun[2]
+        half = self.size * self.cell / 2.0
+        self.corner = np.floor((q - half) / self.cell) * self.cell
+        self.plane = float(plane)
+        shapes = [r._shape(c) for r, c in pairs]
+        # The masks of the clouds one after another, copied again when a cloud is born, dies or changes shape (the
+        # masks themselves are kept: their ids stay theirs)
+        grids = [g for _, _, g in shapes]
+        keys = tuple(id(g) for g in grids)
+        offs = np.cumsum([0] + [int(np.prod(g.shape)) for g in grids])
+        if self._grids[0] != keys:
+            flat = upload_f32(np.zeros(int(offs[-1]), np.float32), device=self.device)
+            for g, o in zip(grids, offs):
+                flat = cloud_grid_put(g, int(o), out=flat, device=self.device)
+            self._grids = (keys, flat, grids)
+        table = np.zeros((len(pairs) + 1, 24), np.float32)
+        table[0, 0:3] = sun
+        table[0, 3:7] = (*self.corner, self.cell, self.plane)
+        for n, ((lo, hi, grid), (r, c)) in enumerate(zip(shapes, pairs), start=1):
+            gz, gy, gx = grid.shape
+            table[n, 0:4] = (offs[n - 1], gx, gy, gz)
+            table[n, 4:10] = (c.base, hi[2], c.coverage, c.extinction, c.base_sharpness, c.mass_period)
+            table[n, 10:13] = r.offset
+            table[n, 13:19] = (*lo, *hi)
+        if self._tpl is None:
+            self._tpl = upload_f32(np.zeros((self.size, self.size), np.float32), device=self.device)
+        self.tau = cloud_shadow(self._tpl, pairs[0][0]._mass, self._grids[1], upload_f32(table, device=self.device), device=self.device)
+
+    def frame(self):
+        """What the voxel renderer reads (`VoxelWorld.cloud_shadow`): the map, its corner x, y, cell and plane (m); or
+        None (no cloud, or the sun down)."""
+        if self.tau is None:
+            return None
+        return (self.tau, float(self.corner[0]), float(self.corner[1]), self.cell, self.plane)

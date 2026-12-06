@@ -119,6 +119,9 @@ class VoxelLandscape:
         rcam[0:3] += self.shift
         kw2 = {k: v for k, v in kw.items() if k in ("light", "haze", "jitter")}
         self.ring.sea_footprint = self.footprint
+        # The clouds' shadow, in the ring's frame
+        csh = getattr(self.world, "cloud_shadow", None)
+        self.ring.cloud_shadow = None if csh is None else (csh[0], csh[1] + self.shift[0], csh[2] + self.shift[1], csh[3], csh[4] + self.shift[2])
         # Its sea: the water layer's (drawn over both worlds), or a plane of its own if there is none
         self.ring.sea_plane = self.world.water is None
         # (the ring stops where the detailed world already met something: what it would find beyond is not kept)
