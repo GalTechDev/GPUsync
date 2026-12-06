@@ -47,13 +47,14 @@ class Grade:
 class AutoExposure:
     """Eye adaptation. Meters the image (a small copy of it: `Glare.meter`) by the mean of the log of its luminance,
     weighted to the centre (the clouds of the sky's top and the corners count less), and moves the exposure toward
-    `key` / that mean, only part of the way (`strength`: the eye does not make every scene middle grey) and within
-    `darker` / `brighter` stops of the `base` exposure the scene is given (the day's curve and the weather stay).
+    `key` / that mean, only part of the way (`strength`: the eye does not make every scene middle grey), eased into
+    at most `darker` / `brighter` stops off the `base` exposure the scene is given (a soft knee: small differences
+    followed nearly whole, the bound only neared; the day's curve and the weather stay).
     It follows in `up` seconds when the light grows, `down` when it falls (slower: the dark takes longer to see in).
     The first frame is met at once (a still image is adapted). The meter of a frame is read at the next one (no
     wait for the GPU): its image, not this one's, sets the exposure."""
 
-    def __init__(self, *, key: float = 0.135, strength: float = 0.5, darker: float = 1.5, brighter: float = 0.75,
+    def __init__(self, *, key: float = 0.135, strength: float = 0.5, darker: float = 1.5, brighter: float = 1.5,
                  up: float = 0.6, down: float = 2.0) -> None:  # fmt: skip
         self.key, self.strength, self.darker, self.brighter, self.up, self.down = key, strength, darker, brighter, up, down
         self.ev = None  # current adaptation (stops)
@@ -79,7 +80,8 @@ class AutoExposure:
     def target(self, mean_log: float, base: float) -> float:
         """Adaptation (stops) for an image of that mean seen at the exposure `base`."""
         ev = self.strength * (math.log2(self.key) - (mean_log + math.log2(max(base, 1e-9))))
-        return min(max(ev, -self.darker), self.brighter)
+        bound = self.brighter if ev > 0.0 else self.darker
+        return bound * math.tanh(ev / bound) if bound > 1e-6 else 0.0
 
     def update(self, meter, base: float, dt: float | None = None) -> float:
         """The exposure for this frame: `base` × the adaptation; `meter` is this frame's small image (read next
