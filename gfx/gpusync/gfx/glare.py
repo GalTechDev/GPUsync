@@ -10,19 +10,28 @@ import math
 import numpy as np
 
 from .kernels.k3d import upload_f32
-from .kernels.kglare import glare_blur, glare_compose, glare_down, glare_shafts
+from .kernels.kglare import glare_blur, glare_compose, glare_down, glare_shafts, glare_up
 
 
 class Glare:
     """`threshold`: radiance above which light blooms (in the units of the sky); `strength` of the bloom; `shafts`:
     strength of the crepuscular rays (they come from what hides the sun and move with the scene); `star`: strength
     of the diffraction spikes, fixed to the screen like a real lens (0, the default: none); `spike_length` (share of
-    the image height)."""
+    the image height).
+
+    `soft`: the bloom of a real lens instead: no threshold, everything spreads a little (`strength` of the whole
+    image, some 4 %) over `octaves` scales (from 4 pixels to a third of the image), each `decay` times the one
+    before (a long-tailed glow, strong only around what is very bright: the sun, its glints); each pixel at most
+    `cap` (in soft mode, `soft_cap`: the sun's disc keeps most of its light). `meter` is then the image at 1/16 of
+    its size, for the exposure (`grade.AutoExposure`)."""
 
     def __init__(self, *, threshold: float = 2.0, cap: float = 400.0, strength: float = 0.08, weights=(0.5, 0.3, 0.2),
-                 shafts: float = 0.35, star: float = 0.0, spike_length: float = 0.12, device: str | None = None) -> None:
+                 shafts: float = 0.35, star: float = 0.0, spike_length: float = 0.12, soft: bool = False, octaves: int = 6,
+                 decay: float = 0.7, soft_cap: float = 3000.0, device: str | None = None) -> None:
         self.threshold, self.cap, self.strength, self.weights = threshold, cap, strength, weights
         self.shafts, self.star, self.spike_length, self.device = shafts, star, spike_length, device
+        self.soft, self.octaves, self.decay, self.soft_cap = soft, octaves, decay, soft_cap
+        self.meter = None
         self._tpl: dict = {}
 
     def _template(self, h: int, w: int) -> np.ndarray:
@@ -39,14 +48,29 @@ class Glare:
         h, w = rgb[0].shape
         levels = []
         cur = rgb
-        for n in range(3):
-            lh, lw = max(h >> (n + 1), 2), max(w >> (n + 1), 2)
-            cur = glare_down(self._template(lh, lw), *cur, self.threshold if n == 0 else 0.0, self.cap, device=dev)
-            cur = glare_blur(*cur, 0, device=dev)
-            cur = glare_blur(*cur, 1, device=dev)
-            levels.append(cur)
         prm = np.zeros(16, dtype=np.float32)
-        prm[0:3], prm[3] = self.weights, self.strength
+        if self.soft:
+            # The pyramid (each octave blurred), then summed from the smallest up into the first
+            for n in range(self.octaves):
+                lh, lw = max(h >> (n + 1), 2), max(w >> (n + 1), 2)
+                cur = glare_down(self._template(lh, lw), *cur, 1e-9 if n == 0 else 0.0, self.soft_cap, device=dev)
+                cur = glare_blur(*cur, 0, device=dev)
+                cur = glare_blur(*cur, 1, device=dev)
+                levels.append(cur)
+            self.meter = levels[min(3, len(levels) - 1)]
+            acc = levels[-1]
+            for lv in reversed(levels[:-1]):
+                acc = glare_up(*lv, *acc, self.decay, device=dev)
+            levels = [acc, levels[1], levels[2]]
+            prm[0:3], prm[3] = (1.0 / sum(self.decay**n for n in range(self.octaves)), 0.0, 0.0), self.strength
+        else:
+            for n in range(3):
+                lh, lw = max(h >> (n + 1), 2), max(w >> (n + 1), 2)
+                cur = glare_down(self._template(lh, lw), *cur, self.threshold if n == 0 else 0.0, self.cap, device=dev)
+                cur = glare_blur(*cur, 0, device=dev)
+                cur = glare_blur(*cur, 1, device=dev)
+                levels.append(cur)
+            prm[0:3], prm[3] = self.weights, self.strength
         shafts = levels[0][0]
         if sun_dir is not None and depth is not None and self.shafts > 0.0:
             cam_ = np.asarray(cam, dtype=np.float64)

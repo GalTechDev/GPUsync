@@ -54,8 +54,29 @@ def glare_blur(
         sr += r[y, x] * wk
         sg += g[y, x] * wk
         sb += b[y, x] * wk
-    norm = 5.01326  # sum of the weights
+    norm = 4.898031  # sum of the nine weights
     return sr / norm, sg / norm, sb / norm
+
+
+@gs.kernel
+def glare_up(
+    r: gs.f32["h", "w"], g: gs.f32["h", "w"], b: gs.f32["h", "w"],
+    sr: gs.f32["hs", "ws"], sg: gs.f32["hs", "ws"], sb: gs.f32["hs", "ws"], weight: gs.f32,
+) -> (gs.f32["h", "w"], gs.f32["h", "w"], gs.f32["h", "w"]):
+    """A level plus the smaller one under it (read bilinearly) × `weight`: one step up a bloom pyramid."""
+    j, i = gs.index()
+    hs = sr.shape[0]
+    ws = sr.shape[1]
+    u = gs.min(gs.max((float(i) + 0.5) * float(ws) / float(r.shape[1]) - 0.5, 0.0), float(ws) - 1.001)
+    v = gs.min(gs.max((float(j) + 0.5) * float(hs) / float(r.shape[0]) - 0.5, 0.0), float(hs) - 1.001)
+    x0 = int(u)
+    y0 = int(v)
+    fu = u - float(x0)
+    fv = v - float(y0)
+    cr = (sr[y0, x0] * (1.0 - fu) + sr[y0, x0 + 1] * fu) * (1.0 - fv) + (sr[y0 + 1, x0] * (1.0 - fu) + sr[y0 + 1, x0 + 1] * fu) * fv
+    cg = (sg[y0, x0] * (1.0 - fu) + sg[y0, x0 + 1] * fu) * (1.0 - fv) + (sg[y0 + 1, x0] * (1.0 - fu) + sg[y0 + 1, x0 + 1] * fu) * fv
+    cb = (sb[y0, x0] * (1.0 - fu) + sb[y0, x0 + 1] * fu) * (1.0 - fv) + (sb[y0 + 1, x0] * (1.0 - fu) + sb[y0 + 1, x0 + 1] * fu) * fv
+    return r[j, i] + cr * weight, g[j, i] + cg * weight, b[j, i] + cb * weight
 
 
 @gs.kernel
