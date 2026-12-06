@@ -56,7 +56,9 @@ class VoxelLandscape:
         self.shift = np.array([*(np.array(w.config.origin) - np.array(self.ring.config.origin)),
                                w.config.floor - self.ring.config.floor])  # detailed → ring
         self.footprint = np.array([*(self.shift[:2]), *(self.shift[:2] + self.size)], np.float32)
-        self.ring.hole_floor = float(w.heightmap.min()) - 1.0 + self.shift[2]
+        # (a metre below its lowest ground, so the ring's own ground does not show through; never above its floor:
+        # where the ground lies below it, high in the air or over a deep valley, the ring draws it)
+        self.ring.hole_floor = max(float(w.heightmap.min()) - 1.0, 0.0) + self.shift[2]
         self.ring.hole_top = float(w.config.nz * w.config.voxel) + self.shift[2]
 
     def follow(self, position) -> np.ndarray:
