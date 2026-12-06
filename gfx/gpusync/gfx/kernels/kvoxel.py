@@ -212,7 +212,7 @@ def vox_render(
     hit: sunlight with a shadow ray (same walk toward the sun), light of the sky by the orientation of the face,
     ambient occlusion from the voxels around the face, aerial perspective. `prm`: 0-2 brick counts, 3 voxel size (m),
     4-6 direction toward the main light (sun, or moon at night), 7-9 its irradiance, 10-12 sky radiance from above,
-    13-15 from the ground, 16 distance of the haze (m), 17 radiance of the sun disc / its irradiance, 18 scale of the sky table (daylight),
+    13-15 from the ground, 16 distance of the haze (m: 1 / the extinction of its aerosols at sea level), 17 radiance of the sun disc / its irradiance, 18 scale of the sky table (daylight),
     19-21 night-sky radiance, 22 night (stars), 23-25 direction of the sun, 26-28 its irradiance, 29-31 moon, 32 time (s),
     33 radiance of an emission of 1 (materials that glow: lamps, lava, fire; flickering from an emission of 1),
     34-36 first cell of the light volume (`lr…ls`, cells of 4 voxels, `kernels/kvoxlight.py`), 37 gain of its glow,
@@ -225,7 +225,11 @@ def vox_render(
     toward a coarser one around it (m; 0: none), 84 frame of the dither, 85 band of the hole toward the finer world
     in it (m), 86 top of the hole (m: the finer world's top; above it, this world is drawn), 87 the far relief's heights to this
     frame (m: it was made with another floor), 88 its highest summit in this frame (m), 89-91 the corner and cell of its fine map near (m; 0: none), 92 the
-    first row of the coarse map, 93 the side of the fine map, 94 of the coarse one (cells).
+    first row of the coarse map, 93 the side of the fine map, 94 of the coarse one (cells), 103-105 tint of the haze
+    over mirrored relief, 106 scale height of the haze's aerosols (m), 116 mist low down, 117 reach of the far relief
+    (m), 118 the view ray stops where a finer world in front met something (1: `tpl` its distances), 120 the
+    molecules' share of the haze (1: the real air), 121 forward lobe of the aerosols' phase (g), 122 the sun at the
+    eye past the mountains (0 to 1: `VoxelWorld.eye_sun`).
 
     48 bounced light traced (1: one diffuse ray per pixel and the shadow ray of its hit, returned apart for
     denoising; 0: the sky light of the light volume instead), 49 frame number (random numbers), 50 angular radius
@@ -324,6 +328,29 @@ def vox_render(
                 out_r += twinkle
                 out_g += twinkle
                 out_b += twinkle * 1.1
+    # The light the air scatters toward the eye, per unit of optical depth (it depends only on the view direction):
+    # the sun through the phase of the molecules (Rayleigh, blue) and of the haze (Mie, forward lobe + a little back),
+    # a share for the light scattered more than once, plus the sky and the ground lighting the air from all around.
+    # Capped at the sky seen this way (the distant land never shines brighter than the sky over it: the sky table
+    # holds the same air, its aureole smoothed), the glow of a low sun held as for the horizon below (the same cap
+    # above and below it: no seam along the horizon)
+    hz_mu = vdx * prm[4] + vdy * prm[5] + vdz * prm[6]
+    hz_pr = 0.0597 * (1.0 + hz_mu * hz_mu) * 1.3
+    hz_g = prm[121]
+    hz_pm = 0.7 * (1.0 - hz_g * hz_g) / (12.566371 * gs.pow(1.0 + hz_g * hz_g - 2.0 * hz_g * hz_mu, 1.5))
+    hz_pm += 0.3 * 0.96 / (12.566371 * gs.pow(1.04 + 0.4 * hz_mu, 1.5))
+    hz_g2 = hz_g * 0.5
+    hz_pm += 0.5 * (1.0 - hz_g2 * hz_g2) / (12.566371 * gs.pow(1.0 + hz_g2 * hz_g2 - 2.0 * hz_g2 * hz_mu, 1.5))
+    hz_ar = 0.5 * (prm[10] + prm[13])
+    hz_ag = 0.5 * (prm[11] + prm[14])
+    hz_ab = 0.5 * (prm[12] + prm[15])
+    hz_cap = 1.15 * gs.min(0.2126 * sky_r + 0.7152 * sky_g + 0.0722 * sky_b, 2.5 * (0.2126 * prm[10] + 0.7152 * prm[11] + 0.0722 * prm[12])) + 1e-6
+    # (the sun's part apart: the air in the shadow of the mountains gets little of it: `_v` in each haze below)
+    hz_kr = gs.min(hz_cap / gs.max(0.2126 * (prm[7] * hz_pr + hz_ar) + 0.7152 * (prm[8] * hz_pr + hz_ag) + 0.0722 * (prm[9] * hz_pr + hz_ab), 1e-6), 1.0)
+    hz_km = gs.min(hz_cap / gs.max(0.9 * (0.2126 * (prm[7] * hz_pm + hz_ar) + 0.7152 * (prm[8] * hz_pm + hz_ag) + 0.0722 * (prm[9] * hz_pm + hz_ab)), 1e-6), 1.0)
+    hz_pr = hz_pr * hz_kr
+    hz_pm = hz_pm * hz_km * 0.9
+    hz_km = hz_km * 0.9
     # Two walks: the view ray, then the shadow ray from the hit toward the sun
     ox = prm[64] / vs
     oy = prm[65] / vs
@@ -1424,31 +1451,42 @@ def vox_render(
         col_r += gloss * mir_r
         col_g += gloss * mir_g
         col_b += gloss * mir_b
-        # Aerial perspective: the haze thins with the height (scale `prm[106]` m above the sea): far summits stand
-        # out clear above hazy valleys; what it fades to, the sky tinted by `prm[103:106]` (blue-violet distances)
+        # Aerial perspective, per colour: the molecules (scale height 8 km, `prm[120]` × their sea-level
+        # extinction) and the haze (scale height `prm[106]` m, extinction 1 / `prm[16]` at sea level) plus the
+        # mist low down (`prm[116]`, over some 180 m), each averaged along the ray between its two heights; the sun
+        # lights the air as it lights the point seen and the eye (`prm[122]`): the air in a mountain's shadow is in it
         ap_h0 = gs.max(prm[66] - prm[47], 0.0)
         ap_h1 = gs.max((prm[66] + vdz * hit_t * vs) - prm[47], 0.0)
         ap_e0 = gs.exp(-ap_h0 / prm[106])
         ap_avg = ap_e0
-        if gs.abs(ap_h1 - ap_h0) > 1.0:
-            ap_avg = prm[106] * (ap_e0 - gs.exp(-ap_h1 / prm[106])) / (ap_h1 - ap_h0)
-        # Mist low down (`prm[116]`: how much, thicker at dawn and at night), thinning over some 180 m
         ap_m0 = gs.exp(-ap_h0 / 180.0)
         ap_mavg = ap_m0
+        ap_r0 = gs.exp(-ap_h0 / 8000.0)
+        ap_ravg = ap_r0
         if gs.abs(ap_h1 - ap_h0) > 1.0:
+            ap_avg = prm[106] * (ap_e0 - gs.exp(-ap_h1 / prm[106])) / (ap_h1 - ap_h0)
             ap_mavg = 180.0 * (ap_m0 - gs.exp(-ap_h1 / 180.0)) / (ap_h1 - ap_h0)
-        fade = gs.exp(-hit_t * vs * (ap_avg / prm[16] + prm[116] * ap_mavg / 1200.0))
-        out_r = col_r * fade + sky_r * prm[103] * (1.0 - fade)
-        out_g = col_g * fade + sky_g * prm[104] * (1.0 - fade)
-        out_b = col_b * fade + sky_b * prm[105] * (1.0 - fade)
+            ap_ravg = 8000.0 * (ap_r0 - gs.exp(-ap_h1 / 8000.0)) / (ap_h1 - ap_h0)
+        ap_tm = (hit_t * vs) * (ap_avg / prm[16] + prm[116] * ap_mavg / 1200.0)
+        ap_tr = (hit_t * vs) * ap_ravg * prm[120]
+        ap_v = 0.15 + 0.85 * (0.5 * msh_vis + 0.5 * prm[122])
+        ap_fr = gs.exp(-(ap_tm + ap_tr * 5.8e-6))
+        ap_fg = gs.exp(-(ap_tm + ap_tr * 13.5e-6))
+        ap_fb = gs.exp(-(ap_tm + ap_tr * 33.1e-6))
+        ap_ir = (1.0 - ap_fr) * (ap_tr * 5.8e-6 * (prm[7] * hz_pr * ap_v + hz_ar * hz_kr) + ap_tm * (prm[7] * hz_pm * ap_v + hz_ar * hz_km)) / gs.max(ap_tr * 5.8e-6 + ap_tm, 1e-9)
+        ap_ig = (1.0 - ap_fg) * (ap_tr * 13.5e-6 * (prm[8] * hz_pr * ap_v + hz_ag * hz_kr) + ap_tm * (prm[8] * hz_pm * ap_v + hz_ag * hz_km)) / gs.max(ap_tr * 13.5e-6 + ap_tm, 1e-9)
+        ap_ib = (1.0 - ap_fb) * (ap_tr * 33.1e-6 * (prm[9] * hz_pr * ap_v + hz_ab * hz_kr) + ap_tm * (prm[9] * hz_pm * ap_v + hz_ab * hz_km)) / gs.max(ap_tr * 33.1e-6 + ap_tm, 1e-9)
+        out_r = col_r * ap_fr + ap_ir
+        out_g = col_g * ap_fg + ap_ig
+        out_b = col_b * ap_fb + ap_ib
         if gi_on:
             ao_gi = 1.0 - 0.06 * float(occ)
-            mod_r = alb_r * ao_gi * fade
-            mod_g = alb_g * ao_gi * fade
-            mod_b = alb_b * ao_gi * fade
-            sun_r = sun_r * fade
-            sun_g = sun_g * fade
-            sun_b = sun_b * fade
+            mod_r = alb_r * ao_gi * ap_fr
+            mod_g = alb_g * ao_gi * ap_fg
+            mod_b = alb_b * ao_gi * ap_fb
+            sun_r = sun_r * ap_fr
+            sun_g = sun_g * ap_fg
+            sun_b = sun_b * ap_fb
     far_hit = 0
     far_d = 0.0
     # Camera over the voxel world (seen from above, the voxels are in front) or beside it (the far terrain may hide them)
@@ -2266,25 +2304,36 @@ def vox_render(
                 fcol_r = (0.004 * deep + (0.46 * deep * 0.7 - 0.004 * deep) * gs.exp(-0.42 * wd)) * (1.0 - fre) + sky_r * fre
                 fcol_g = (0.022 * deep + (0.40 * deep * 0.7 - 0.022 * deep) * gs.exp(-0.10 * wd)) * (1.0 - fre) + sky_g * fre
                 fcol_b = (0.030 * deep + (0.29 * deep * 0.7 - 0.030 * deep) * gs.exp(-0.075 * wd)) * (1.0 - fre) + sky_b * fre
-            # Aerial perspective: the haze thins with the height (scale `prm[106]` m above the sea): far summits stand
-            # out clear above hazy valleys; what it fades to, the sky tinted by `prm[103:106]` (blue-violet distances)
+            # Aerial perspective, per colour: the molecules (scale height 8 km, `prm[120]` × their sea-level
+            # extinction) and the haze (scale height `prm[106]` m, extinction 1 / `prm[16]` at sea level) plus the
+            # mist low down (`prm[116]`, over some 180 m), each averaged along the ray between its two heights; the sun
+        # lights the air as it lights the point seen and the eye (`prm[122]`): the air in a mountain's shadow is in it
             apf_h0 = gs.max(prm[66] - prm[47], 0.0)
             apf_h1 = gs.max((prm[66] + vdz * tm) - prm[47], 0.0)
             apf_e0 = gs.exp(-apf_h0 / prm[106])
             apf_avg = apf_e0
-            if gs.abs(apf_h1 - apf_h0) > 1.0:
-                apf_avg = prm[106] * (apf_e0 - gs.exp(-apf_h1 / prm[106])) / (apf_h1 - apf_h0)
-            # Mist low down (`prm[116]`: how much, thicker at dawn and at night), thinning over some 180 m
             apf_m0 = gs.exp(-apf_h0 / 180.0)
             apf_mavg = apf_m0
+            apf_r0 = gs.exp(-apf_h0 / 8000.0)
+            apf_ravg = apf_r0
             if gs.abs(apf_h1 - apf_h0) > 1.0:
+                apf_avg = prm[106] * (apf_e0 - gs.exp(-apf_h1 / prm[106])) / (apf_h1 - apf_h0)
                 apf_mavg = 180.0 * (apf_m0 - gs.exp(-apf_h1 / 180.0)) / (apf_h1 - apf_h0)
-            ffade = gs.exp(-tm * (apf_avg / prm[16] + prm[116] * apf_mavg / 1200.0))
+                apf_ravg = 8000.0 * (apf_r0 - gs.exp(-apf_h1 / 8000.0)) / (apf_h1 - apf_h0)
+            apf_tm = tm * (apf_avg / prm[16] + prm[116] * apf_mavg / 1200.0)
+            apf_tr = tm * apf_ravg * prm[120]
+            apf_v = 0.15 + 0.85 * (0.5 * fsh_vis + 0.5 * prm[122])
+            apf_fr = gs.exp(-(apf_tm + apf_tr * 5.8e-6))
+            apf_fg = gs.exp(-(apf_tm + apf_tr * 13.5e-6))
+            apf_fb = gs.exp(-(apf_tm + apf_tr * 33.1e-6))
+            apf_ir = (1.0 - apf_fr) * (apf_tr * 5.8e-6 * (prm[7] * hz_pr * apf_v + hz_ar * hz_kr) + apf_tm * (prm[7] * hz_pm * apf_v + hz_ar * hz_km)) / gs.max(apf_tr * 5.8e-6 + apf_tm, 1e-9)
+            apf_ig = (1.0 - apf_fg) * (apf_tr * 13.5e-6 * (prm[8] * hz_pr * apf_v + hz_ag * hz_kr) + apf_tm * (prm[8] * hz_pm * apf_v + hz_ag * hz_km)) / gs.max(apf_tr * 13.5e-6 + apf_tm, 1e-9)
+            apf_ib = (1.0 - apf_fb) * (apf_tr * 33.1e-6 * (prm[9] * hz_pr * apf_v + hz_ab * hz_kr) + apf_tm * (prm[9] * hz_pm * apf_v + hz_ab * hz_km)) / gs.max(apf_tr * 33.1e-6 + apf_tm, 1e-9)
             # (and wherever the relief ends, it is gone into the haze before: no edge of the world; `prm[117]` its reach)
-            ffade = ffade * gs.min(gs.max((prm[117] - tm) / (0.3 * prm[117]), 0.0), 1.0)
-            out_r = fcol_r * ffade + sky_r * prm[103] * (1.0 - ffade)
-            out_g = fcol_g * ffade + sky_g * prm[104] * (1.0 - ffade)
-            out_b = fcol_b * ffade + sky_b * prm[105] * (1.0 - ffade)
+            ffade = gs.min(gs.max((prm[117] - tm) / (0.3 * prm[117]), 0.0), 1.0)
+            out_r = (fcol_r * apf_fr + apf_ir) * ffade + sky_r * (1.0 - ffade)
+            out_g = (fcol_g * apf_fg + apf_ig) * ffade + sky_g * (1.0 - ffade)
+            out_b = (fcol_b * apf_fb + apf_ib) * ffade + sky_b * (1.0 - ffade)
     # Sea of a world without a water layer (the coarse ring around the detailed world): the plane at sea level, before
     # what the ray hit, outside the footprint `prm[55:59]` (x0, y0, x1, y1 in m) that has water of its own
     sea_hit = 0
@@ -2316,23 +2365,34 @@ def vox_render(
             sea_r = (bot_r * tr_r + 0.004 * deep * (1.0 - tr_r)) * (1.0 - fre) + sky_r * fre
             sea_g = (bot_g * tr_g + 0.022 * deep * (1.0 - tr_g)) * (1.0 - fre) + sky_g * fre
             sea_b = (bot_b * tr_b + 0.030 * deep * (1.0 - tr_b)) * (1.0 - fre) + sky_b * fre
-            # Aerial perspective: the haze thins with the height (scale `prm[106]` m above the sea): far summits stand
-            # out clear above hazy valleys; what it fades to, the sky tinted by `prm[103:106]` (blue-violet distances)
+            # Aerial perspective, per colour: the molecules (scale height 8 km, `prm[120]` × their sea-level
+            # extinction) and the haze (scale height `prm[106]` m, extinction 1 / `prm[16]` at sea level) plus the
+            # mist low down (`prm[116]`, over some 180 m), each averaged along the ray between its two heights; the sun
+        # lights the air as it lights the point seen and the eye (`prm[122]`): the air in a mountain's shadow is in it
             aps_h0 = gs.max(prm[66] - prm[47], 0.0)
             aps_h1 = gs.max(prm[47] - prm[47], 0.0)
             aps_e0 = gs.exp(-aps_h0 / prm[106])
             aps_avg = aps_e0
-            if gs.abs(aps_h1 - aps_h0) > 1.0:
-                aps_avg = prm[106] * (aps_e0 - gs.exp(-aps_h1 / prm[106])) / (aps_h1 - aps_h0)
-            # Mist low down (`prm[116]`: how much, thicker at dawn and at night), thinning over some 180 m
             aps_m0 = gs.exp(-aps_h0 / 180.0)
             aps_mavg = aps_m0
+            aps_r0 = gs.exp(-aps_h0 / 8000.0)
+            aps_ravg = aps_r0
             if gs.abs(aps_h1 - aps_h0) > 1.0:
+                aps_avg = prm[106] * (aps_e0 - gs.exp(-aps_h1 / prm[106])) / (aps_h1 - aps_h0)
                 aps_mavg = 180.0 * (aps_m0 - gs.exp(-aps_h1 / 180.0)) / (aps_h1 - aps_h0)
-            sfade = gs.exp(-ts * (aps_avg / prm[16] + prm[116] * aps_mavg / 1200.0))
-            out_r = sea_r * sfade + sky_r * prm[103] * (1.0 - sfade)
-            out_g = sea_g * sfade + sky_g * prm[104] * (1.0 - sfade)
-            out_b = sea_b * sfade + sky_b * prm[105] * (1.0 - sfade)
+                aps_ravg = 8000.0 * (aps_r0 - gs.exp(-aps_h1 / 8000.0)) / (aps_h1 - aps_h0)
+            aps_tm = ts * (aps_avg / prm[16] + prm[116] * aps_mavg / 1200.0)
+            aps_tr = ts * aps_ravg * prm[120]
+            aps_v = 0.15 + 0.85 * (0.5 + 0.5 * prm[122])
+            aps_fr = gs.exp(-(aps_tm + aps_tr * 5.8e-6))
+            aps_fg = gs.exp(-(aps_tm + aps_tr * 13.5e-6))
+            aps_fb = gs.exp(-(aps_tm + aps_tr * 33.1e-6))
+            aps_ir = (1.0 - aps_fr) * (aps_tr * 5.8e-6 * (prm[7] * hz_pr * aps_v + hz_ar * hz_kr) + aps_tm * (prm[7] * hz_pm * aps_v + hz_ar * hz_km)) / gs.max(aps_tr * 5.8e-6 + aps_tm, 1e-9)
+            aps_ig = (1.0 - aps_fg) * (aps_tr * 13.5e-6 * (prm[8] * hz_pr * aps_v + hz_ag * hz_kr) + aps_tm * (prm[8] * hz_pm * aps_v + hz_ag * hz_km)) / gs.max(aps_tr * 13.5e-6 + aps_tm, 1e-9)
+            aps_ib = (1.0 - aps_fb) * (aps_tr * 33.1e-6 * (prm[9] * hz_pr * aps_v + hz_ab * hz_kr) + aps_tm * (prm[9] * hz_pm * aps_v + hz_ab * hz_km)) / gs.max(aps_tr * 33.1e-6 + aps_tm, 1e-9)
+            out_r = sea_r * aps_fr + aps_ir
+            out_g = sea_g * aps_fg + aps_ig
+            out_b = sea_b * aps_fb + aps_ib
             far_hit = 1
             far_d = ts
             hit_cell = -1

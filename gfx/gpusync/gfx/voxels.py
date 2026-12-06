@@ -909,9 +909,11 @@ class VoxelWorld:
         prm[82] = 0.0 if getattr(self, "sea_plane", True) else 1.0
         # Cross-fade with the coarser world around (as the finer one) or the finer one inside (as the coarser one)
         prm[83], prm[84], prm[85] = getattr(self, "band", 0.0), getattr(self, "dither_frame", 0), getattr(self, "hole_band", 0.0)
-        # Aerial perspective: the tint of the distance and the scale height of the haze (m)
+        # Aerial perspective: the tint of the haze over mirrored relief and the scale height of the aerosols (m)
         prm[103:106] = getattr(self, "aerial", (0.68, 0.78, 1.0))  # (a little darker than the sky: layered ranges)
         prm[106] = getattr(self, "haze_height", 1100.0)
+        # (the air's molecules, blue, as in the real air; the aerosols' forward lobe: a glow around the sun in the haze)
+        prm[120], prm[121] = getattr(self, "rayleigh", 1.0), getattr(self, "haze_lobe", 0.6)
         # The world's corner in the land (voxels; + 2^21: positive): textures drawn in the land's coordinates
         o_ = self._origin_vox()
         prm[100:103] = (float(o_[0] + 2097152), float(o_[1] + 2097152), float(round(self.config.floor / self.config.voxel) + 2097152))
@@ -952,6 +954,8 @@ class VoxelWorld:
                 prm[63] = floor + 1000.0
                 prm[86] = getattr(self, "hole_top", 1e9)
         prm[4:7], prm[7:10], prm[10:13], prm[13:16] = light["dir"], light["irradiance"], light["down"], ground
+        # (the sun at the eye past the mountains: the haze near the eye is lit as the eye is)
+        prm[122] = self.eye_sun(np.asarray(cam[:3], float), np.asarray(light["dir"], float)) if prm[115] > 0.5 else 1.0
         # Mist low down: `mist` if set, else thicker when the sun is low or down (dawn, dusk, night)
         sun_z = float(np.asarray(light.get("sun_dir", light["dir"]))[2])
         mist = getattr(self, "mist", None)
@@ -1192,11 +1196,39 @@ class VoxelWorld:
             both[self.FINE_CELLS : self.FINE_CELLS + n, :n] = np.stack([hc, bc, gc, ac], -1)
             both[self.FINE_CELLS + n :, :nv] = np.stack([hv, bv, gv, av], -1)
             self._far_land = far = (upload_f32(both, device=self.device), (cc, cf, cv), cfg.floor, centre, float(max(hc.max(), hf_.max(), hv.max())))
+            self._far_heights = (hc.astype(np.float32), hv.astype(np.float32))  # (kept here too: `eye_sun`)
         arr, (cc, cf, cv), floor, _, top = far
         self._far_vast = (cv[0] - cfg.origin[0], cv[1] - cfg.origin[1], self.VAST_CELL)
         self._far_top = top + floor - cfg.floor
         self._far_fine = (cf[0] - cfg.origin[0], cf[1] - cfg.origin[1], self.FINE_CELL)
         return arr, self._far_fine, (cc[0] - cfg.origin[0], cc[1] - cfg.origin[1], cell), floor - cfg.floor
+
+    def eye_sun(self, eye, sun) -> float:
+        """How much of the sun reaches the point `eye` (m, this frame) past the far relief's mountains, 0 to 1, soft at
+        the edge of their shadow: the same walk as the shadows of the mountains in `kernels/kvoxel.py`, on the CPU."""
+        hs = getattr(self, "_far_heights", None)
+        if hs is None or sun[2] <= 0.0:
+            return 1.0
+        _, _, coarse, offset = self.far_terrain()
+        maps = ((hs[0], coarse[0], coarse[1], coarse[2]), (hs[1], *self._far_vast))
+        vis, t = 1.0, max(coarse[2] * 2.0, 12.0)
+        for _ in range(48):
+            p = np.asarray(eye, float) + np.asarray(sun, float) * t
+            for hm, x0, y0, c in maps:
+                u, v = (p[0] - x0) / c - 0.5, (p[1] - y0) / c - 0.5
+                if 0.0 <= u < hm.shape[1] - 1 and 0.0 <= v < hm.shape[0] - 1:
+                    iu, iv, fu, fv = int(u), int(v), u - int(u), v - int(v)
+                    h = (hm[iv, iu] * (1 - fu) + hm[iv, iu + 1] * fu) * (1 - fv) + (hm[iv + 1, iu] * (1 - fu) + hm[iv + 1, iu + 1] * fu) * fv
+                    break
+            else:
+                return vis
+            gap = p[2] - (float(h) + offset) + 16.0 + 0.004 * t
+            vis = min(vis, min(max(gap / (0.02 * t + 2.0), 0.0), 1.0))
+            if vis <= 0.0:
+                return 0.0
+            t += max(gap * 0.5, 0.02 * t + c * 0.5)
+        return vis
+
 
 def rules(voxel: float = 0.1) -> np.ndarray:
     """`(256, 8)` int32: kind (0 air, 1 solid, 2 granular, 3 burning), span, material when it catches fire (0: never),
