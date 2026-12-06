@@ -100,15 +100,18 @@ class VoxelLandscape:
         return None
 
     BAND = 12.8  # m: the cross-fade between the two worlds along the edge of the detailed one
+    RING_BAND = 32.0  # m: the cross-fade between the ring and the far relief along the edge of the ring
 
     def render(self, sky, cam, width: int, height: int, **kw) -> tuple:
         """Both worlds seen by the same camera (the ring without bounced light), merged by distance. Along the edge of
         the detailed world they cross-fade over `BAND` (each pixel takes one or the other by a dither that changes each
-        frame; the temporal reconstruction averages it)."""
+        frame; the temporal reconstruction averages it); along the ring's edge, the ring and the far relief over
+        `RING_BAND`."""
         self._frame_no = getattr(self, "_frame_no", 0) + 1
         for w_ in (self.world, self.ring):
             w_.dither_frame = self._frame_no % 4096
         self.world.band, self.ring.hole_band = self.BAND, self.BAND
+        self.ring.band = self.RING_BAND if self.ring.far_enabled else 0.0
         r, g, b, cell, dist = self.world.render(sky, cam, width, height, **kw)
         rcam = np.array(cam, np.float32).copy()
         rcam[0:3] += self.shift

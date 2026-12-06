@@ -239,7 +239,7 @@ def vox_render(
     with 48 the sunlight the face would get unshadowed, as a factor of `mod` × the sun's irradiance, negative when this
     frame's ray toward a point of the sun's disc is blocked (the denoiser averages the visibility: soft shadows).
 
-    Beyond the voxel world, the far terrain (`far[..., 0]` heights in m, `far[..., 1]` biomes) is ray marched as a height field
+    Beyond the voxel world, the far terrain (`far[..., 0]` heights in m, `far[..., 1]` codes of biome, material and trees, `far[..., 2]` the ground under the trees, `far[..., 3]` its albedo; see `VoxelWorld._far_map`) is ray marched as a height field
     and shaded by biome, with the sea at its level: the world has no edge.
 
     Transparent voxels (glass, ice) let the ray through, tinted, with the reflection of the sky on their first face."""
@@ -868,6 +868,9 @@ def vox_render(
             far_t = 0.0
             if t1 > t0:
                 far_t = gs.max(t1, 0.0)
+            if band_cut != 0:
+                # (left to the far relief by the cross-fade band: it takes over from there, inside the box too)
+                far_t = gs.max(t, 0.0)
             if found == 0:
                 break
             hit_t = t
@@ -1461,12 +1464,17 @@ def vox_render(
         tm = 0.0
         prev = tm
         # The relief drawn in columns of cubes as wide as the map's cells (2, 6, 64 m: bigger farther), their tops on
-        # a grid of the land's altitudes; the face met (`ffx..ffz`) lights them, the smooth slope chooses rock or snow
+        # a grid of the land's altitudes; the face met (`ffx..ffz`) lights them, the map says what they are made of
         # (cubes bigger with the distance, by powers of two: about 4 pixels wide, `prm[113]` m per m away; their grid
         # in the land)
         ffx = 0.0
         ffy = 0.0
         ffz = 1.0
+        far_code = 0
+        far_row = 0
+        far_col = 0
+        far_leaf = 0
+        far_crown = 0
         flx_off = (prm[100] - 2097152.0) * vs
         fly_off = (prm[101] - 2097152.0) * vs
         fcc = 1.0
@@ -1528,15 +1536,55 @@ def vox_render(
             fiu = int(gs.min(gs.max(gs.floor((fcx - lv_x0) / fcs), 0.0), lv_n - 1.0))
             fiv = int(gs.min(gs.max(gs.floor((fcy - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
             hf = gs.floor((far[fiv, fiu, 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
-            # (trees: where the map has a canopy, a crown on some cells of 6 m of the land, while the cubes are small: a
-            # crown as wide as a tree's, not a pillar of one small cube)
-            if fcc <= 8.0 and far[fiv, fiu, 1] >= 16.0:
-                ftm_c = gs.max(fcc, 6.0)
-                ftm_h = gs.u32(int(gs.floor((fqx + flx_off) / ftm_c))) * gs.u32(2654435761) ^ gs.u32(int(gs.floor((fqy + fly_off) / ftm_c))) * gs.u32(2246822519)
-                ftm_h = (ftm_h ^ (ftm_h >> gs.u32(15))) * gs.u32(2246822519)
-                ftm_r = float((ftm_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
-                if ftm_r < 0.75:
-                    hf += gs.max(gs.floor((5.0 + 7.0 * ftm_r) / fcc + 0.5), 1.0) * fcc
+            # (trees, while the cubes are small: on each cell of the land of 4 m (or a cube), a crown of the map's
+            # species there, of its size, over the ground, the floor of the wood under it: the simple trees of the
+            # ring, as cubes; as much of the land under crowns as there, a crown of about 4 m on each of their sites
+            # of 4.2 m that has a tree (the map's chance there, `[..., 1] // 65536`): bigger cubes, fewer crowns)
+            if fcc <= 8.0:
+                ftm_g = gs.floor((far[fiv, fiu, 2] + prm[87] + prm[112]) / fcc) * fcc - prm[112]
+                ftm_ct = ftm_g
+                ftm_cb = ftm_g
+                ftm_lm = 0
+                ftm_c = gs.max(fcc, 4.0)
+                ftm_ix = gs.floor((fcx + flx_off) / ftm_c)
+                ftm_iy = gs.floor((fcy + fly_off) / ftm_c)
+                ftm_u = int(gs.min(gs.max(gs.floor((((ftm_ix + 0.5) * ftm_c - flx_off) - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                ftm_v = int(gs.min(gs.max(gs.floor((((ftm_iy + 0.5) * ftm_c - fly_off) - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                ftm_code = int(far[ftm_v, ftm_u, 1])
+                ftm_sp = (ftm_code // 8192) % 8
+                if ftm_sp > 0 and ftm_sp < 7:
+                    ftm_h = gs.u32(int(ftm_ix)) * gs.u32(2654435761) ^ gs.u32(int(ftm_iy)) * gs.u32(2246822519)
+                    ftm_h = (ftm_h ^ (ftm_h >> gs.u32(15))) * gs.u32(2246822519)
+                    ftm_r = float((ftm_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                    if ftm_r < float(ftm_code // 65536) / 255.0 * 0.907:
+                        ftm_s = 0.65 + 0.5 * float((ftm_h >> gs.u32(18)) & gs.u32(255)) / 255.0
+                        ftm_b = 2.74
+                        ftm_t = 5.38
+                        ftm_lm = 7
+                        if ftm_sp == 2:
+                            ftm_b = 4.4
+                            ftm_t = 8.4
+                            ftm_lm = 42
+                        if ftm_sp == 3:
+                            ftm_b = 4.99
+                            ftm_t = 11.74
+                            ftm_lm = 43
+                        if ftm_sp == 4:
+                            ftm_b = 8.32
+                            ftm_t = 12.82
+                            ftm_lm = 22
+                        if ftm_sp == 5:
+                            ftm_b = 1.08
+                            ftm_t = 9.0
+                            ftm_lm = 45
+                        if ftm_sp == 6:
+                            ftm_b = 5.22
+                            ftm_t = 14.72
+                            ftm_lm = 44
+                        ftm_gc = far[ftm_v, ftm_u, 2] + prm[87] + prm[112]
+                        ftm_ct = gs.max(gs.floor((ftm_gc + ftm_t * ftm_s) / fcc + 0.5) * fcc - prm[112], ftm_g + fcc)
+                        ftm_cb = gs.min(gs.floor((ftm_gc + ftm_b * ftm_s) / fcc + 0.5) * fcc - prm[112], ftm_ct - fcc)
+                hf = ftm_ct
             # (the sea left to the water layer when it draws it: `prm[82]`, the bottom is met)
             ground = hf if prm[82] > 0.5 else gs.max(hf, prm[47])
             if fqz <= ground:
@@ -1554,36 +1602,106 @@ def vox_render(
                 fd_ty = fd_t + ((float(fd_j + 1) - fd_v) if vdy > 0.0 else (fd_v - float(fd_j))) * fd_dy
                 fd_side = 2
                 fd_hit = tm
+                fd_found = 0
                 for fdk in range(96):
                     fd_mu = gs.floor(((float(fd_i) + 0.5) * fcc - flx_off - lv_x0) / fcs)
                     fd_mv = gs.floor(((float(fd_j) + 0.5) * fcc - fly_off - lv_y0) / fcs)
                     if fd_mu < 0.0 or fd_mv < 0.0 or fd_mu > lv_n - 1.0 or fd_mv > lv_n - 1.0 or fd_t > tm + fcc:
                         break
-                    fd_col = gs.floor((far[int(fd_mv) + lv_off, int(fd_mu), 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
-                    # (trees: the same crowns, on cells of 6 m of the land)
-                    if fcc <= 8.0 and far[int(fd_mv) + lv_off, int(fd_mu), 1] >= 16.0:
-                        ftd_c = gs.max(fcc, 6.0)
-                        ftd_h = gs.u32(int(gs.floor((float(fd_i) + 0.5) * fcc / ftd_c))) * gs.u32(2654435761) ^ gs.u32(int(gs.floor((float(fd_j) + 0.5) * fcc / ftd_c))) * gs.u32(2246822519)
-                        ftd_h = (ftd_h ^ (ftd_h >> gs.u32(15))) * gs.u32(2246822519)
-                        ftd_r = float((ftd_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
-                        if ftd_r < 0.75:
-                            fd_col += gs.max(gs.floor((5.0 + 7.0 * ftd_r) / fcc + 0.5), 1.0) * fcc
+                    # The column of this cell: its ground (the sea's level where the sea is not left to the water layer),
+                    # and a crown over it, or none (bottom = top = ground)
+                    fd_g = gs.floor((far[int(fd_mv) + lv_off, int(fd_mu), 0] + prm[87] + prm[112]) / fcc + (0.5 if fcc > 8.0 else 0.0)) * fcc - prm[112]
+                    fd_ct = fd_g
+                    fd_cb = fd_g
+                    fd_leaf = 0
+                    if fcc <= 8.0:
+                        ftd_g = gs.floor((far[int(fd_mv) + lv_off, int(fd_mu), 2] + prm[87] + prm[112]) / fcc) * fcc - prm[112]
+                        ftd_ct = ftd_g
+                        ftd_cb = ftd_g
+                        ftd_lm = 0
+                        ftd_c = gs.max(fcc, 4.0)
+                        ftd_ix = gs.floor(((float(fd_i) + 0.5) * fcc - flx_off + flx_off) / ftd_c)
+                        ftd_iy = gs.floor(((float(fd_j) + 0.5) * fcc - fly_off + fly_off) / ftd_c)
+                        ftd_u = int(gs.min(gs.max(gs.floor((((ftd_ix + 0.5) * ftd_c - flx_off) - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                        ftd_v = int(gs.min(gs.max(gs.floor((((ftd_iy + 0.5) * ftd_c - fly_off) - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                        ftd_code = int(far[ftd_v, ftd_u, 1])
+                        ftd_sp = (ftd_code // 8192) % 8
+                        if ftd_sp > 0 and ftd_sp < 7:
+                            ftd_h = gs.u32(int(ftd_ix)) * gs.u32(2654435761) ^ gs.u32(int(ftd_iy)) * gs.u32(2246822519)
+                            ftd_h = (ftd_h ^ (ftd_h >> gs.u32(15))) * gs.u32(2246822519)
+                            ftd_r = float((ftd_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                            if ftd_r < float(ftd_code // 65536) / 255.0 * 0.907:
+                                ftd_s = 0.65 + 0.5 * float((ftd_h >> gs.u32(18)) & gs.u32(255)) / 255.0
+                                ftd_b = 2.74
+                                ftd_t = 5.38
+                                ftd_lm = 7
+                                if ftd_sp == 2:
+                                    ftd_b = 4.4
+                                    ftd_t = 8.4
+                                    ftd_lm = 42
+                                if ftd_sp == 3:
+                                    ftd_b = 4.99
+                                    ftd_t = 11.74
+                                    ftd_lm = 43
+                                if ftd_sp == 4:
+                                    ftd_b = 8.32
+                                    ftd_t = 12.82
+                                    ftd_lm = 22
+                                if ftd_sp == 5:
+                                    ftd_b = 1.08
+                                    ftd_t = 9.0
+                                    ftd_lm = 45
+                                if ftd_sp == 6:
+                                    ftd_b = 5.22
+                                    ftd_t = 14.72
+                                    ftd_lm = 44
+                                ftd_gc = far[ftd_v, ftd_u, 2] + prm[87] + prm[112]
+                                ftd_ct = gs.max(gs.floor((ftd_gc + ftd_t * ftd_s) / fcc + 0.5) * fcc - prm[112], ftd_g + fcc)
+                                ftd_cb = gs.min(gs.floor((ftd_gc + ftd_b * ftd_s) / fcc + 0.5) * fcc - prm[112], ftd_ct - fcc)
+                        fd_g = ftd_g
+                        fd_ct = ftd_ct
+                        fd_cb = ftd_cb
+                        fd_leaf = ftd_lm
                     if prm[82] < 0.5:
-                        fd_col = gs.max(fd_col, prm[47])
+                        fd_g = gs.max(fd_g, prm[47])
+                        fd_ct = gs.max(fd_ct, fd_g)
+                        fd_cb = gs.max(fd_cb, fd_g)
                     fd_te = gs.min(fd_tx, fd_ty)
-                    if prm[66] + vdz * fd_t <= fd_col:
-                        # Through the side of the column
+                    fd_zi = prm[66] + vdz * fd_t
+                    fd_zo = prm[66] + vdz * fd_te
+                    if fd_zi <= fd_g or (fd_ct > fd_g and fd_zi >= fd_cb and fd_zi <= fd_ct):
+                        # Through the side of the column (of its ground, or of the crown)
                         fd_hit = fd_t
+                        fd_found = 1
+                        far_crown = 1 if fd_zi > fd_g else 0
                         if fd_side == 0:
                             ffx = -float(fd_si)
                             ffz = 0.0
                         elif fd_side == 1:
                             ffy = -float(fd_sj)
                             ffz = 0.0
-                        break
-                    if vdz < 0.0 and prm[66] + vdz * fd_te <= fd_col:
-                        # On its top
-                        fd_hit = (fd_col - prm[66]) / vdz
+                    elif vdz < 0.0 and fd_ct > fd_g and fd_zi > fd_ct and fd_zo <= fd_ct:
+                        # On the top of the crown
+                        fd_hit = (fd_ct - prm[66]) / vdz
+                        fd_found = 1
+                        far_crown = 1
+                    elif vdz < 0.0 and fd_zo <= fd_g:
+                        # On the ground (under the crowns, or where there are none)
+                        fd_hit = (fd_g - prm[66]) / vdz
+                        fd_found = 1
+                        far_crown = 0
+                    elif vdz > 0.0 and fd_ct > fd_g and fd_zi < fd_cb and fd_zo >= fd_cb:
+                        # Under the crown, looking up
+                        fd_hit = (fd_cb - prm[66]) / vdz
+                        fd_found = 1
+                        far_crown = 1
+                        ffz = -1.0
+                    if fd_found != 0:
+                        # (what the cube is made of: the ground of its cell of the map, or the leaves of its tree)
+                        far_code = int(far[int(fd_mv) + lv_off, int(fd_mu), 1])
+                        far_row = int(fd_mv) + lv_off
+                        far_col = int(fd_mu)
+                        far_leaf = fd_leaf
                         break
                     if fd_tx < fd_ty:
                         fd_t = fd_tx
@@ -1595,9 +1713,12 @@ def vox_render(
                         fd_ty += fd_dy
                         fd_j += fd_sj
                         fd_side = 1
-                tm = fd_hit
-                far_hit = 1
-                break
+                if fd_found != 0:
+                    tm = fd_hit
+                    far_hit = 1
+                    break
+                # (none met: under the crowns, the march goes on from where the walk stopped)
+                tm = gs.max(tm, fd_t)
             if vdz > 0.0 and fqz > prm[88]:
                 break  # above the highest summit of the relief, going up
             prev = tm
@@ -1622,174 +1743,65 @@ def vox_render(
             h01 = far[fiv + 1, fiu, 0]
             h11 = far[fiv + 1, fiu + 1, 0]
             hf = (h00 * (1.0 - fgu) + h10 * fgu) * (1.0 - fgv) + (h01 * (1.0 - fgu) + h11 * fgu) * fgv + prm[87]
-            fsx = ((1.0 - fgv) * (h10 - h00) + fgv * (h11 - h01)) / fcs
-            fsy = ((1.0 - fgu) * (h01 - h00) + fgu * (h11 - h10)) / fcs
-            fn = gs.sqrt(fsx * fsx + fsy * fsy + 1.0)
-            fnx = -fsx / fn
-            fny = -fsy / fn
-            fnz = 1.0 / fn
-            bio = int(far[fiv + (1 if fgv > 0.5 else 0), fiu + (1 if fgu > 0.5 else 0), 1])
+            # What the cube is made of, as the voxels near (`far_code`: the cell of the map it stands on): the material
+            # the generator puts on top of the ground there (`VoxelWorld._far_ground`: the rules of `vox_fill_map`
+            # themselves), or the leaves of its tree; albedos from the palette, shades and seasons as the voxels' own
+            bio = far_code % 32
             canopy = 0
             if bio >= 16:
                 canopy = 1
                 bio = bio - 16
+            flm = 0
             if fcc <= 8.0:
-                # (the trees are cubes: a crown where the hit stands above the ground, the floor of the wood between)
-                canopy = 1 if prm[66] + vdz * tm - hf > 1.5 else 0
-            # Smooth noise in the land (not the frame: it stays put as the worlds move), in 3D (steep faces are not
-            # smeared): `fn3_v[0]` patches of some 25 m (albedo, ragged edges), `fn3_v[1]` streaks drawn out down the
-            # slopes (gullies, 30 m across, 140 m long)
+                canopy = far_crown
+                if far_crown != 0:
+                    flm = far_leaf
+            elif canopy != 0:
+                # (cubes bigger than the trees: the leaves of the wood's species over the column, the floor between)
+                fsp_ = (far_code // 8192) % 8
+                flm = 7 if fsp_ == 1 else (42 if fsp_ == 2 else (43 if fsp_ == 3 else (22 if fsp_ == 4 else (45 if fsp_ == 5 else (44 if fsp_ == 6 else 0)))))
+            # The point in the land (not the frame: the shades stay put as the worlds move)
             fn3_lx = fqx + (prm[100] - 2097152.0) * vs
             fn3_ly = fqy + (prm[101] - 2097152.0) * vs
-            fn3_lz = hf + prm[112]
-            fn3_v = gs.local(gs.f32, 2)
-            fn3_c = gs.local(gs.f32, 4)
-            for fn3_o in range(2):
-                fn3_acc = 0.0
-                fn3_amp = 0.6
-                fn3_x = fn3_lx / 25.0
-                fn3_y = fn3_ly / 25.0
-                fn3_z = fn3_lz / 25.0
-                if fn3_o == 1:
-                    fn3_x = fn3_lx / 30.0 + 17.3
-                    fn3_y = fn3_ly / 30.0 - 5.1
-                    fn3_z = fn3_lz / 140.0
-                for fn3_k in range(3):
-                    fn3_ix = int(gs.floor(fn3_x))
-                    fn3_iy = int(gs.floor(fn3_y))
-                    fn3_iz = int(gs.floor(fn3_z))
-                    fn3_gx = fn3_x - float(fn3_ix)
-                    fn3_gy = fn3_y - float(fn3_iy)
-                    fn3_gz = fn3_z - float(fn3_iz)
-                    fn3_gx = fn3_gx * fn3_gx * (3.0 - 2.0 * fn3_gx)
-                    fn3_gy = fn3_gy * fn3_gy * (3.0 - 2.0 * fn3_gy)
-                    fn3_gz = fn3_gz * fn3_gz * (3.0 - 2.0 * fn3_gz)
-                    for fn3_q in range(4):
-                        fn3_ha = gs.u32(fn3_ix + fn3_q % 2) * gs.u32(73856093) ^ gs.u32(fn3_iy + fn3_q // 2) * gs.u32(19349663) ^ gs.u32(fn3_iz) * gs.u32(83492791) ^ gs.u32(fn3_o * 977 + fn3_k * 131)
-                        fn3_ha = (fn3_ha ^ (fn3_ha >> gs.u32(13))) * gs.u32(1274126177)
-                        fn3_hb = gs.u32(fn3_ix + fn3_q % 2) * gs.u32(73856093) ^ gs.u32(fn3_iy + fn3_q // 2) * gs.u32(19349663) ^ gs.u32(fn3_iz + 1) * gs.u32(83492791) ^ gs.u32(fn3_o * 977 + fn3_k * 131)
-                        fn3_hb = (fn3_hb ^ (fn3_hb >> gs.u32(13))) * gs.u32(1274126177)
-                        fn3_c[fn3_q] = float((fn3_ha >> gs.u32(8)) & gs.u32(1023)) / 1023.0 * (1.0 - fn3_gz) + float((fn3_hb >> gs.u32(8)) & gs.u32(1023)) / 1023.0 * fn3_gz
-                    fn3_acc += fn3_amp * ((fn3_c[0] * (1.0 - fn3_gx) + fn3_c[1] * fn3_gx) * (1.0 - fn3_gy) + (fn3_c[2] * (1.0 - fn3_gx) + fn3_c[3] * fn3_gx) * fn3_gy)
-                    fn3_amp *= 0.5
-                    fn3_x = fn3_x * 2.3 + 1.7
-                    fn3_y = fn3_y * 2.3 - 3.1
-                    fn3_z = fn3_z * 2.3 + 0.6
-                fn3_v[fn3_o] = fn3_acc / 1.05
-            # Albedo by biome, varied in patches (fields, clumps of trees)
-            fvar = 0.8 + 0.4 * gs.min(gs.max((fn3_v[0] - 0.5) * 1.6 + 0.5, 0.0), 1.0)
-            # (each cube a shade of its own, as the voxels near: from its cell in the land)
+            # (each cube a shade of its own, as each voxel near: from its cell in the land)
             fcb_i = int(gs.floor((fn3_lx - ffx * 0.05) / fcc))
             fcb_j = int(gs.floor((fn3_ly - ffy * 0.05) / fcc))
             fcb_k = int(gs.floor((prm[66] + vdz * tm + prm[112] - ffz * 0.05) / fcc))
             fcb_h = gs.u32(fcb_i) * gs.u32(73856093) ^ gs.u32(fcb_j) * gs.u32(19349663) ^ gs.u32(fcb_k) * gs.u32(83492791)
             fcb_h = (fcb_h ^ (fcb_h >> gs.u32(13))) * gs.u32(1274126177)
-            fvar = fvar * (0.93 + 0.14 * float((fcb_h >> gs.u32(8)) & gs.u32(255)) / 255.0)
-            # The colours as the voxels near show them from above (the mean of the top of the columns of the coarse
-            # world, per biome: grass with its flowers, the leaf litter of the woods, ...), so that the land does not
-            # change colour where the voxels end
-            # (grass and its tufts, some flowers: the meadows by the chalet hold more of them than most)
-            fr = 0.14
-            fg = 0.2
-            fb = 0.08
-            if bio == 1:
-                fr = 0.155
-                fg = 0.2
-                fb = 0.055
-            elif bio == 2:
-                fr = 0.24
-                fg = 0.22
-                fb = 0.10
-            elif bio == 3:
-                fr = 0.435
-                fg = 0.40
-                fb = 0.34
-            elif bio == 4:
-                # The mountain as the voxels near have it: alpine meadow in patches, thinning out toward the snow
-                # line, bare rock and scree between
-                fr = 0.32
-                fg = 0.31
-                fb = 0.29
-                fup4 = gs.max(hf - prm[47], 0.0) / gs.max(prm[80] - prm[47], 1.0)
-                if fn3_v[0] > 0.25 + fup4 * fup4 * fup4 * 0.5:
-                    fr = 0.12
-                    fg = 0.17
-                    fb = 0.06
-                if hf > prm[80]:
-                    fr = 0.8
-                    fg = 0.82
-                    fb = 0.86
-            elif bio == 5:
-                fr = 0.11
-                fg = 0.24
-                fb = 0.06
-            elif bio == 7:
-                fr = 0.55
-                fg = 0.45
-                fb = 0.29
-            elif bio == 8:
-                fr = 0.72
-                fg = 0.75
-                fb = 0.80
-            # Steep slopes are bare rock, and above the snow line the ground is white (whatever the biome), except
-            # where it is too steep to hold
-            # (as steep as the cliffs of the voxels: 60 degrees; in the woods, between the crowns, the dark floor)
-            # (the edge of the rock ragged: its threshold varies in patches)
-            # Altitude in the land (m) of this point: strata of the rock and how steep the snow holds depend on it
-            falt = hf + prm[112]
-            # (as the voxels near: rock showing through in patches from some 40°, the whole face from some 60°)
-            ftan = gs.sqrt(gs.max(1.0 - fnz * fnz, 0.0)) / gs.max(fnz, 1e-3)
-            if canopy == 0 and ftan > 0.85 + 0.9 * gs.min(gs.max((fn3_v[0] - 0.25) * 2.0, 0.0), 1.0):
-                # Bare rock in faint strata of some 35 m, warm grey to ochre, the bands broken by the noise (no stripes
-                # across a whole range)
-                fst = falt / 35.0 + (fn3_v[0] - 0.5) * 2.2
-                fsb = fst - gs.floor(fst)
-                fsb = fsb * fsb * (3.0 - 2.0 * fsb)
-                fband = 0.5 + 0.5 * (gs.sin(gs.floor(fst) * 2.39) * (1.0 - fsb) + gs.sin((gs.floor(fst) + 1.0) * 2.39) * fsb)
-                fr = 0.31 + 0.06 * fband
-                fg = 0.29 + 0.03 * fband
-                fb = 0.27 - 0.015 * fband
-                # Gullies: darker streaks running down the faces
-                fgul = 0.78 + 0.3 * gs.min(gs.max((fn3_v[1] - 0.35) * 1.8, 0.0), 1.0)
-                fr = fr * fgul
-                fg = fg * fgul
-                fb = fb * (0.06 + 0.94 * fgul)
-            # Snow: from the snow line up (ragged), holding on steeper faces the higher it lies (on ledges of the cliffs
-            # high up), in streaks down the gullies
-            fsn = (falt - prm[80] - prm[112]) / 900.0
-            if hf > prm[80] - 120.0 * (fvar - 0.8) * 5.0 and fnz > 0.55 - gs.min(gs.max(fsn, 0.0), 1.0) * 0.3 - 0.16 * (fn3_v[1] - 0.5):
-                fr = 0.80
-                fg = 0.83
-                fb = 0.88
-                canopy = 0
-            if canopy != 0:
-                # Crowns: the leaves of the voxels (needles darker), some lit and some in shade (autumn colours too);
-                # where the trees are no longer cubes of their own, the floor seen between them mixed in
-                fcg_r = fr
-                fcg_g = fg
-                fcg_b = fb
-                # (a little lighter than the leaves themselves: the crowns near are lit through)
-                fr = 0.08 * (1.0 - prm[40]) + 0.20 * prm[40]
-                fg = 0.185 * (1.0 - prm[40]) + 0.10 * prm[40]
-                fb = 0.04
-                if bio == 4 or bio == 5 or bio == 8:
-                    fr = 0.055
-                    fg = 0.15
-                    fb = 0.05
-                if fcc > 8.0:
-                    fr = fr * 0.55 + fcg_r * 0.45
-                    fg = fg * 0.55 + fcg_g * 0.45
-                    fb = fb * 0.55 + fcg_b * 0.45
-                fvar = 0.75 + 1.25 * (fvar - 0.8)
-            fr = fr * fvar
-            fg = fg * fvar
-            fb = fb * fvar
+            fjit = 0.92 + 0.16 * float((fcb_h >> gs.u32(8)) & gs.u32(255)) / 255.0
+            # (the ground: the mean albedo of the voxels' tops over the cell, `[..., 3]`: √ in 8 bits per channel)
+            fpk = int(far[far_row, far_col, 3])
+            fr = float(fpk % 256) / 255.0
+            fg = float((fpk // 256) % 256) / 255.0
+            fb = float(fpk // 65536) / 255.0
+            fr = fr * fr * fjit
+            fg = fg * fg * fjit
+            fb = fb * fb * fjit
+            fls = 1.0 if fcc <= 8.0 else 0.55
+            if flm != 0:
+                flr = palette[flm, 0] * fjit
+                flg = palette[flm, 1] * fjit
+                flb = palette[flm, 2] * fjit
+                if (flm == 7 or (flm >= 42 and flm <= 44)) and prm[40] > 0.0:
+                    # Autumn: each tree its own colour, from the same cells of the land as the voxels' trees
+                    fat = gs.u32(int(gs.floor(fn3_lx / 3.2))) * gs.u32(2654435761) ^ gs.u32(int(gs.floor(fn3_ly / 3.2))) * gs.u32(2246822519)
+                    fat = (fat ^ (fat >> gs.u32(15))) * gs.u32(2246822519)
+                    fahue = float((fat >> gs.u32(8)) & gs.u32(255)) / 255.0
+                    fatr = 0.30 if fahue < 0.33 else (0.36 if fahue < 0.7 else 0.24)
+                    fatg = 0.10 if fahue < 0.33 else (0.24 if fahue < 0.7 else 0.05)
+                    faturn = prm[40] * (0.55 + 0.45 * float((fat >> gs.u32(16)) & gs.u32(255)) / 255.0)
+                    flr = flr * (1.0 - faturn) + fatr * fjit * faturn
+                    flg = flg * (1.0 - faturn) + fatg * fjit * faturn
+                    flb = flb * (1.0 - faturn) + 0.02 * fjit * faturn
+                # (a crown of its own: its leaves; a wood in big cubes: its leaves over the floor seen between them)
+                fr = flr * fls + fr * (1.0 - fls)
+                fg = flg * fls + fg * (1.0 - fls)
+                fb = flb * fls + fb * (1.0 - fls)
             # Shadow of the mountains: from this point toward the sun over the relief's maps (the coarse one, then the vast
             # one), soft at its edge (the nearest pass of the ray over the ground, against its distance)
             # (the relief only: what rises less than 16 m above the way, the canopy of the woods blurred over the map, is
             # left to the voxels, which cast their own shadows)
-        # (the relief only: what rises less than 16 m above the way, the canopy of the woods blurred over the map, is
-        # left to the voxels, which cast their own shadows)
             fsh_vis = 1.0
             if prm[6] > 0.0 and prm[46] > 0.0 and prm[115] > 0.5:
                 fsh_t = fcc * 1.5 + fcs
@@ -1827,39 +1839,359 @@ def vox_render(
                     if fsh_vis <= 0.0:
                         break
                     fsh_t += gs.max(fsh_gap * 0.5, 0.02 * fsh_t + fsh_c * 0.5)
-            # (lit by the face of the cube met; a little shade on the sides, as in the voxels near)
-            # (and by the share of the sun the voxels get on the whole there: the shadows of the trees on the floor
-            # of the woods, of the tufts between them, the faces turned away; measured against the coarse world)
-            # (the sky too: under the crowns and between the tufts the voxels see less of it)
-            fsunk = 0.9
-            fskyk = 0.95
-            if bio == 0:
-                fsunk = 0.8
-                fskyk = 0.85
-            if bio == 1 or bio == 5 or canopy != 0:
-                fsunk = 0.7
-                fskyk = 0.62
-            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0) * fsh_vis * fsunk
+            # Lit as the voxels near are, at the scale of the cubes: the sun on the face met, unless a column of cubes
+            # (the ground's steps, a crown) stands in the way toward it; the sky, less of it where the cubes around
+            # crowd the face (the voxels' own rule: 9 % per one of the 8 around, in front of the face); light through
+            # the leaves (`vox_render`'s)
+            # (a short walk toward the sun through the columns, as the march's: the shadows the voxels cast on one
+            # another, of the steps of a slope, of the trees on the floor of the woods, there as cubes; the relief
+            # beyond them is the mountains' shadow above)
+            fcos = gs.max(ffx * prm[4] + ffy * prm[5] + ffz * prm[6], 0.0) * fsh_vis
+            # (the columns at the map's own heights, as wide as the cubes: the steps of the cubes are where the
+            # heights cross the grid of the cubes, not the land's (a flat beach casts no shadows); from the point
+            # met, as high above or below its column's top there)
+            fsd_i = int(gs.floor((fqx - ffx * 0.5 * fcc + flx_off) / fcc))
+            fsd_j = int(gs.floor((fqy - ffy * 0.5 * fcc + fly_off) / fcc))
+            fso_x = (float(fsd_i) + 0.5) * fcc - flx_off
+            fso_y = (float(fsd_j) + 0.5) * fcc - fly_off
+            fso_mu = int(gs.min(gs.max(gs.floor((fso_x - lv_x0) / fcs), 0.0), lv_n - 1.0))
+            fso_mv = int(gs.min(gs.max(gs.floor((fso_y - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+            fso_g = gs.floor((far[fso_mv, fso_mu, 0] + prm[87] + prm[112]) / fcc + 0.5) * fcc - prm[112]
+            fso_ct = fso_g
+            fso_cb = fso_g
+            if fcc <= 8.0:
+                fso_g = gs.floor((far[fso_mv, fso_mu, 2] + prm[87] + prm[112]) / fcc) * fcc - prm[112]
+                fso_ct = fso_g
+                fso_cb = fso_g
+                fso_c = gs.max(fcc, 4.0)
+                fso_ix = gs.floor((fso_x + flx_off) / fso_c)
+                fso_iy = gs.floor((fso_y + fly_off) / fso_c)
+                fso_u = int(gs.min(gs.max(gs.floor((((fso_ix + 0.5) * fso_c - flx_off) - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                fso_v = int(gs.min(gs.max(gs.floor((((fso_iy + 0.5) * fso_c - fly_off) - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                fso_code = int(far[fso_v, fso_u, 1])
+                fso_sp = (fso_code // 8192) % 8
+                if fso_sp > 0 and fso_sp < 7:
+                    fso_h = gs.u32(int(fso_ix)) * gs.u32(2654435761) ^ gs.u32(int(fso_iy)) * gs.u32(2246822519)
+                    fso_h = (fso_h ^ (fso_h >> gs.u32(15))) * gs.u32(2246822519)
+                    fso_r = float((fso_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                    if fso_r < float(fso_code // 65536) / 255.0 * 0.907:
+                        fso_s = 0.65 + 0.5 * float((fso_h >> gs.u32(18)) & gs.u32(255)) / 255.0
+                        fso_b = 2.74
+                        fso_t = 5.38
+                        if fso_sp == 2:
+                            fso_b = 4.4
+                            fso_t = 8.4
+                        if fso_sp == 3:
+                            fso_b = 4.99
+                            fso_t = 11.74
+                        if fso_sp == 4:
+                            fso_b = 8.32
+                            fso_t = 12.82
+                        if fso_sp == 5:
+                            fso_b = 1.08
+                            fso_t = 9.0
+                        if fso_sp == 6:
+                            fso_b = 5.22
+                            fso_t = 14.72
+                        fso_gc = far[fso_v, fso_u, 2] + prm[87] + prm[112]
+                        fso_ct = gs.max(gs.floor((fso_gc + fso_t * fso_s) / fcc + 0.5) * fcc - prm[112], fso_g + fcc)
+                        fso_cb = gs.min(gs.floor((fso_gc + fso_b * fso_s) / fcc + 0.5) * fcc - prm[112], fso_ct - fcc)
+            if prm[82] < 0.5:
+                fso_g = gs.max(fso_g, prm[47])
+                fso_ct = gs.max(fso_ct, fso_g)
+                fso_cb = gs.max(fso_cb, fso_g)
+            fst_x = (float(fsd_i) + 0.5) * fcc - flx_off
+            fst_y = (float(fsd_j) + 0.5) * fcc - fly_off
+            fst_mu = int(gs.min(gs.max(gs.floor((fst_x - lv_x0) / fcs), 0.0), lv_n - 1.0))
+            fst_mv = int(gs.min(gs.max(gs.floor((fst_y - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+            fst_g = far[fst_mv, fst_mu, 0] + prm[87]
+            fst_ct = fst_g
+            fst_cb = fst_g
+            if fcc <= 8.0:
+                fst_g = far[fst_mv, fst_mu, 2] + prm[87]
+                fst_ct = fst_g
+                fst_cb = fst_g
+                fst_c = gs.max(fcc, 4.0)
+                fst_ix = gs.floor((fst_x + flx_off) / fst_c)
+                fst_iy = gs.floor((fst_y + fly_off) / fst_c)
+                fst_u = int(gs.min(gs.max(gs.floor((((fst_ix + 0.5) * fst_c - flx_off) - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                fst_v = int(gs.min(gs.max(gs.floor((((fst_iy + 0.5) * fst_c - fly_off) - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                fst_code = int(far[fst_v, fst_u, 1])
+                fst_sp = (fst_code // 8192) % 8
+                if fst_sp > 0 and fst_sp < 7:
+                    fst_h = gs.u32(int(fst_ix)) * gs.u32(2654435761) ^ gs.u32(int(fst_iy)) * gs.u32(2246822519)
+                    fst_h = (fst_h ^ (fst_h >> gs.u32(15))) * gs.u32(2246822519)
+                    fst_r = float((fst_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                    if fst_r < float(fst_code // 65536) / 255.0 * 0.907:
+                        fst_s = 0.65 + 0.5 * float((fst_h >> gs.u32(18)) & gs.u32(255)) / 255.0
+                        fst_b = 2.74
+                        fst_t = 5.38
+                        if fst_sp == 2:
+                            fst_b = 4.4
+                            fst_t = 8.4
+                        if fst_sp == 3:
+                            fst_b = 4.99
+                            fst_t = 11.74
+                        if fst_sp == 4:
+                            fst_b = 8.32
+                            fst_t = 12.82
+                        if fst_sp == 5:
+                            fst_b = 1.08
+                            fst_t = 9.0
+                        if fst_sp == 6:
+                            fst_b = 5.22
+                            fst_t = 14.72
+                        fst_gc = far[fst_v, fst_u, 2] + prm[87] + prm[112]
+                        fst_ct = fst_gc + fst_t * fst_s - prm[112]
+                        fst_cb = fst_gc + fst_b * fst_s - prm[112]
+            if prm[82] < 0.5:
+                fst_g = gs.max(fst_g, prm[47])
+                fst_ct = gs.max(fst_ct, fst_g)
+                fst_cb = gs.max(fst_cb, fst_g)
+            fsd_vis = 1.0
+            if fcos > 0.0:
+                # (a top: at its column's own top, wherever the march met it; a side: as far below its top)
+                fsd_pz = (fst_ct if far_crown != 0 else fst_g) - prm[66] - vdz * tm
+                if gs.abs(ffz) < 0.5:
+                    fsd_pz = (fst_ct - fso_ct) if far_crown != 0 else (fst_g - fso_g)
+                fsd_pz = fsd_pz + prm[66] + vdz * tm
+                if gs.abs(ffz) < 0.5:
+                    # (a side: the column in front of it, lower, does not shade it)
+                    fsd_fi = fsd_i + int(ffx)
+                    fsd_fj = fsd_j + int(ffy)
+                    fsf_x = (float(fsd_fi) + 0.5) * fcc - flx_off
+                    fsf_y = (float(fsd_fj) + 0.5) * fcc - fly_off
+                    fsf_mu = int(gs.min(gs.max(gs.floor((fsf_x - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                    fsf_mv = int(gs.min(gs.max(gs.floor((fsf_y - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                    fsf_g = far[fsf_mv, fsf_mu, 0] + prm[87]
+                    fsf_ct = fsf_g
+                    fsf_cb = fsf_g
+                    if fcc <= 8.0:
+                        fsf_g = far[fsf_mv, fsf_mu, 2] + prm[87]
+                        fsf_ct = fsf_g
+                        fsf_cb = fsf_g
+                        fsf_c = gs.max(fcc, 4.0)
+                        fsf_ix = gs.floor((fsf_x + flx_off) / fsf_c)
+                        fsf_iy = gs.floor((fsf_y + fly_off) / fsf_c)
+                        fsf_u = int(gs.min(gs.max(gs.floor((((fsf_ix + 0.5) * fsf_c - flx_off) - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                        fsf_v = int(gs.min(gs.max(gs.floor((((fsf_iy + 0.5) * fsf_c - fly_off) - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                        fsf_code = int(far[fsf_v, fsf_u, 1])
+                        fsf_sp = (fsf_code // 8192) % 8
+                        if fsf_sp > 0 and fsf_sp < 7:
+                            fsf_h = gs.u32(int(fsf_ix)) * gs.u32(2654435761) ^ gs.u32(int(fsf_iy)) * gs.u32(2246822519)
+                            fsf_h = (fsf_h ^ (fsf_h >> gs.u32(15))) * gs.u32(2246822519)
+                            fsf_r = float((fsf_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                            if fsf_r < float(fsf_code // 65536) / 255.0 * 0.907:
+                                fsf_s = 0.65 + 0.5 * float((fsf_h >> gs.u32(18)) & gs.u32(255)) / 255.0
+                                fsf_b = 2.74
+                                fsf_t = 5.38
+                                if fsf_sp == 2:
+                                    fsf_b = 4.4
+                                    fsf_t = 8.4
+                                if fsf_sp == 3:
+                                    fsf_b = 4.99
+                                    fsf_t = 11.74
+                                if fsf_sp == 4:
+                                    fsf_b = 8.32
+                                    fsf_t = 12.82
+                                if fsf_sp == 5:
+                                    fsf_b = 1.08
+                                    fsf_t = 9.0
+                                if fsf_sp == 6:
+                                    fsf_b = 5.22
+                                    fsf_t = 14.72
+                                fsf_gc = far[fsf_v, fsf_u, 2] + prm[87] + prm[112]
+                                fsf_ct = fsf_gc + fsf_t * fsf_s - prm[112]
+                                fsf_cb = fsf_gc + fsf_b * fsf_s - prm[112]
+                    if prm[82] < 0.5:
+                        fsf_g = gs.max(fsf_g, prm[47])
+                        fsf_ct = gs.max(fsf_ct, fsf_g)
+                        fsf_cb = gs.max(fsf_cb, fsf_g)
+                    fsd_pz = gs.max(fsd_pz, fsf_g + 0.02 * fcc)
+                fsd_px = fqx + ffx * 0.02 * fcc
+                fsd_py = fqy + ffy * 0.02 * fcc
+                fsd_pz = fsd_pz + ffz * 0.02 * fcc
+                fsd_u = (fsd_px + flx_off) / fcc
+                fsd_v = (fsd_py + fly_off) / fcc
+                fsd_i = int(gs.floor(fsd_u))
+                fsd_j = int(gs.floor(fsd_v))
+                fsd_si = 1 if prm[4] > 0.0 else -1
+                fsd_sj = 1 if prm[5] > 0.0 else -1
+                fsd_dx = fcc / gs.max(gs.abs(prm[4]), 1e-6)
+                fsd_dy = fcc / gs.max(gs.abs(prm[5]), 1e-6)
+                fsd_tx = ((float(fsd_i + 1) - fsd_u) if prm[4] > 0.0 else (fsd_u - float(fsd_i))) * fsd_dx
+                fsd_ty = ((float(fsd_j + 1) - fsd_v) if prm[5] > 0.0 else (fsd_v - float(fsd_j))) * fsd_dy
+                fsd_t = 0.0
+                for fsd_k in range(24):
+                    fsd_te = gs.min(fsd_tx, fsd_ty)
+                    fsd_zi = fsd_pz + prm[6] * fsd_t
+                    fsd_zo = fsd_pz + prm[6] * fsd_te
+                    if fsd_zi > fsd_pz + 24.0 + fcc:
+                        break
+                    fsc_x = (float(fsd_i) + 0.5) * fcc - flx_off
+                    fsc_y = (float(fsd_j) + 0.5) * fcc - fly_off
+                    fsc_mu = int(gs.min(gs.max(gs.floor((fsc_x - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                    fsc_mv = int(gs.min(gs.max(gs.floor((fsc_y - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                    fsc_g = far[fsc_mv, fsc_mu, 0] + prm[87]
+                    fsc_ct = fsc_g
+                    fsc_cb = fsc_g
+                    if fcc <= 8.0:
+                        fsc_g = far[fsc_mv, fsc_mu, 2] + prm[87]
+                        fsc_ct = fsc_g
+                        fsc_cb = fsc_g
+                        fsc_c = gs.max(fcc, 4.0)
+                        fsc_ix = gs.floor((fsc_x + flx_off) / fsc_c)
+                        fsc_iy = gs.floor((fsc_y + fly_off) / fsc_c)
+                        fsc_u = int(gs.min(gs.max(gs.floor((((fsc_ix + 0.5) * fsc_c - flx_off) - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                        fsc_v = int(gs.min(gs.max(gs.floor((((fsc_iy + 0.5) * fsc_c - fly_off) - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                        fsc_code = int(far[fsc_v, fsc_u, 1])
+                        fsc_sp = (fsc_code // 8192) % 8
+                        if fsc_sp > 0 and fsc_sp < 7:
+                            fsc_h = gs.u32(int(fsc_ix)) * gs.u32(2654435761) ^ gs.u32(int(fsc_iy)) * gs.u32(2246822519)
+                            fsc_h = (fsc_h ^ (fsc_h >> gs.u32(15))) * gs.u32(2246822519)
+                            fsc_r = float((fsc_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                            if fsc_r < float(fsc_code // 65536) / 255.0 * 0.907:
+                                fsc_s = 0.65 + 0.5 * float((fsc_h >> gs.u32(18)) & gs.u32(255)) / 255.0
+                                fsc_b = 2.74
+                                fsc_t = 5.38
+                                if fsc_sp == 2:
+                                    fsc_b = 4.4
+                                    fsc_t = 8.4
+                                if fsc_sp == 3:
+                                    fsc_b = 4.99
+                                    fsc_t = 11.74
+                                if fsc_sp == 4:
+                                    fsc_b = 8.32
+                                    fsc_t = 12.82
+                                if fsc_sp == 5:
+                                    fsc_b = 1.08
+                                    fsc_t = 9.0
+                                if fsc_sp == 6:
+                                    fsc_b = 5.22
+                                    fsc_t = 14.72
+                                fsc_gc = far[fsc_v, fsc_u, 2] + prm[87] + prm[112]
+                                fsc_ct = fsc_gc + fsc_t * fsc_s - prm[112]
+                                fsc_cb = fsc_gc + fsc_b * fsc_s - prm[112]
+                    if prm[82] < 0.5:
+                        fsc_g = gs.max(fsc_g, prm[47])
+                        fsc_ct = gs.max(fsc_ct, fsc_g)
+                        fsc_cb = gs.max(fsc_cb, fsc_g)
+                    if fsd_zi < fsc_g:
+                        fsd_vis = 0.0
+                        break
+                    if fsc_ct > fsc_g and fsd_zo > fsc_cb and fsd_zi < fsc_ct:
+                        # (a crown lets some of the sun through: round in its cell and of tufts, about 45 % of what
+                        # crosses a cell of 4 m of it)
+                        fsd_vis = fsd_vis * gs.pow(0.45, fcc / 4.0)
+                        if fsd_vis < 0.05:
+                            fsd_vis = 0.0
+                            break
+                    if fsd_tx < fsd_ty:
+                        fsd_t = fsd_tx
+                        fsd_tx += fsd_dx
+                        fsd_i += fsd_si
+                    else:
+                        fsd_t = fsd_ty
+                        fsd_ty += fsd_dy
+                        fsd_j += fsd_sj
+            fcos = fcos * fsd_vis
             fup = 0.5 + 0.5 * ffz
-            # Ambient occlusion of the cubes: a column lower than its neighbours (a gully, a hollow, the foot of a
-            # face) sees less of the sky
-            fao_s = 0.0
-            for fao_k in range(4):
-                fao_x = prm[64] + vdx * tm + (fcc if fao_k == 0 else (-fcc if fao_k == 1 else 0.0))
-                fao_y = prm[65] + vdy * tm + (fcc if fao_k == 2 else (-fcc if fao_k == 3 else 0.0))
-                fao_u = int(gs.min(gs.max(gs.floor((fao_x - lv_x0) / fcs), 0.0), lv_n - 1.0))
-                fao_v = int(gs.min(gs.max(gs.floor((fao_y - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
-                fao_s += gs.max(far[fao_v, fao_u, 0] + prm[87] - hf, 0.0)
-            fao = 1.0 - 0.45 * gs.min(fao_s / (4.0 * fcc * 2.0), 1.0)
-            if ffz < 0.5:
-                # (the sides of the crowns more so: the trees around shade them)
-                fside = 0.8 if canopy != 0 else 0.9
-                fr = fr * fside
-                fg = fg * fside
-                fb = fb * fside
-            fcol_r = fr * (prm[7] * fcos / 3.14159265 + (prm[10] * fup + prm[13] * (1.0 - fup)) * fao * fskyk)
-            fcol_g = fg * (prm[8] * fcos / 3.14159265 + (prm[11] * fup + prm[14] * (1.0 - fup)) * fao * fskyk)
-            fcol_b = fb * (prm[9] * fcos / 3.14159265 + (prm[12] * fup + prm[15] * (1.0 - fup)) * fao * fskyk)
+            # (the cube met, and the 8 around the one in front of its face, in the plane of the face)
+            fao_i = int(gs.floor((fqx - ffx * 0.5 * fcc + flx_off) / fcc))
+            fao_j = int(gs.floor((fqy - ffy * 0.5 * fcc + fly_off) / fcc))
+            fao_k = int(gs.floor((prm[66] + vdz * tm - ffz * 0.5 * fcc + prm[112]) / fcc))
+            if ffz > 0.5:
+                fao_k = int(gs.floor(((fso_ct if far_crown != 0 else fso_g) + prm[112]) / fcc + 0.5)) - 1
+            fao_ax = 2 if gs.abs(ffz) > 0.5 else (0 if gs.abs(ffx) > 0.5 else 1)
+            fao_occ = 0
+            for fao_s in range(8):
+                fao_a = fao_s - 1
+                fao_b = -1
+                if fao_s == 3:
+                    fao_a = -1
+                    fao_b = 0
+                elif fao_s == 4:
+                    fao_a = 1
+                    fao_b = 0
+                elif fao_s >= 5:
+                    fao_a = fao_s - 6
+                    fao_b = 1
+                fao_qi = fao_i + int(ffx)
+                fao_qj = fao_j + int(ffy)
+                fao_qk = fao_k + int(ffz)
+                if fao_ax == 0:
+                    fao_qj += fao_a
+                    fao_qk += fao_b
+                elif fao_ax == 1:
+                    fao_qi += fao_a
+                    fao_qk += fao_b
+                else:
+                    fao_qi += fao_a
+                    fao_qj += fao_b
+                fac_x = (float(fao_qi) + 0.5) * fcc - flx_off
+                fac_y = (float(fao_qj) + 0.5) * fcc - fly_off
+                fac_mu = int(gs.min(gs.max(gs.floor((fac_x - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                fac_mv = int(gs.min(gs.max(gs.floor((fac_y - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                fac_g = gs.floor((far[fac_mv, fac_mu, 0] + prm[87] + prm[112]) / fcc + 0.5) * fcc - prm[112]
+                fac_ct = fac_g
+                fac_cb = fac_g
+                if fcc <= 8.0:
+                    fac_g = gs.floor((far[fac_mv, fac_mu, 2] + prm[87] + prm[112]) / fcc) * fcc - prm[112]
+                    fac_ct = fac_g
+                    fac_cb = fac_g
+                    fac_c = gs.max(fcc, 4.0)
+                    fac_ix = gs.floor((fac_x + flx_off) / fac_c)
+                    fac_iy = gs.floor((fac_y + fly_off) / fac_c)
+                    fac_u = int(gs.min(gs.max(gs.floor((((fac_ix + 0.5) * fac_c - flx_off) - lv_x0) / fcs), 0.0), lv_n - 1.0))
+                    fac_v = int(gs.min(gs.max(gs.floor((((fac_iy + 0.5) * fac_c - fly_off) - lv_y0) / fcs), 0.0), lv_n - 1.0)) + lv_off
+                    fac_code = int(far[fac_v, fac_u, 1])
+                    fac_sp = (fac_code // 8192) % 8
+                    if fac_sp > 0 and fac_sp < 7:
+                        fac_h = gs.u32(int(fac_ix)) * gs.u32(2654435761) ^ gs.u32(int(fac_iy)) * gs.u32(2246822519)
+                        fac_h = (fac_h ^ (fac_h >> gs.u32(15))) * gs.u32(2246822519)
+                        fac_r = float((fac_h >> gs.u32(8)) & gs.u32(1023)) / 1023.0
+                        if fac_r < float(fac_code // 65536) / 255.0 * 0.907:
+                            fac_s = 0.65 + 0.5 * float((fac_h >> gs.u32(18)) & gs.u32(255)) / 255.0
+                            fac_b = 2.74
+                            fac_t = 5.38
+                            if fac_sp == 2:
+                                fac_b = 4.4
+                                fac_t = 8.4
+                            if fac_sp == 3:
+                                fac_b = 4.99
+                                fac_t = 11.74
+                            if fac_sp == 4:
+                                fac_b = 8.32
+                                fac_t = 12.82
+                            if fac_sp == 5:
+                                fac_b = 1.08
+                                fac_t = 9.0
+                            if fac_sp == 6:
+                                fac_b = 5.22
+                                fac_t = 14.72
+                            fac_gc = far[fac_v, fac_u, 2] + prm[87] + prm[112]
+                            fac_ct = gs.max(gs.floor((fac_gc + fac_t * fac_s) / fcc + 0.5) * fcc - prm[112], fac_g + fcc)
+                            fac_cb = gs.min(gs.floor((fac_gc + fac_b * fac_s) / fcc + 0.5) * fcc - prm[112], fac_ct - fcc)
+                if prm[82] < 0.5:
+                    fac_g = gs.max(fac_g, prm[47])
+                    fac_ct = gs.max(fac_ct, fac_g)
+                    fac_cb = gs.max(fac_cb, fac_g)
+                fao_zc = (float(fao_qk) + 0.5) * fcc - prm[112]
+                if fao_zc < fac_g or (fac_ct > fac_g and fao_zc > fac_cb and fao_zc < fac_ct):
+                    fao_occ += 1
+            fao = 1.0 - 0.09 * float(fao_occ)
+            famb_r = (prm[10] * fup + prm[13] * (1.0 - fup)) * fao
+            famb_g = (prm[11] * fup + prm[14] * (1.0 - fup)) * fao
+            famb_b = (prm[12] * fup + prm[15] * (1.0 - fup)) * fao
+            if flm != 0:
+                # (leaves: the light scattered through them, as the voxels' crowns; a wood in big cubes, its share)
+                flsun = gs.max(prm[6], 0.0) * 0.025 * fls
+                famb_r += prm[10] * 0.14 * fls + prm[7] * flsun
+                famb_g += prm[11] * 0.14 * fls + prm[8] * flsun
+                famb_b += prm[12] * 0.14 * fls + prm[9] * flsun
+            fcol_r = fr * (prm[7] * fcos / 3.14159265 + famb_r)
+            fcol_g = fg * (prm[8] * fcos / 3.14159265 + famb_g)
+            fcol_b = fb * (prm[9] * fcos / 3.14159265 + famb_b)
             if bio == 10:
                 # A mountain lake: deep green-blue water, the sky mirrored more at grazing angles
                 # The mountains mirrored: the ray reflected off the still water marched over the relief's maps (coarse, then vast);

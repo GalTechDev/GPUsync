@@ -1033,8 +1033,78 @@ class VoxelWorld:
     FINE_CELLS, FINE_CELL = 1024, 2.0  # and of 2 km at 2 m near
     VAST_CELLS, VAST_CELL = 1024, 64.0  # and of 65 km at 64 m: the great ranges on the horizon
 
+    # The trees of the far relief, in this order (index 1 to 7 in its maps): leaf material, crown bottom and top above
+    # the ground (m) of the simple trees of `voxtrees.simple_forest` of mean size (`SIMPLE`, `SPECIES`)
+    FAR_SPECIES = ("oak", "beech", "birch", "pine", "spruce", "poplar", "dead")
+
+    def _far_ground(self, prm: np.ndarray, n: int, step: float, bm: np.ndarray) -> tuple:
+        """The ground of `n` × `n` cells (`prm[16:18]` their corner, `step` their side, in voxels) as the voxels have it,
+        downsampled: what the generator puts on top of the ground (`vox_far_surface`, the very rules of `vox_fill_map`,
+        the slope taken one voxel around as the voxels have it) at four points of each cell. Returns the material at one
+        of them (drawn by a hash of the cell) and the mean of their albedos, blurred over what a cube of the far relief
+        will cover there (`far_blur`: the cubes grow with the distance from the middle of the map, where the camera is
+        about), packed (√albedo in 8 bits per channel, r + 256 g + 65536 b): far away a cube shows the mean of the land
+        under it, the mixture the voxels near show (meadow, scree, rock and old snow in patches of a few metres look
+        grey-green, not speckled), as a level of detail downsampled from the finer one. On the device until the end."""
+        from .kernels.kvoxgen import far_albedo, far_blur, vox_far_surface
+
+        kern = vox_far_surface()
+        if getattr(self, "_pal_dev", None) is None:
+            self._pal_dev = upload_f32(np.ascontiguousarray(palette()[:, :3]), device=self.device)
+        tpl = np.zeros((n, n), np.float32)
+        lakes = np.ascontiguousarray(bm, dtype=np.int32)
+        mats = []
+        for fx, fy in ((0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)):
+            ps = []
+            for dx, dy in ((0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+                q = prm.copy()
+                q[16] += fx * step + dx
+                q[17] += fy * step + dy
+                ps.append(q)
+            cols = [vox_columns(tpl, q, device=self.device) for q in ps]
+            mats.append(kern(cols[0][0], cols[1][0], cols[2][0], cols[3][0], cols[4][0], cols[0][1], lakes, ps[0], device=self.device))
+        cell = step * self.config.voxel
+        r, g, b, chosen = far_albedo(*mats, self._pal_dev, np.array([np.floor(prm[16] / step), np.floor(prm[17] / step), self.config.seed, 0], np.float32), device=self.device)
+        bp = np.array([cell, getattr(self, "far_cube", 0.008), 0.0, 0.0], np.float32)
+        r, g, b = far_blur(r, g, b, bp, device=self.device)
+        bp[3] = 1.0
+        r, g, b = far_blur(r, g, b, bp, device=self.device)
+        q8 = [np.clip(np.round(np.sqrt(np.clip(c.numpy(), 0.0, 1.0)) * 255.0), 0, 255).astype(np.int64) for c in (r, g, b)]
+        return chosen.numpy(), (q8[0] + 256 * q8[1] + 65536 * q8[2]).astype(np.float32)
+
+    def _far_species(self, bm: np.ndarray, ground: np.ndarray, gi: np.ndarray, gj: np.ndarray) -> np.ndarray:
+        """Per cell, the species (1 to 7, `FAR_SPECIES`) a tree standing there would be: the mixture of the biome
+        (`voxtrees.MIX`), conifers taking over toward the tree line (`voxtrees._site`), from hashes of the cell."""
+        from .voxtrees import CONIFERS, MIX
+
+        cfg = self.config
+        hh = (gi[None, :] * 83492791) ^ (gj[:, None] * 2654435761) ^ (cfg.seed * 19349663)
+        hh = ((hh ^ (hh >> 13)) * 1274126177) & 0xFFFFFFFF
+        u = ((hh >> 4) & 4095) / 4096.0
+        v = ((hh >> 16) & 4095) / 4096.0
+        index = {name: k + 1 for k, name in enumerate(self.FAR_SPECIES)}
+
+        def draw(mix):
+            names, weights = zip(*mix)
+            cum = np.cumsum(weights) / sum(weights)
+            out = np.full(u.shape, index[names[-1]], np.int32)
+            for name, c in zip(names[::-1][1:], cum[::-1][1:]):
+                out = np.where(u < c, index[name], out)
+            return out
+
+        sp = draw(MIX[0])
+        for kind, mix in MIX.items():
+            sp = np.where(bm == kind, draw(mix), sp)
+        line = cfg.tree_line - cfg.floor
+        high = np.clip((ground - (line - 380.0)) / 250.0, 0.0, 1.0)
+        return np.where(v < high, draw(CONIFERS), sp).astype(np.int32)
+
     def _far_map(self, centre, n: int, cell: float) -> tuple:
-        """Heights (m above the floor) and biomes of `n` × `n` cells of `cell` m around `centre` (land, m), with woods."""
+        """Heights (m above the floor: the ground with the woods' canopy over it), codes (biome + 16 under a closed
+        canopy, + 32 × the material on top of the ground, + 8192 × the species of the trees standing there (0: none),
+        + 65536 × the chance (/ 255) of a tree on each site of 4.2 m there, as the near trees' (`voxtrees.CHANCE`)),
+        the ground itself (m) and its mean albedo (packed, see `_far_ground`) of `n` × `n` cells of `cell` m around
+        `centre` (land, m)."""
         cfg, vs = self.config, self.config.voxel
         prm = self._gen_params()
         prm[16] = (centre[0] - n * cell / 2) / vs
@@ -1049,6 +1119,8 @@ class VoxelWorld:
             habs = h.astype(np.float64) + cfg.floor
             dig(cfg, habs, (prm[16] * vs, prm[17] * vs), cell, bm, None, flat=True)
             h = (habs - cfg.floor).astype(np.float32)
+        ground_mat, albedo = self._far_ground(prm, n, cell / vs, bm)
+        ground = h.copy()
         # Woods: the canopy over the ground where trees stand (a closed one in forests and taiga, single crowns
         # elsewhere), lumpy, marked by biome + 16 (shaded as leaves): from afar a forest is a dark mass with an edge
         gi = np.floor(prm[16] * vs / cell).astype(np.int64) + np.arange(n)
@@ -1057,20 +1129,30 @@ class VoxelWorld:
         hh = ((hh ^ (hh >> 13)) * 1274126177) & 0xFFFFFFFF
         r1 = ((hh >> 8) & 1023) / 1023.0
         r2 = ((hh >> 18) & 1023) / 1023.0
-        share = np.select([bm == 1, bm == 5, bm == 0, bm == 2, bm == 4, bm == 8], [0.85, 0.75, 0.12, 0.08, 0.15, 0.04], 0.0)
-        # As the trees near by (`voxtrees._site`): the edge between two biomes blurred over some 15 m, the forest
-        # thinning out over the last 260 m below the tree line, none on slopes steeper than about 50°
-        k_ = max(int(round(15.0 / cell)), 1)
-        for _ in range(2):
-            p_ = np.pad(share, k_, mode="edge")
-            c_ = np.cumsum(np.cumsum(p_, 0), 1)
-            c_ = np.pad(c_, ((1, 0), (1, 0)))
-            w_ = 2 * k_ + 1
-            share = (c_[w_:, w_:] - c_[:-w_, w_:] - c_[w_:, :-w_] + c_[:-w_, :-w_]) / (w_ * w_)
+        from .voxtrees import CHANCE
+
         line = cfg.tree_line - cfg.floor
-        share = share * np.clip((line - h) / 260.0, 0.0, 1.0) ** 0.7
         gy_, gx_ = np.gradient(h, cell)
-        share = share * np.clip((1.2 - np.hypot(gx_, gy_)) / 0.45, 0.0, 1.0)
+        k_ = max(int(round(15.0 / cell)), 1)
+
+        def by_biome(values: dict) -> np.ndarray:
+            # As the trees near by (`voxtrees._site`): the edge between two biomes blurred over some 15 m, the forest
+            # thinning out over the last 260 m below the tree line, none on slopes steeper than about 50°
+            out = np.zeros(bm.shape, np.float64)
+            for kind, v in values.items():
+                out = np.where(bm == kind, v, out)
+            for _ in range(2):
+                p_ = np.pad(out, k_, mode="edge")
+                c_ = np.cumsum(np.cumsum(p_, 0), 1)
+                c_ = np.pad(c_, ((1, 0), (1, 0)))
+                w_ = 2 * k_ + 1
+                out = (c_[w_:, w_:] - c_[:-w_, w_:] - c_[w_:, :-w_] + c_[:-w_, :-w_]) / (w_ * w_)
+            out = out * np.clip((line - h) / 260.0, 0.0, 1.0) ** 0.7
+            return out * np.clip((1.2 - np.hypot(gx_, gy_)) / 0.45, 0.0, 1.0)
+
+        share = by_biome({1: 0.85, 5: 0.75, 0: 0.12, 2: 0.08, 4: 0.15, 8: 0.04})
+        # (the chance of a tree on each site of the near trees' grid of 4.2 m: the far relief's single crowns as many)
+        site = by_biome(CHANCE) * (h > cfg.sea_level - cfg.floor + 0.5) * (h < line)
         wood = (r1 < share) & (h > cfg.sea_level - cfg.floor + 0.5) & (h < line)
         tall = np.where(np.isin(bm, (5, 4, 8)), 9.0, 7.0)
         # The canopy smoothed over its neighbours: crowns are wider than a cell (no pits of ten metres between two
@@ -1084,28 +1166,30 @@ class VoxelWorld:
         # A little of each cell's own crown kept: lumps of a few metres, the canopy reads as trees
         lift = lift * 0.7 + raw * 0.3
         h = h + np.where(cover, lift, lift * 0.5)
-        bm = np.where(cover, bm + 16, bm)
-        return h, bm, (prm[16] * vs, prm[17] * vs)
+        species = np.where(wood | cover | (site > 0.0), self._far_species(bm, ground, gi, gj), 0)
+        code = np.where(cover, bm + 16, bm) + 32 * ground_mat + 8192 * species + 65536 * np.round(site * 255.0)
+        return h, code.astype(np.float32), ground, albedo, (prm[16] * vs, prm[17] * vs)
 
     def far_terrain(self):
         """`(maps, fine, (x0, y0, cell), offset)`: the landscape around the voxel world, from the same noise, so that it
         goes on without an edge: a fine map of 2 km at 2 m near, a coarse one of 12 km at 6 m and a vast one of 65 km
         at 64 m (its corner: `_far_vast`) to the horizon, in one array (`maps[..., 0]` heights in m above the floor they were made with, `offset` m below this world's frame;
-        `[..., 1]` biomes); `fine`: its corner (x0, y0, cell) in this frame. Made in the coordinates of the land and kept
+        `[..., 1]` codes: biome, canopy, the material on the ground and the trees' species, see `_far_map`;
+        `[..., 2]` the ground under the trees, `[..., 3]` its mean albedo); `fine`: its corner (x0, y0, cell) in this frame. Made in the coordinates of the land and kept
         while the world moves through it (made again when it nears the edge of the fine map)."""
         cfg = self.config
         n, cell = self.FAR_CELLS, self.FAR_CELL
         centre = np.array(cfg.origin) + np.array([cfg.nx, cfg.ny]) * cfg.voxel / 2
         far = getattr(self, "_far_land", None)
         if far is None or np.abs(centre - far[3]).max() > self.FINE_CELLS * self.FINE_CELL / 4:
-            hc, bc, cc = self._far_map(centre, n, cell)
-            hf_, bf, cf = self._far_map(centre, self.FINE_CELLS, self.FINE_CELL)
-            hv, bv, cv = self._far_map(centre, self.VAST_CELLS, self.VAST_CELL)
+            hc, bc, gc, ac, cc = self._far_map(centre, n, cell)
+            hf_, bf, gf, af, cf = self._far_map(centre, self.FINE_CELLS, self.FINE_CELL)
+            hv, bv, gv, av, cv = self._far_map(centre, self.VAST_CELLS, self.VAST_CELL)
             nv = self.VAST_CELLS
-            both = np.zeros((self.FINE_CELLS + n + nv, max(n, self.FINE_CELLS, nv), 2), np.float32)
-            both[: self.FINE_CELLS, : self.FINE_CELLS] = np.stack([hf_, bf], -1)
-            both[self.FINE_CELLS : self.FINE_CELLS + n, :n] = np.stack([hc, bc], -1)
-            both[self.FINE_CELLS + n :, :nv] = np.stack([hv, bv], -1)
+            both = np.zeros((self.FINE_CELLS + n + nv, max(n, self.FINE_CELLS, nv), 4), np.float32)
+            both[: self.FINE_CELLS, : self.FINE_CELLS] = np.stack([hf_, bf, gf, af], -1)
+            both[self.FINE_CELLS : self.FINE_CELLS + n, :n] = np.stack([hc, bc, gc, ac], -1)
+            both[self.FINE_CELLS + n :, :nv] = np.stack([hv, bv, gv, av], -1)
             self._far_land = far = (upload_f32(both, device=self.device), (cc, cf, cv), cfg.floor, centre, float(max(hc.max(), hf_.max(), hv.max())))
         arr, (cc, cf, cv), floor, _, top = far
         self._far_vast = (cv[0] - cfg.origin[0], cv[1] - cfg.origin[1], self.VAST_CELL)

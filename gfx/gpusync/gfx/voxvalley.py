@@ -70,7 +70,7 @@ class ValleyClouds:
         w = self.world
         cfg = w.config
         n, cell = self.cells, self.cell
-        h, _, corner = w._far_map(centre, n, cell)
+        h, _, _, _, corner = w._far_map(centre, n, cell)
         h = h.astype(np.float64) + cfg.floor  # (altitude in the land)
         sea = cfg.sea_level
         # The layer's top: an inversion between `low` and `high` m, waving over some 12 km; it lies on all the land

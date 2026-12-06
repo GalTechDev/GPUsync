@@ -337,6 +337,7 @@ def vox_fill_map(
             ya = gs.min(y + 1, height.shape[0] - 1)
             yb = gs.max(y - 1, 0)
             slope = gs.max(gs.abs(height[y, xa] - height[y, xb]), gs.abs(height[ya, x] - height[yb, x])) * 0.5
+            # ── surface rules: begin (shared with `vox_far_surface`: the far relief's ground from the same rules) ──
             cliff = 1 if slope > 2.0 and kind != 3 and kind != 6 else 0
             # How steep for what grows (0 up to some 29°, 1 from 45°): flowers and tall grass thin out, and from some
             # 40° the ground breaks into patches of rock, scree and bare earth, more and more toward the cliffs
@@ -382,6 +383,7 @@ def vox_fill_map(
             # Meadow where the field is above a threshold rising with the altitude (none from a little below the
             # snow line), scree where it is low, old snow in hollows near the line, rock between
             a4mead = 1 if kind == 4 and a4v > 0.1 + a4up * a4up * a4up * 0.6 + steepf * 0.3 and cliff == 0 and bare == 0 else 0
+            # ── surface rules: end ──
             for half in range(2):
                 word = gs.u32(0)
                 for k in range(4):
@@ -392,6 +394,7 @@ def vox_fill_map(
                         dirt = int(prm[15])
                         # Surface and layers by biome
                         if depth == 0:
+                            # ── surface top: begin (the top voxel's material; also run alone by `vox_far_surface`) ──
                             m = 1
                             if kind == 1 or kind == 5:
                                 # Forest floor: leaf litter, moss and grass in patches
@@ -491,6 +494,7 @@ def vox_fill_map(
                                 m = 46 if kind == 0 else 31
                                 if kind == 0 and bloom5 - steepf * 0.6 > 0.5 and r5 < (bloom5 - steepf * 0.6 - 0.5) * 2.6:
                                     m = 34 if hue5 == 4 else 32 + hue5 % 4
+                            # ── surface top: end ──
                         elif depth <= dirt:
                             m = 2
                             if cliff != 0:
@@ -1071,3 +1075,110 @@ def vox_stamp_segments(
                     if cur == 0 or cur == 6 or cur == 7 or cur == 22 or (cur >= 30 and cur <= 46) or cur >= 48:
                         gs.atomic_and(mat, w, ~(gs.u32(255) << gs.u32((z & 3) * 8)))
                         gs.atomic_or(mat, w, gs.u32(m) << gs.u32((z & 3) * 8))
+
+
+# ── The far relief's ground, from the generator's own rules ──
+
+_FAR_SURFACE = None
+
+
+def vox_far_surface():
+    """Kernel `(hc, hxp, hxm, hyp, hym, kind, lakes, prm) -> material`: the material `vox_fill_map` puts on top of the
+    ground at points of a grid (`prm[16:18]` its corner, `prm[18]` its step, in voxels): `hc` the ground there (voxels),
+    `hxp`..`hym` one voxel off along ±x and ±y (the slope), `kind` the biome (10 where `lakes` is: a lake dug there). Its body is the code of `vox_fill_map`
+    between its `surface rules` and `surface top` marks, taken from this file: the far relief's ground is chosen by the
+    very rules that make the voxels (as a far LOD downsampled from them), not by rules of its own."""
+    global _FAR_SURFACE
+    if _FAR_SURFACE is not None:
+        return _FAR_SURFACE
+    import inspect
+    import itertools
+    import linecache
+    import textwrap
+
+    lines = inspect.getsource(vox_fill_map).split("\n")
+
+    def block(name: str) -> str:
+        a = next(i for i, s in enumerate(lines) if f"── {name}: begin" in s)
+        b = next(i for i, s in enumerate(lines) if f"── {name}: end" in s)
+        return textwrap.indent(textwrap.dedent("\n".join(lines[a + 1 : b])), " " * 8)
+
+    src = f'''LAKE = {LAKE}
+
+
+def vox_far_surface(hc: gs.f32["ny", "nx"], hxp: gs.f32["ny", "nx"], hxm: gs.f32["ny", "nx"], hyp: gs.f32["ny", "nx"],
+                    hym: gs.f32["ny", "nx"], biome: gs.i32["ny", "nx"], lakes: gs.i32["ny", "nx"],
+                    prm: gs.f32["c32"]) -> gs.i32["ny", "nx"]:
+    j, i = gs.index()
+    m = 0
+    if j < hc.shape[0] and i < hc.shape[1]:
+        wx = int(gs.floor(prm[16] + float(i) * prm[18]))
+        wy = int(gs.floor(prm[17] + float(j) * prm[18]))
+        zfl = int(prm[22])
+        hg = hc[j, i]
+        top = int(gs.floor(hg))
+        kind = biome[j, i]
+        if lakes[j, i] == 10:
+            kind = 10
+        slope = gs.max(gs.abs(hxp[j, i] - hxm[j, i]), gs.abs(hyp[j, i] - hym[j, i])) * 0.5
+{block("surface rules")}
+        z = top
+{block("surface top")}
+    return m
+'''
+    fname = f"<kvoxgen-far-surface-{next(itertools.count())}>"
+    linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)
+    ns = {"gs": gs, "__name__": __name__}
+    exec(compile(src, fname, "exec"), ns)
+    _FAR_SURFACE = gs.kernel(ns["vox_far_surface"])
+    return _FAR_SURFACE
+
+
+@gs.kernel
+def far_albedo(m0: gs.i32["ny", "nx"], m1: gs.i32["ny", "nx"], m2: gs.i32["ny", "nx"], m3: gs.i32["ny", "nx"],
+               pal: gs.f32["np", "c3"], prm: gs.f32["c4"]) -> (gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.i32["ny", "nx"]):
+    """The mean albedo (r, g, b) of the materials at four points of each cell (`m0`..`m3`, `pal` the palette), and one
+    of them drawn by a hash of the cell (`prm[0:2]` the corner of the grid in cells of the land, `prm[2]` the seed)."""
+    j, i = gs.index()
+    r = 0.0
+    g = 0.0
+    b = 0.0
+    mc = 0
+    if j < m0.shape[0] and i < m0.shape[1]:
+        r = (pal[m0[j, i], 0] + pal[m1[j, i], 0] + pal[m2[j, i], 0] + pal[m3[j, i], 0]) * 0.25
+        g = (pal[m0[j, i], 1] + pal[m1[j, i], 1] + pal[m2[j, i], 1] + pal[m3[j, i], 1]) * 0.25
+        b = (pal[m0[j, i], 2] + pal[m1[j, i], 2] + pal[m2[j, i], 2] + pal[m3[j, i], 2]) * 0.25
+        ph = gs.u32(int(prm[0]) + i) * gs.u32(2654435761) ^ gs.u32(int(prm[1]) + j) * gs.u32(40503) ^ gs.u32(int(prm[2]) * 97531)
+        ph = (ph ^ (ph >> gs.u32(15))) * gs.u32(2246822519)
+        pk = int((ph >> gs.u32(11)) & gs.u32(3))
+        mc = m0[j, i] if pk == 0 else (m1[j, i] if pk == 1 else (m2[j, i] if pk == 2 else m3[j, i]))
+    return r, g, b, mc
+
+
+@gs.kernel
+def far_blur(r: gs.f32["ny", "nx"], g: gs.f32["ny", "nx"], b: gs.f32["ny", "nx"], prm: gs.f32["c4"]) -> (gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"]):
+    """One pass of a box blur (`prm[3]`: 0 along x, 1 along y) as wide as a cube of the far relief there: `prm[1]` m
+    per m away from the middle of the grid, `prm[0]` the side of its cells (m); at most 8 cells on each side."""
+    j, i = gs.index()
+    sr = 0.0
+    sg = 0.0
+    sb = 0.0
+    if j < r.shape[0] and i < r.shape[1]:
+        bx = (float(i) + 0.5) * prm[0] - float(r.shape[1]) * prm[0] * 0.5
+        by = (float(j) + 0.5) * prm[0] - float(r.shape[0]) * prm[0] * 0.5
+        half = int(gs.min(gs.floor(0.5 * prm[1] * gs.sqrt(bx * bx + by * by) / prm[0]), 8.0))
+        cnt = 0.0
+        for k in range(17):
+            o = k - 8
+            if o >= -half and o <= half:
+                ii = i + (o if prm[3] < 0.5 else 0)
+                jj = j + (o if prm[3] > 0.5 else 0)
+                if ii >= 0 and jj >= 0 and ii < r.shape[1] and jj < r.shape[0]:
+                    sr += r[jj, ii]
+                    sg += g[jj, ii]
+                    sb += b[jj, ii]
+                    cnt += 1.0
+        sr = sr / cnt
+        sg = sg / cnt
+        sb = sb / cnt
+    return sr, sg, sb
