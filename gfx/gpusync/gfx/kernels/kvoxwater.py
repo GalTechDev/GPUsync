@@ -22,63 +22,78 @@ def vw_ground(
     dims: gs.i32["c3"],
     ground: gs.f32["ny", "nx"],
     depth: gs.f32["ny", "nx"],
+    ceiling: gs.f32["ny", "nx"],
     prm: gs.f32["c4"],
 ) -> gs.f32["ny", "nx"]:
-    """Ground under the water (m): top of the highest voxel that stops water, below a reference height. `prm`: 0 voxel
-    size (m), 1 full (1: from the top of the world, at generation; 0: from the highest water level or ground of the
-    cell and of its wet neighbours, plus the margin `prm[2]` (m)). Searched from the neighbours' water, the ground of a
-    cell under a roof is the floor of the hollow under it: water enters tunnels and caves open to it, one cell per
-    pass (and a bridge over a lake is not its bottom)."""
+    """Ground under the water (m): top of a voxel that stops water. `prm`: 0 voxel size (m), 1 full (1: the highest one,
+    searched from the top of the world, at generation; 0: an update), 2 margin above the water searched (m), 3 wet
+    depth. In an update, a wet cell (or a dry one with no water beside it) keeps its ground but for voxels dug from
+    it or piled on it: the bed of a lake stays the bed, whatever caves run under it, and the floor of a flooded tunnel
+    stays the floor under its roof. A dry cell beside water is searched from the level of that water down; when that
+    meets rock at once, its ground is the floor of the hollow open to the water under it, if there is one: water
+    enters tunnels and caves, one cell per pass (and a bridge over a lake is not its bottom). A cell that has just
+    come into a moved world (depth -1) is searched from the top. `ceiling`: `vw_ceiling` (water under pressure in a
+    full tunnel stands no higher than its roof)."""
     j, i = gs.index()
     ny = ground.shape[0]
     nx = ground.shape[1]
     vs = prm[0]
     nzv = dims[2] * 8
-    top = nzv
+    z = nzv - 1
+    up = 0
     floor_near = 1e9
-    if prm[1] < 0.5:
-        # A wet cell: its own level. A dry one: the highest level of its wet neighbours (its own former ground could
-        # be a roof over a hollow the water may enter), or its own ground when none is wet
-        ref = ground[j, i] + depth[j, i]
-        wet_near = -1e9
-        for n in range(9):
-            qi = gs.min(gs.max(i + n % 3 - 1, 0), nx - 1)
-            qj = gs.min(gs.max(j + n // 3 - 1, 0), ny - 1)
-            if depth[qj, qi] > prm[3]:
-                wet_near = gs.max(wet_near, ground[qj, qi] + depth[qj, qi])
-                floor_near = gs.min(floor_near, ground[qj, qi])
-        if depth[j, i] > prm[3]:
-            floor_near = gs.min(floor_near, ground[j, i])
-        if depth[j, i] <= prm[3] and wet_near > -1e8:
-            ref = wet_near
-        elif wet_near > ref:
-            ref = wet_near
-        top = gs.min(int((ref + prm[2]) / vs) + 1, nzv)
-    z = top - 1
+    wet_near = -1e9
+    if prm[1] < 0.5 and depth[j, i] > -0.5:
+        if depth[j, i] <= prm[3]:
+            for n in range(9):
+                qi = gs.min(gs.max(i + n % 3 - 1, 0), nx - 1)
+                qj = gs.min(gs.max(j + n // 3 - 1, 0), ny - 1)
+                if depth[qj, qi] > prm[3]:
+                    wet_near = gs.max(wet_near, gs.min(ground[qj, qi] + depth[qj, qi], ceiling[qj, qi]))
+                    floor_near = gs.min(floor_near, ground[qj, qi])
+        if wet_near > -1e8:
+            z = gs.min(int((wet_near + prm[2]) / vs), nzv - 1)
+        else:
+            # From its own ground: up through what was piled on it, or down where it was dug
+            z = int(ground[j, i] / vs + 0.5)
+            up = 1
+            if z > nzv - 1:
+                z = nzv - 1
+                up = 0
     found = 0
-    for it in range(600):
+    for it in range(1200):
         if z < 0 or found != 0:
             break
         b = ((z >> 3) * dims[1] + (j >> 3)) * dims[0] + (i >> 3)
         v = index[b]
-        if v == -1:
-            z = (z >> 3) * 8 - 1
-        elif v <= -2:
+        m = 0
+        if v <= -2:
             m = -2 - v
-            if m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
-                found = 1
-            else:
-                z = (z >> 3) * 8 - 1
-        else:
+        elif v >= 0:
             word = mat[v * 128 + ((z & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
             m = int((word >> gs.u32((z & 3) * 8)) & gs.u32(255))
-            if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
-                found = 1
-            else:
+        stops = 0
+        if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
+            stops = 1
+        if up == 1:
+            if stops == 0:
+                up = 0
                 z -= 1
-    # A dry cell beside water whose ground stays above that water's floor: is it open at that floor (a tunnel or a
-    # cave mouth under a roof, maybe under water)? Then its ground is the floor of that opening
-    if found != 0 and floor_near < 1e8 and float(z + 1) * vs > floor_near + 0.15:
+            else:
+                z = ((z >> 3) + 1) * 8 if v < 0 else z + 1
+                if z > nzv - 1:
+                    z = nzv - 1
+                    found = 1
+        elif stops == 1:
+            found = 1
+        elif v < 0:
+            z = (z >> 3) * 8 - 1
+        else:
+            z -= 1
+    # A dry cell whose ground stands above the water beside it: is it open at that water's floor (a tunnel or a cave
+    # mouth under a roof, maybe under water)? Then its ground is the floor of that opening. (Ground under the water's
+    # level is reached from above: what may run under it is not open there)
+    if found != 0 and floor_near < 1e8 and float(z + 1) * vs > gs.max(wet_near, floor_near + 0.15):
         zf = int((floor_near + 0.05) / vs)
         if zf >= 0 and zf < nzv:
             bf = ((zf >> 3) * dims[1] + (j >> 3)) * dims[0] + (i >> 3)
@@ -116,6 +131,44 @@ def vw_ground(
 
 
 @gs.kernel
+def vw_ceiling(
+    ground: gs.f32["ny", "nx"], depth: gs.f32["ny", "nx"], index: gs.i32["nb"], mat: gs.u32["words"], dims: gs.i32["c3"], prm: gs.f32["c4"]
+) -> gs.f32["ny", "nx"]:
+    """Bottom (m) of the first voxel that stops water above the ground of each wet cell and of those beside one: the
+    roof of a tunnel or a cave; 1e4 in the open (nothing within 12 m) and away from the water. `prm`: 0 voxel size
+    (m), 3 wet depth."""
+    j, i = gs.index()
+    ny = ground.shape[0]
+    nx = ground.shape[1]
+    nzv = dims[2] * 8
+    near = 0
+    for n in range(9):
+        qi = gs.min(gs.max(i + n % 3 - 1, 0), nx - 1)
+        qj = gs.min(gs.max(j + n // 3 - 1, 0), ny - 1)
+        if depth[qj, qi] > prm[3]:
+            near = 1
+    c = 1e4
+    if near == 1:
+        z0 = int(ground[j, i] / prm[0] + 0.5)
+        z = z0
+        for it in range(121):
+            if z > nzv - 1 or z > z0 + 120:
+                break
+            v = index[((z >> 3) * dims[1] + (j >> 3)) * dims[0] + (i >> 3)]
+            m = 0
+            if v <= -2:
+                m = -2 - v
+            elif v >= 0:
+                word = mat[v * 128 + ((z & 7) >> 2) * 64 + (j & 7) * 8 + (i & 7)]
+                m = int((word >> gs.u32((z & 3) * 8)) & gs.u32(255))
+            if m != 0 and m != WOOD and m != LEAVES and m != PINE and (m < 30 or m > 50 or m == 47):
+                c = float(z) * prm[0]
+                break
+            z = ((z >> 3) + 1) * 8 if v < 0 else z + 1
+    return c
+
+
+@gs.kernel
 def vw_flux(
     h: gs.f32["ny", "nx"],
     g: gs.f32["ny", "nx"],
@@ -123,10 +176,12 @@ def vw_flux(
     fr: gs.f32["ny", "nx"],
     fd: gs.f32["ny", "nx"],
     fu: gs.f32["ny", "nx"],
+    ceiling: gs.f32["ny", "nx"],
     prm: gs.f32["c8"],
 ) -> (gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"], gs.f32["ny", "nx"]):
     """Outflows (m³/s) toward x-1, x+1, y-1, y+1: accelerated by the difference of level, scaled down so that a cell
-    never gives more than it holds. Walls at the edges of the world. `prm`: 0 time step, 1 gravity, 2 cell size,
+    never gives more than it holds. Walls at the edges of the world, and between two cells whose open heights (from the
+    ground to `ceiling`) do not meet: rock lies between a cave and the lake over it. `prm`: 0 time step, 1 gravity, 2 cell size,
     3 damping per step."""
     j, i = gs.index()
     ny = h.shape[0]
@@ -135,17 +190,20 @@ def vw_flux(
     l = prm[2]
     k = dt * prm[1] * l
     s = g[j, i] + h[j, i]
+    # (half a centimetre: the rounding of the levels)
+    lo = g[j, i] + 0.005
+    hi = ceiling[j, i] - 0.005
     a = 0.0
     b = 0.0
     c = 0.0
     d = 0.0
-    if i > 0:
+    if i > 0 and g[j, i - 1] < hi and ceiling[j, i - 1] > lo:
         a = gs.max(fl[j, i] * prm[3] + k * (s - g[j, i - 1] - h[j, i - 1]), 0.0)
-    if i < nx - 1:
+    if i < nx - 1 and g[j, i + 1] < hi and ceiling[j, i + 1] > lo:
         b = gs.max(fr[j, i] * prm[3] + k * (s - g[j, i + 1] - h[j, i + 1]), 0.0)
-    if j > 0:
+    if j > 0 and g[j - 1, i] < hi and ceiling[j - 1, i] > lo:
         c = gs.max(fd[j, i] * prm[3] + k * (s - g[j - 1, i] - h[j - 1, i]), 0.0)
-    if j < ny - 1:
+    if j < ny - 1 and g[j + 1, i] < hi and ceiling[j + 1, i] > lo:
         d = gs.max(fu[j, i] * prm[3] + k * (s - g[j + 1, i] - h[j + 1, i]), 0.0)
     total = (a + b + c + d) * dt
     scale = 1.0
@@ -209,17 +267,17 @@ def vw_depth(
 
 
 @gs.kernel
-def vw_surface(h: gs.f32["ny", "nx"], g: gs.f32["ny", "nx"], prm: gs.f32["c8"]) -> gs.f32["ny", "nx"]:
+def vw_surface(h: gs.f32["ny", "nx"], g: gs.f32["ny", "nx"], ceiling: gs.f32["ny", "nx"], prm: gs.f32["c8"]) -> gs.f32["ny", "nx"]:
     """Level of the surface to draw (m): ground + depth where there is water (more than `prm[5]`); a dry cell next to
     the water takes the highest level of its wet neighbours (the shore is then cut by the terrain, not by the grid);
-    -1e4 elsewhere."""
+    -1e4 elsewhere. Never above the roof of a full tunnel (`ceiling`)."""
     j, i = gs.index()
     ny = h.shape[0]
     nx = h.shape[1]
     wet = prm[5]
     s = -1e4
     if h[j, i] > wet:
-        s = g[j, i] + h[j, i]
+        s = gs.min(g[j, i] + h[j, i], ceiling[j, i])
     else:
         for k in range(8):
             oi = -1
@@ -245,7 +303,7 @@ def vw_surface(h: gs.f32["ny", "nx"], g: gs.f32["ny", "nx"], prm: gs.f32["c8"]) 
             qj = j + oj
             if qi >= 0 and qj >= 0 and qi < nx and qj < ny:
                 if h[qj, qi] > wet:
-                    s = gs.max(s, g[qj, qi] + h[qj, qi])
+                    s = gs.max(s, gs.min(g[qj, qi] + h[qj, qi], ceiling[qj, qi]))
         if s > -1e3:
             # Never above the cell's own ground when that is lower (a pit beside the lake: no hanging lip)
             s = gs.min(s, g[j, i])

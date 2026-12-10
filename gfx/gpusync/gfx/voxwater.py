@@ -15,7 +15,7 @@ import math
 import numpy as np
 
 from .kernels.k3d import upload_f32, upload_i32
-from .kernels.kvoxwater import vw_depth, vw_displace, vw_emit, vw_flux, vw_ground, vw_particles, vw_probe, vw_render, vw_spawn, vw_splat, vw_surface, vw_tiles
+from .kernels.kvoxwater import vw_ceiling, vw_depth, vw_displace, vw_emit, vw_flux, vw_ground, vw_particles, vw_probe, vw_render, vw_spawn, vw_splat, vw_surface, vw_tiles
 from .procedural import sky_light
 
 TILE = 16
@@ -56,7 +56,7 @@ class VoxelWater:
         if ground is not None:
             self.ground = upload_f32(np.asarray(ground, np.float32), device=dev)
         else:
-            self.ground = vw_ground(zero, world.index, world.mat, world.dims, zero, zero, self._ground_prm(full=True), device=dev)
+            self.ground = vw_ground(zero, world.index, world.mat, world.dims, zero, zero, zero, self._ground_prm(full=True), device=dev)
         if depth is None:
             g = self.ground.numpy()
             depth = np.maximum(world.sea_local - g, 0.0).astype(np.float32) if fill else zero
@@ -66,6 +66,7 @@ class VoxelWater:
                 depth = np.maximum(depth, np.where(rl > 0, rl - g, 0.0)).astype(np.float32)
             self.ground = upload_f32(g, device=dev)
         self.h = upload_f32(np.asarray(depth, np.float32), device=dev)
+        self.ceiling = self._roofs(self.ground)
         # Springs: a steady flow at the head of each stream (m³/s per cell, real seconds)
         src = np.zeros(self.shape, np.float32)
         for sx, sy in getattr(world, "springs", []):
@@ -82,6 +83,11 @@ class VoxelWater:
 
     def _ground_prm(self, full: bool) -> np.ndarray:
         return np.array([self.cell, 1.0 if full else 0.0, 0.3, WET], np.float32)
+
+    def _roofs(self, ground):
+        """The roofs over the water (tunnels, caves: `vw_ceiling`)."""
+        w = self.world
+        return vw_ceiling(ground, self.h, w.index, w.mat, w.dims, self._ground_prm(full=False), device=self.device)
 
     def shift(self, dx: int, dy: int, dz: int = 0) -> None:
         """The world moved by (dx, dy) voxels through the land (`voxstream.py`): the layer follows (on the GPU), the strip
@@ -103,6 +109,7 @@ class VoxelWater:
             g_ = self.ground.numpy() - dz * w.config.voxel
             h_ = np.where(g_ < 0.0, 0.0, np.maximum(self.h.numpy(), -1.0))
             self.ground, self.h = upload_f32(np.maximum(g_, 0.0).astype(np.float32), device=dev), upload_f32(h_.astype(np.float32), device=dev)
+        self.ceiling = self._roofs(self.ground)
         self.ground_changed(displace=False)
         rl = getattr(w, "river_level", None)
         if rl is None:
@@ -126,10 +133,10 @@ class VoxelWater:
         """The voxels changed: recompute the ground under the water (it flows into new holes; blocks built in it push it
         away, the volume they take is removed)."""
         w = self.world
-        new = vw_ground(self.ground, w.index, w.mat, w.dims, self.ground, self.h, self._ground_prm(full=False), device=self.device)
+        new = vw_ground(self.ground, w.index, w.mat, w.dims, self.ground, self.h, self.ceiling, self._ground_prm(full=False), device=self.device)
         if displace:
             self.h = vw_displace(self.h, self.ground, new, device=self.device)
-        self.ground = new
+        self.ground, self.ceiling = new, self._roofs(new)
         self._surface = None
         # (the shore made again after an edit only: the periodic search finds hollows opening, not new coasts)
         if displace:
@@ -150,6 +157,26 @@ class VoxelWater:
                 d = vw_shore(d, np.array([sea, axis, 1.0 if n == 0 else 0.0, 0.0], np.float32), device=self.device)
             self._shore = d
         return self._shore
+
+    def mend(self) -> bool:
+        """For the worlds saved before the beds of lakes were kept apart from the caves under them: where the layer has
+        sunk into those caves, the ground again from the top and the lakes, rivers and sea filled to their level.
+        Returns whether there was anything to mend."""
+        w, dev = self.world, self.device
+        zero = np.zeros(self.shape, np.float32)
+        top = vw_ground(zero, w.index, w.mat, w.dims, zero, zero, zero, self._ground_prm(full=True), device=dev).numpy()
+        rl = getattr(w, "river_level", None)
+        level = np.maximum(np.where(rl > 0, rl, -1e9) if rl is not None else -1e9, w.sea_local)
+        sunk = (top < level) & (self.ground.numpy() < top - 1.0)
+        if sunk.sum() < 100:
+            return False
+        # (the water that went into the caves goes; what was poured on the land stays)
+        h = np.where(self.ground.numpy() < top - 0.5, 0.0, self.h.numpy())
+        h = np.where(top < level, level - top, h)
+        self.ground, self.h = upload_f32(top, device=dev), upload_f32(h.astype(np.float32), device=dev)
+        self.ceiling = self._roofs(self.ground)
+        self._surface = None
+        return True
 
     @property
     def volume(self) -> float:
@@ -218,7 +245,7 @@ class VoxelWater:
         fprm = prm[:8].copy()
         for k in range(n):
             prm[4] = 1.0 if k == 0 else 0.0
-            self.flux = vw_flux(self.h, self.ground, *self.flux, fprm, device=dev)
+            self.flux = vw_flux(self.h, self.ground, *self.flux, self.ceiling, fprm, device=dev)
             self.h, self.vx, self.vy = vw_depth(self.h, *self.flux, dv, self.ground, self.sources, prm, device=dev)
         sprm = np.array([self.cell, (self.frame * 977 + 13) & 0xFFFFFF, 0.35, 40.0, self.pool, WET, 0.0, 0.0], np.float32)
         self.state, self.counter = vw_spawn(self.h, self.ground, *self.flux, sprm, out=(self.state, self.counter), device=dev)
@@ -233,7 +260,7 @@ class VoxelWater:
     def surface(self):
         if self._surface is None:
             prm = np.array([0, 0, 0, 0, 0, WET, 0, 0], np.float32)
-            srf = vw_surface(self.h, self.ground, prm, device=self.device)
+            srf = vw_surface(self.h, self.ground, self.ceiling, prm, device=self.device)
             ty, tx = -(-self.shape[0] // TILE), -(-self.shape[1] // TILE)
             tiles = vw_tiles(np.zeros((ty, tx), np.float32), srf, TILE, device=self.device)
             self._surface = (srf, tiles)

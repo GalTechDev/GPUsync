@@ -845,6 +845,7 @@ class VoxelWorld:
         extra = {}
         if self.water is not None:
             extra["water"] = self.water.h.numpy().astype(np.float32)
+            extra["water_version"] = 2  # (1, without the key: the beds of the lakes could sink into the caves under them)
             extra["water_ground"] = np.round(self.water.ground.numpy() / self.config.voxel).astype(np.int16)
         # Chunks changed and left behind as the world moved through the land: one row each (corner, span), then their
         # index entries and words end to end
@@ -889,11 +890,14 @@ class VoxelWorld:
                     n = int(span.prod())
                     w.stash[c] = (glo, span, d["stash_saved"][at : at + n].copy(), d["stash_words"][at * 128 : (at + n) * 128].copy())
                     at += n
+            old = int(d["water_version"]) < 2 if "water_version" in d else True
             ground = d["water_ground"].astype(np.float32) * w.config.voxel if "water_ground" in d else None
         if water is not None:
             from .voxwater import VoxelWater
 
-            VoxelWater(w, depth=water, ground=ground)
+            layer = VoxelWater(w, depth=water, ground=ground)
+            if old and ground is not None:
+                layer.mend()
         return w
 
     # ── Queries ──
@@ -1196,6 +1200,8 @@ class VoxelWorld:
                 w_ = 2 * k_ + 1
                 out = (c_[w_:, w_:] - c_[:-w_, w_:] - c_[w_:, :-w_] + c_[:-w_, :-w_]) / (w_ * w_)
             out = out * np.clip((line - h) / 260.0, 0.0, 1.0) ** 0.7
+            # (the blur reaches over the shores of the lakes: none on their water)
+            out = np.where(bm == 10, 0.0, out)
             return out * np.clip((1.2 - np.hypot(gx_, gy_)) / 0.45, 0.0, 1.0)
 
         share = by_biome({1: 0.85, 5: 0.75, 0: 0.12, 2: 0.08, 4: 0.7, 8: 0.04})
@@ -1213,6 +1219,9 @@ class VoxelWorld:
         cover = lift > 0.35 * tall
         # A little of each cell's own crown kept: lumps of a few metres, the canopy reads as trees
         lift = lift * 0.7 + raw * 0.3
+        # The water of a lake stays flat (a block of it raised as a crown would mirror the sky on its sides)
+        lake = bm == 10
+        cover, lift = cover & ~lake, np.where(lake, 0.0, lift)
         h = h + np.where(cover, lift, lift * 0.5)
         species = np.where(wood | cover | (site > 0.0), self._far_species(bm, ground, gi, gj), 0)
         code = np.where(cover, bm + 16, bm) + 32 * ground_mat + 8192 * species + 65536 * np.round(site * 255.0)
