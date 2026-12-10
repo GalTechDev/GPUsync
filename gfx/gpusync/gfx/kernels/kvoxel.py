@@ -222,7 +222,8 @@ def vox_render(
     (0.5: the centre; temporal reconstruction moves it), 44-45 corner of the far terrain (m), 46 its cell (m; 0: none),
     47 sea level (m), 63 floor of the hole + 1000 (m; 0: none, see 55-58), 64-79 the camera (position, forward, right, up, tangent of half the field of view), 80 snow line (m), 81 top of the highest brick holding anything (voxels): rays going up stop there, 82 the sea of the far relief left to
     the water layer (1: its bottom is drawn, the layer draws the open sea over it), 83 cross-fade band of this world
-    toward a coarser one around it (m; 0: none), 84 frame of the dither, 85 band of the hole toward the finer world
+    toward a coarser one around it (m; 0: none), 84 frame of the dither, 78 reach of the band around the
+    eye (m), 79 the coarser one is made of voxels (1: the band in blocks), 85 band of the hole toward the finer world
     in it (m), 86 top of the hole (m: the finer world's top; above it, this world is drawn), 87 the far relief's heights to this
     frame (m: it was made with another floor), 88 its highest summit in this frame (m), 89-91 the corner and cell of its fine map near (m; 0: none), 92 the
     first row of the coarse map, 93 the side of the fine map, 94 of the coarse one (cells), 103-105 tint of the haze
@@ -421,10 +422,14 @@ def vox_render(
     hole_on = prm[63] != 0.0
     hole_z = prm[63] - 1000.0
     # Cross-fade between a finer world and the coarser one around it, over a band along the edge of the finer one:
-    # each pixel takes one or the other there, by a dither of the pixel and the frame (complementary in the two
-    # worlds), more of the coarser one toward the edge; the temporal reconstruction averages them (no hard edge
-    # sweeping across the land as the worlds move). `prm[83]`: band of this world as the finer one (m), `prm[85]`:
-    # band of the hole as the coarser one (m), `prm[84]`: the dither's frame
+    # each block of the land (a voxel of the coarser one) is drawn by one or the other, more and more by the coarser
+    # one toward the edge, by a noise of the land some 3 m wide, its border ragged (a dither of the pixels showed as
+    # dots wherever the two outlines of a tree differ against the sky). The band runs around the eye (`prm[78]`: its
+    # outer edge, m to each side) and stops at the edge of the finer world. `prm[83]`: band of this world as the finer
+    # one (m), `prm[85]`: band of the hole as the coarser one (m); `prm[79]`: 1, this world is the finer one of two
+    # voxel worlds (blocks of 4 × 4 × 4 of its voxels); 0: the far relief is the coarser one, and the view ray leaves
+    # this world for it at the first voxel left to it, by columns of the land some 8 m wide.
+    # `prm[84]`: the frame, for what is still dithered by the pixel (the far relief's maps, the haze)
     hd_ = gs.u32(px) * gs.u32(2654435761) ^ gs.u32(py) * gs.u32(2246822519) ^ gs.u32(int(prm[84])) * gs.u32(3266489917)
     hd_ = (hd_ ^ (hd_ >> gs.u32(15))) * gs.u32(2246822519)
     hd_ = hd_ ^ (hd_ >> gs.u32(13))
@@ -476,6 +481,9 @@ def vox_render(
         # (the view ray of a coarser world stops where a finer one in front already met something: `prm[118]`)
         if walk == 0 and prm[118] > 0.5:
             t1 = gs.min(t1, tpl[py, px] / vs + 2.0)
+        # (that of the finer one, where nothing more is left to it)
+        if walk == 0 and prm[79] > 0.0:
+            t1 = gs.min(t1, (prm[78] / vs + 4.0) / gs.max(gs.max(gs.abs(dx), gs.abs(dy)), 1e-6))
         t = t0
         walk_t0 = t0
         last = eax
@@ -519,13 +527,18 @@ def vox_render(
                     hx = cx
                     hy = cy
                     hz = cz
-                    if prm[83] > 0.0 and walk == 0:
+                    if prm[83] > 0.0 and prm[79] == 0.0 and walk == 0:
                         fvx = (float(cx) + 0.5) * vs
                         fvy = (float(cy) + 0.5) * vs
                         fde = gs.min(gs.min(fvx, fvy), gs.min(wsz_x - fvx, wsz_y - fvy))
-                        if fde < prm[83] and dith <= 1.0 - fde / prm[83]:
-                            found = 0
-                            band_cut = 1
+                        if fde < prm[83]:
+                            # (by columns of the land some 8 m wide: a tree is one or the other)
+                            bw_u = float((int(prm[100]) - 2097152 + cx) & 4095)
+                            bw_v = float((int(prm[101]) - 2097152 + cy) & 4095)
+                            bw_n = 0.5 + 0.24 * (gs.sin(0.21 * bw_u + 1.9 * gs.sin(0.12 * bw_v)) + gs.sin(0.23 * bw_v + 1.9 * gs.sin(0.1 * bw_u)))
+                            if bw_n <= 1.0 - fde / prm[83]:
+                                found = 0
+                                band_cut = 1
                 elif v == -1:
                     # Empty brick: jump to its exit, or to the exit of its block of 8 × 8 × 8 bricks when the whole
                     # block is air (the coarse level: open air crossed 64 voxels at a time)
@@ -596,17 +609,30 @@ def vox_render(
                                 if prm[85] > 0.0 and walk == 0:
                                     # In the band along the edge of the finer world: drawn where it is not
                                     hde = gs.min(gs.min(hvx - prm[55], hvy - prm[56]), gs.min(prm[57] - hvx, prm[58] - hvy))
-                                    if hde < prm[85] and dith <= 1.0 - hde / prm[85]:
-                                        m = m_keep
-                        if prm[83] > 0.0 and m != 0 and walk == 0:
+                                    hde = gs.min(hde, prm[78] - gs.max(gs.abs(hvx - prm[64]), gs.abs(hvy - prm[65])))
+                                    if hde < prm[85]:
+                                        bw_i = int(prm[100]) - 2097152 + cx
+                                        bw_j = int(prm[101]) - 2097152 + cy
+                                        bw_h = gs.u32(bw_i) * gs.u32(73856093) ^ gs.u32(bw_j) * gs.u32(19349663) ^ gs.u32(int(prm[102]) - 2097152 + cz) * gs.u32(83492791)
+                                        bw_u = float(bw_i & 4095)
+                                        bw_v = float(bw_j & 4095)
+                                        bw_n = 0.5 + 0.2 * (gs.sin(0.55 * bw_u + 1.9 * gs.sin(0.31 * bw_v)) + gs.sin(0.61 * bw_v + 1.9 * gs.sin(0.27 * bw_u)))
+                                        bw_n += 0.18 * (float(((bw_h ^ (bw_h >> gs.u32(13))) * gs.u32(1274126177)) >> gs.u32(22)) / 1023.0 - 0.5)
+                                        if bw_n <= 1.0 - hde / prm[85]:
+                                            m = m_keep
+                        if prm[83] > 0.0 and prm[79] == 0.0 and m != 0 and walk == 0:
                             # This world as the finer one: toward its edge, left to the coarser one around it
                             fvx = (float(cx) + 0.5) * vs
                             fvy = (float(cy) + 0.5) * vs
                             fde = gs.min(gs.min(fvx, fvy), gs.min(wsz_x - fvx, wsz_y - fvy))
-                            if fde < prm[83] and dith <= 1.0 - fde / prm[83]:
-                                m = 0
-                                band_cut = 1
-                                break
+                            if fde < prm[83]:
+                                bw_u = float((int(prm[100]) - 2097152 + cx) & 4095)
+                                bw_v = float((int(prm[101]) - 2097152 + cy) & 4095)
+                                bw_n = 0.5 + 0.24 * (gs.sin(0.21 * bw_u + 1.9 * gs.sin(0.12 * bw_v)) + gs.sin(0.23 * bw_v + 1.9 * gs.sin(0.1 * bw_u)))
+                                if bw_n <= 1.0 - fde / prm[83]:
+                                    m = 0
+                                    band_cut = 1
+                                    break
                         if ob_on and ((m >= 30 and m <= 36) or m == 46) and (walk == 0 or hit_t * vs < 8.0):
                             # A plant that is a free object in the window: drawn as that object, not here (for a
                             # shadow ray from beyond 8 m, the plant of the grid itself: the same shadow, cheaper)
@@ -665,6 +691,37 @@ def vox_render(
                             ccz = cz
                             carry = 1
                             break
+                if found != 0 and walk == 0 and prm[79] > 0.0:
+                    # This world as the finer one: is the block of the land (4 × 4 × 4 voxels) it met left to the coarser
+                    # one? Then on from its far side. (Here, once per voxel met: in the walk itself it costs every ray)
+                    bw_x = (float(hx >> 2) * 4.0 + 2.0) * vs
+                    bw_y = (float(hy >> 2) * 4.0 + 2.0) * vs
+                    bw_d = gs.min(gs.min(gs.min(bw_x, bw_y), gs.min(wsz_x - bw_x, wsz_y - bw_y)), prm[78] - gs.max(gs.abs(bw_x - prm[64]), gs.abs(bw_y - prm[65])))
+                    if bw_d < prm[83]:
+                        bw_i = (int(prm[100]) - 2097152 + hx) >> 2
+                        bw_j = (int(prm[101]) - 2097152 + hy) >> 2
+                        bw_h = gs.u32(bw_i) * gs.u32(73856093) ^ gs.u32(bw_j) * gs.u32(19349663) ^ gs.u32((int(prm[102]) - 2097152 + hz) >> 2) * gs.u32(83492791)
+                        bw_u = float(bw_i & 4095)
+                        bw_v = float(bw_j & 4095)
+                        bw_n = 0.5 + 0.2 * (gs.sin(0.55 * bw_u + 1.9 * gs.sin(0.31 * bw_v)) + gs.sin(0.61 * bw_v + 1.9 * gs.sin(0.27 * bw_u)))
+                        bw_n += 0.18 * (float(((bw_h ^ (bw_h >> gs.u32(13))) * gs.u32(1274126177)) >> gs.u32(22)) / 1023.0 - 0.5)
+                        if bw_n <= 1.0 - bw_d / prm[83]:
+                            found = 0
+                            bw_tx = (float((hx >> 2) * 4 + (4 if dx > 0.0 else 0)) - ox) / dx if gs.abs(dx) > 1e-9 else 1e30
+                            bw_ty = (float((hy >> 2) * 4 + (4 if dy > 0.0 else 0)) - oy) / dy if gs.abs(dy) > 1e-9 else 1e30
+                            bw_tz = (float((hz >> 2) * 4 + (4 if dz > 0.0 else 0)) - oz) / dz if gs.abs(dz) > 1e-9 else 1e30
+                            t = gs.max(t, gs.min(bw_tx, gs.min(bw_ty, bw_tz)))
+                            last = 0 if (bw_tx <= bw_ty and bw_tx <= bw_tz) else (1 if bw_ty <= bw_tz else 2)
+                            ccx = gs.min(gs.max(int(gs.floor(ox + dx * t)), (hx >> 2) * 4), (hx >> 2) * 4 + 3)
+                            ccy = gs.min(gs.max(int(gs.floor(oy + dy * t)), (hy >> 2) * 4), (hy >> 2) * 4 + 3)
+                            ccz = gs.min(gs.max(int(gs.floor(oz + dz * t)), (hz >> 2) * 4), (hz >> 2) * 4 + 3)
+                            if last == 0:
+                                ccx = (hx >> 2) * 4 + (4 if dx > 0.0 else -1)
+                            elif last == 1:
+                                ccy = (hy >> 2) * 4 + (4 if dy > 0.0 else -1)
+                            else:
+                                ccz = (hz >> 2) * 4 + (4 if dz > 0.0 else -1)
+                            carry = 1
         # (their shadows within 8 m of the camera, where they sway visibly; beyond, the shadow rays meet the plants of
         # the grid instead, at rest: the same shadows, a fraction of the cost)
         if ob_on and walk < 2 and t1 > t0 and (walk == 0 or hit_t * vs < 8.0):

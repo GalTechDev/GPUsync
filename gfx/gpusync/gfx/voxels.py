@@ -1022,6 +1022,7 @@ class VoxelWorld:
             maps = self._no_maps
         cam16 = np.asarray(cam, np.float32).ravel()[:16]
         prm[64 : 64 + len(cam16)] = cam16
+        prm[78], prm[79] = getattr(self, "band_reach", 1e9), getattr(self, "band_blocks", 0.0)
         # The clouds' shadow (`procedural.CloudShadow.frame`, in this world's frame), copied into the far relief's
         # array beside the vast map (one array: a new input would pass the GPU's count of buffers per kernel)
         csh = getattr(self, "cloud_shadow", None)

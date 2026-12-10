@@ -126,18 +126,21 @@ class VoxelLandscape:
                 return float(self._far_h[row + j, i]) + far[3] - self.shift[2]
         return None
 
-    BAND = 12.8  # m: the cross-fade between the two worlds along the edge of the detailed one
-    RING_BAND = 32.0  # m: the cross-fade between the ring and the far relief along the edge of the ring
+    BAND = 9.6  # m: where the two worlds mingle, toward the edge of the detailed one
+    RING_BAND = 32.0  # m: where the ring and the far relief mingle, along the edge of the ring
 
     def render(self, sky, cam, width: int, height: int, **kw) -> tuple:
         """Both worlds seen by the same camera (the ring without bounced light), merged by distance. Along the edge of
-        the detailed world they cross-fade over `BAND` (each pixel takes one or the other by a dither that changes each
-        frame; the temporal reconstruction averages it); along the ring's edge, the ring and the far relief over
-        `RING_BAND`."""
+        the detailed world they mingle over `BAND` (each block of the land is one or the other's, still from frame to
+        frame); along the ring's edge, the ring and the far relief over `RING_BAND`."""
         self._frame_no = getattr(self, "_frame_no", 0) + 1
         for w_ in (self.world, self.ring):
             w_.dither_frame = self._frame_no % 4096
         self.world.band, self.ring.hole_band = self.BAND, self.BAND
+        # (around the eye, where the detailed world is sure to reach however far it has yet to move: the edge goes on
+        # smoothly with the player instead of jumping with the world)
+        reach = max(float(self.size.min()) / 2.0 - self.streams[0].chunk * 8 * self.world.config.voxel, self.BAND)
+        self.world.band_reach, self.ring.band_reach, self.world.band_blocks = reach, reach, 1.0
         self.ring.band = self.RING_BAND if self.ring.far_enabled else 0.0
         r, g, b, cell, dist = self.world.render(sky, cam, width, height, **kw)
         rcam = np.array(cam, np.float32).copy()
