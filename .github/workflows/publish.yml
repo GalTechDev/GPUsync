@@ -28,7 +28,9 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64, manylinux: "2_28" }
           - { os: ubuntu-24.04-arm, target: aarch64, manylinux: "2_28" }
-          - { os: macos-15, target: aarch64 }
+          # No Apple Silicon runner picked up the jobs (macos-latest, macos-15, 2026-12-14): cross-compiled on Intel,
+          # so its self-test cannot run here; run `python -m gpusync --check` on an Apple Silicon Mac before a release.
+          - { os: macos-15-intel, target: aarch64, cross: true }
           - { os: macos-15-intel, target: x86_64 }
           - { os: windows-latest, target: x64 }
     steps:
@@ -45,6 +47,7 @@ jobs:
           manylinux: ${{ matrix.manylinux || 'auto' }}
           args: --release --out dist
       - name: The wheel installs and passes its self-test
+        if: ${{ !matrix.cross }}
         shell: bash
         run: |
           python -m pip install dist/*.whl
