@@ -43,7 +43,18 @@ impl std::error::Error for CoreError {}
 type R<T> = Result<T, CoreError>;
 
 fn dev_err(e: impl std::fmt::Display) -> CoreError {
-    CoreError::Device(e.to_string())
+    let msg = e.to_string();
+    // A group size the driver refuses for this kernel (`group=`), although the device announces it: Apple's
+    // OpenCL for Intel CPUs runs kernels with barriers in groups of 1. Not known before the launch: the kernel's
+    // own limit (CL_KERNEL_WORK_GROUP_SIZE) is too conservative elsewhere (256 on NVIDIA for groups of 1024
+    // that run correctly).
+    if msg.contains("CL_INVALID_WORK_GROUP_SIZE") {
+        return CoreError::Unsupported(format!(
+            "{msg}: the OpenCL driver refuses this group size (group=) for this kernel; lower group= or choose \
+             another device"
+        ));
+    }
+    CoreError::Device(msg)
 }
 
 /// Python AST (JSON, see gpusync-frontend) → typed IR.
@@ -414,19 +425,7 @@ fn build(dev: &Device, k: &Kernel, wide: bool, spec: &[(usize, i64)]) -> R<Imp> 
         Device::Cl(d) => {
             let src = gpusync_codegen::emit_c_variant(k, false, wide, spec).map_err(gen_err)?;
             dump(k, wide, spec, "cl", &src.code);
-            let ck = d.compile(&src.code, &src.entry, k.group).map_err(dev_err)?;
-            // The driver's limit for this kernel (barriers, registers) can be below the device's maximum.
-            if let Some(g) = k.group.filter(|g| *g as usize > ck.max_group) {
-                return Err(CoreError::Unsupported(format!(
-                    "kernel '{}' asks for groups of {g} threads (group={g}), the OpenCL driver of '{}' ({}) \
-                     runs this kernel with at most {}: lower group= or choose another device",
-                    k.name,
-                    d.info.name,
-                    d.info.id(),
-                    ck.max_group
-                )));
-            }
-            Imp::Cl(ck)
+            Imp::Cl(d.compile(&src.code, &src.entry, k.group).map_err(dev_err)?)
         }
         // A wgpu buffer does not exceed a few GiB: an array of more than 2³¹ elements cannot
         // be bound whole; and WGSL has no 64-bit integers.

@@ -301,7 +301,9 @@ def test_long_chain_of_in_place_edits(dev):
         world = poke(np.array([k], np.int32), np.array([k + 1], np.uint32), out=world, device=dev)
     got = world.numpy()
     assert got[:300].tolist() == list(range(1, 301)) and not got[300:].any()
-    if world.mode == "resident" and first.mode == "resident":
+    # In place on wgpu only (Metal, Vulkan, DX12): OpenCL and CUDA copy the array once per call.
+    wgpu = dev.split(":")[0] in ("metal", "vulkan", "dx12")
+    if wgpu and world.mode == "resident" and first.mode == "resident":
         assert first.numpy()[:300].tolist() == list(range(1, 301))
 
 

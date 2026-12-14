@@ -59,7 +59,10 @@ def test_bitcast_f32(dev):
     u, i, neg, y = reinterpret(x, device=dev)
     np.testing.assert_array_equal(np.asarray(u), x.view(np.uint32))
     np.testing.assert_array_equal(np.asarray(i), x.view(np.int32))
-    np.testing.assert_array_equal(np.asarray(neg).view(np.uint32), (-x).view(np.uint32))
+    got, want = np.asarray(neg).view(np.uint32), (-x).view(np.uint32)
+    sub = (x != 0) & (np.abs(x) < np.finfo(np.float32).tiny)  # subnormal: may be flushed to ±0 (Vulkan on NVIDIA)
+    np.testing.assert_array_equal(got[~sub], want[~sub])
+    assert all(g in (w, w & 0x80000000) for g, w in zip(got[sub].tolist(), want[sub].tolist()))
     pos = (x > 1e-30) & np.isfinite(x)
     np.testing.assert_allclose(np.asarray(y)[pos], 1 / np.sqrt(x[pos]), rtol=0.04)  # one-shot approximation
 
