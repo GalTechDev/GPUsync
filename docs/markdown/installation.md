@@ -65,7 +65,7 @@ hand:
 lists each backend, its devices and, when a backend is unavailable, why (here on the Mac):
 
 ```text
-gpusync 0.2.0 — Darwin arm64, Python 3.15.2
+gpusync 0.2.1 — Darwin arm64, Python 3.15.2
 
 [cuda] unavailable: no CUDA driver on macOS (no NVIDIA GPU)
 [wgpu] 1 device(s)
@@ -76,7 +76,7 @@ gpusync 0.2.0 — Darwin arm64, Python 3.15.2
              integrated_gpu, Apple, OpenCL 1.2 | memory 17.8 GB, buffer max 3.3 GB | unified memory
 [cpu] 1 device(s)
   cpu:0      GPUsync interpreter (CPU, slow)
-             cpu, GPUsync, 0.2.0 | memory ?, buffer max ? | f64, unified memory
+             cpu, GPUsync, 0.2.1 | memory ?, buffer max ? | f64, unified memory
 
 Default device: Device('Apple M5 Pro', backend='metal', f64=False, unified_memory=True)
 ```

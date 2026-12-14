@@ -4,7 +4,7 @@ build-backend = "flit_core.buildapi"
 
 [project]
 name = "gpusync-gfx"
-version = "0.2.0"
+version = "0.2.1"
 description = "Real-time graphics and simulation engine (2D, 3D, fluids, atmosphere, weather) written with GPUsync."
 readme = "README.md"
 requires-python = ">=3.10"
