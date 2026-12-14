@@ -8,7 +8,13 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
-  workflow_dispatch:  # re-run by hand on a release tag (files already on PyPI are skipped)
+  workflow_dispatch:  # by hand: on a release tag to publish again (files already on PyPI are skipped), or on a
+    # branch with publish unticked to only build and self-test the wheels (downloadable from the run)
+    inputs:
+      publish:
+        description: Send the files to PyPI
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -79,6 +85,7 @@ jobs:
   publish:
     name: Publish gpusync
     needs: [wheels, sources]
+    if: github.event_name == 'release' || inputs.publish
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -98,6 +105,7 @@ jobs:
   publish-gfx:
     name: Publish gpusync-gfx
     needs: [publish]
+    if: github.event_name == 'release' || inputs.publish
     runs-on: ubuntu-latest
     environment: pypi-gfx
     permissions:

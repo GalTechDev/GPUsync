@@ -241,8 +241,23 @@ unsafe fn open_beside(path: &Path) -> Option<Library> {
         };
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
         let lib = unsafe { WinLib::load_with_flags(path, flags) }.ok()?;
-        // NVRTC loads nvrtc-builtins on demand, by name: its folder must be searched.
+        // NVRTC loads nvrtc-builtins on demand, by name: its folder must be searched. A process that called
+        // SetDefaultDllDirectories (Python ≥ 3.8 does) no longer searches the PATH: the folder is added with
+        // AddDllDirectory (CUDA 13: "failed to open nvrtc-builtins64_132.dll" otherwise), and to the PATH for
+        // the other processes.
         if let Some(dir) = path.parent() {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn AddDllDirectory(new_directory: *const u16) -> *mut c_void;
+            }
+            let wide: Vec<u16> = dir
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // The cookie is not kept: the folder stays searched for the life of the process.
+            unsafe { AddDllDirectory(wide.as_ptr()) };
             let p = std::env::var_os("PATH").unwrap_or_default();
             if !std::env::split_paths(&p).any(|x| x == dir) {
                 let mut all = vec![dir.to_path_buf()];
